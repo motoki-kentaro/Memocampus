@@ -64,6 +64,7 @@ fn send_with(session: &mut Session, dialogs: &Dialog, message: Value) -> Value {
 fn env_of(tmp: &TempDir, app: &str) -> Environment {
     Environment {
         app_dir: Some(tmp.0.join(app)),
+        profile_dir: Some(tmp.0.join(app)),
         ..tmp.env()
     }
 }

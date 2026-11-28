@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   DEAD_LETTER_KEY,
+  HELD_KEY,
   MAX_DEAD_LETTERS,
   MAX_PENDING,
   QUEUE_KEY,
@@ -58,7 +59,9 @@ function fakeHost() {
 const allowAll = { current: async () => ({ ok: true, version: "v" }), evaluate: async (urls) => ({ ok: true, version: "v", decisions: new Map(urls.map((url) => [url, "allow"])) }) };
 
 let counter = 0;
-const visit = (url = "https://a.test/", id = `e${++counter}`) => ({ type: "visit", id, url, title: "T", incognito: false, visitedAt: "2026-10-30T00:00:00.000Z" });
+/** Issue #105: the selection of the vault an event was accepted for, as the service worker sets it. */
+const SELECTION = "2c9a8f1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b";
+const visit = (url = "https://a.test/", id = `e${++counter}`) => ({ type: "visit", id, url, title: "T", incognito: false, visitedAt: "2026-10-30T00:00:00.000Z", selectionGeneration: SELECTION });
 const pending = (storage) => storage.data.get(QUEUE_KEY) ?? [];
 const deadLetters = (storage) => storage.data.get(DEAD_LETTER_KEY) ?? [];
 
@@ -82,8 +85,8 @@ test("an invalid URL ahead of a valid one is quarantined and the valid one is st
 
 test("malformed events are quarantined as permanent errors", async () => {
   const { storage, queue } = setup();
-  const noUrl = { type: "visit", id: "no-url", title: "T", incognito: false };
-  const noId = { type: "visit", url: "https://a.test/", incognito: false };
+  const noUrl = { type: "visit", id: "no-url", title: "T", incognito: false, selectionGeneration: SELECTION };
+  const noId = { type: "visit", url: "https://a.test/", incognito: false, selectionGeneration: SELECTION };
   await queue.enqueueAll([noUrl, noId, null]);
   assert.equal(await queue.flush(), null);
   assert.deepEqual(pending(storage), []);
@@ -266,4 +269,94 @@ test("record results never call queued snapshots saved", () => {
   assert.doesNotMatch(partial, /SQLiteに保存しました/);
   assert.match(describeRecordResult({ ok: false, error: "送信待ちキューが満杯のため、記録しませんでした（1件も登録していません）。" }), /1件も登録していません/);
   assert.equal(describeRecordResult({ ok: true, queued: 0 }), "記録できる通常ウィンドウのタブ（http/https）がありません。");
+});
+
+// --- Issue #105: an event goes only to the selection it was accepted for -------------------------
+
+const held = (storage) => storage.data.get(HELD_KEY) ?? [];
+
+test("an event that names no selection is held, never sent, and the ones behind it go on", async () => {
+  const { storage, host, queue } = setup();
+  // As an earlier version queued it: no selection at all, or something that is none.
+  const { selectionGeneration: _selection, ...legacy } = visit("https://legacy.test/");
+  const odd = { ...visit("https://odd.test/"), selectionGeneration: "not-a-selection" };
+  const good = visit("https://good.test/");
+  await queue.enqueueAll([legacy, odd, good]);
+  assert.equal(await queue.flush(), null);
+  assert.deepEqual([...host.stored.keys()], [good.id], "only the bound event reached the host");
+  assert.equal(host.calls, 1);
+  assert.deepEqual(pending(storage), []);
+  assert.deepEqual(deadLetters(storage), [], "held, not quarantined as faulty");
+  assert.deepEqual(
+    held(storage),
+    [
+      { heldCode: "vault_selection_required", eventId: legacy.id, heldAt: "2026-10-30T01:02:03.000Z", event: legacy },
+      { heldCode: "vault_selection_required", eventId: odd.id, heldAt: "2026-10-30T01:02:03.000Z", event: odd },
+    ],
+  );
+  const status = await queue.status();
+  assert.equal(status.held, 2);
+  assert.match(describeQueueStatus({ ok: true, ...status }), /2/);
+});
+
+test("an event whose selection the host no longer has is held whole, not stored elsewhere", async () => {
+  const host = fakeHost();
+  const send = host.send;
+  host.send = async (event) => (event.id === "switched" ? { ok: false, eventId: "switched", error: "vault_selection_changed" } : send(event));
+  const { storage, queue } = setup({ host });
+  const switched = visit("https://a.test/", "switched");
+  const after = visit("https://b.test/");
+  await queue.enqueueAll([switched, after]);
+  assert.equal(await queue.flush(), null);
+  assert.deepEqual([...host.stored.keys()], [after.id]);
+  assert.deepEqual(held(storage).map(({ heldCode, eventId, event }) => [heldCode, eventId, event]), [["vault_selection_changed", "switched", switched]]);
+  assert.deepEqual(await queue.locate([switched.id, after.id]), { pending: 0, deadLettered: 0, stored: 1, held: 1 });
+  // Another event's refusal with this code (or one without an id) is not this event's: temporary.
+  assert.deepEqual(classifyResponse(switched, { ok: false, eventId: null, error: "vault_selection_changed" }), { kind: "temporary", code: "vault_selection_changed" });
+});
+
+test("held events are kept across restarts, swept by the policy like the others, and a full list pauses delivery", async () => {
+  const storage = fakeStorage();
+  const { selectionGeneration: _a, ...first } = visit("https://keep.test/");
+  const { selectionGeneration: _b, ...refused } = visit("https://refused.test/");
+  await setup({ storage }).queue.enqueueAll([first, refused]);
+  assert.equal(await setup({ storage }).queue.flush(), null);
+  assert.equal(held(storage).length, 2);
+  // A new policy version refuses one: it is removed from the held list too, without a copy.
+  let version = "v1";
+  const policy = {
+    current: async () => ({ ok: true, version }),
+    evaluate: async (urls) => ({ ok: true, version, decisions: new Map(urls.map((url) => [url, url.includes("refused") ? "deny" : "allow"])) }),
+  };
+  const { queue } = setup({ storage, policy });
+  await queue.enqueue(visit());
+  version = "v2";
+  assert.equal(await queue.flush(), null);
+  assert.deepEqual(held(storage).map(({ event }) => event.url), ["https://keep.test/"]);
+  // Full: the next unbound event stays where it is and delivery pauses.
+  storage.data.set(HELD_KEY, Array.from({ length: MAX_PENDING }, (_, index) => ({ heldCode: "vault_selection_required", eventId: `h${index}`, heldAt: "x", event: {} })));
+  const { selectionGeneration: _c, ...waiting } = visit("https://wait.test/");
+  await queue.enqueue(waiting);
+  assert.equal(await queue.flush(), "held_full");
+  assert.deepEqual(pending(storage), [waiting]);
+});
+
+test("nothing is sent to a host that does not name profile_scope_v1, asked before each delivery run", async () => {
+  const storage = fakeStorage();
+  const host = fakeHost();
+  let answer = { ok: true, navigation: false, profileScope: false };
+  let asked = 0;
+  const queue = createEventQueue({ storage, send: host.send, policy: allowAll, capabilities: async () => { asked += 1; return answer; }, now: () => new Date("2026-10-30T01:02:03.000Z") });
+  const event = visit();
+  await queue.enqueue(event);
+  assert.equal(await queue.flush(), "host_update_required");
+  assert.equal(host.calls, 0);
+  assert.deepEqual(pending(storage), [event]);
+  answer = { ok: false, code: "timeout" };
+  assert.equal(await queue.flush(), "timeout");
+  assert.equal(host.calls, 0);
+  answer = { ok: true, navigation: false, profileScope: true };
+  assert.equal(await queue.flush(), null);
+  assert.equal(host.calls, 1);
+  assert.equal(asked, 3, "asked again for each run: the host may have been replaced");
 });

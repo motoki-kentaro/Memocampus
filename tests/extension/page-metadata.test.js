@@ -23,6 +23,7 @@ import {
 } from "../../extension/page-metadata.js";
 import { extensionDir, settle } from "./fake-dom.js";
 import { chromeI18n } from "./i18n-mock.js";
+import { asScopedHost } from "./profile-fixtures.js";
 
 const vectors = JSON.parse(readFileSync(new URL("../page-metadata/vectors.json", import.meta.url), "utf8"));
 const PAGE_URL = "https://news.test/article?id=7&utm_source=keep";
@@ -276,8 +277,9 @@ async function startWorker({ host = fakeHost(), tabs = {}, data = new Map(), pag
       sendMessage: async () => {},
       connectNative() {},
       lastError: undefined,
+      // Issue #105: as a host that keeps profiles apart (the request out of its wrapper).
       sendNativeMessage(_name, message, reply) {
-        reply(clone(host.respond(clone(message))));
+        reply(clone(asScopedHost((request) => host.respond(request), { answerCapabilities: true })(clone(message))));
       },
     },
     webNavigation: { onBeforeNavigate: on("before"), onErrorOccurred: on("failed"), onCompleted: on("navigation"), onCommitted: on("committed"), onCreatedNavigationTarget: on("createdTarget"), onHistoryStateUpdated: on("historyState") },

@@ -62,7 +62,9 @@ use super::{
 };
 use crate::dialog::Dialogs;
 use crate::location;
-use crate::vault::{self, Active, ConfigLock, KeyStore, NewActive, Session, VaultError};
+use crate::vault::{
+    self, Active, BindingLock, ConfigLock, KeyStore, NewActive, Session, VaultError, WorkKind,
+};
 use memocampus_native_host::active_vault::VaultMode;
 use memocampus_native_host::schema::{self, SchemaError};
 use memocampus_native_host::secure_vault::container::{self, FormatError, Kind, PasswordReader};
@@ -131,12 +133,57 @@ fn app_dir(session: &Session) -> Result<PathBuf, VaultError> {
         .ok_or(VaultError::AppDirUnavailable)
 }
 
+/// In the profile's own directory (Issue #105): a restore belongs to the profile that started it.
 fn manifest_path(session: &Session) -> Result<PathBuf, VaultError> {
-    Ok(app_dir(session)?.join(MANIFEST))
+    Ok(session.env.profile_dir()?.join(MANIFEST))
 }
 
 fn read_manifest(session: &Session) -> Result<Option<Manifest>, Failure> {
-    match fsutil::read_bounded(&manifest_path(session)?, 16 * 1024) {
+    read_manifest_at(&manifest_path(session)?)
+}
+
+/// Issue #105: what the restore recorded in the profile directory `dir` reserves (its target, its
+/// `.partial` and payload files, the restored file's identity and vault id once known), unless it
+/// is that profile's active vault already. A manifest that cannot be read is an error.
+pub(crate) fn claim_at(
+    dir: &Path,
+    active: Option<&crate::vault::Config>,
+) -> Result<Option<vault::Claim>, ()> {
+    let manifest = match read_manifest_at(&dir.join(MANIFEST)) {
+        Ok(Some(manifest)) => manifest,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    if active.is_some_and(|config| proven_completed(&manifest, config)) {
+        return Ok(None);
+    }
+    let target = manifest.target();
+    Ok(Some(vault::Claim {
+        paths: vec![partial_of(&target), payload_of(&target), target],
+        tokens: manifest.token.into_iter().collect(),
+        vault_ids: manifest.vault_id.into_iter().collect(),
+    }))
+}
+
+/// Issue #105 (NEW-1): the restore became `config`'s active vault, proven by more than its path:
+/// the same mode and vault id, and the active file being the very file the restore verified.
+fn proven_completed(manifest: &Manifest, config: &crate::vault::Config) -> bool {
+    config.active_vault == manifest.target
+        && config.mode == manifest.mode
+        && config.vault_id == manifest.vault_id
+        && manifest.token.as_deref().is_some_and(|token| {
+            vault::vault_token(&manifest.target()).ok().as_deref() == Some(token)
+        })
+}
+
+/// Issue #105 (NEW-1): whether the manifest in `dir` records a restore proven to be `config`'s
+/// active vault. Anything unreadable is not proven.
+pub(crate) fn completed_at(dir: &Path, config: &crate::vault::Config) -> bool {
+    matches!(read_manifest_at(&dir.join(MANIFEST)), Ok(Some(manifest)) if proven_completed(&manifest, config))
+}
+
+fn read_manifest_at(path: &Path) -> Result<Option<Manifest>, Failure> {
+    match fsutil::read_bounded(path, 16 * 1024) {
         Ok(bytes) => match serde_json::from_slice::<Manifest>(&bytes) {
             Ok(manifest)
                 if manifest.version == MANIFEST_VERSION
@@ -444,9 +491,17 @@ pub fn restore(
         token: None,
         location_approved,
     };
-    // A new PC may have no app directory yet (no config, no policy).
-    fs::create_dir_all(app_dir(session)?).map_err(|_| VaultError::Io)?;
-    write_manifest(session, &manifest, true)?;
+    // A new PC (or profile) may have no directory yet (no config, no policy).
+    fs::create_dir_all(session.env.profile_dir()?).map_err(|_| VaultError::Io)?;
+    // Issue #105: the target and its work files are reserved (the manifest) only if no profile holds
+    // them, checked and reserved under one binding lock; the restore itself runs outside it.
+    {
+        let binding = BindingLock::acquire(&session.env)?;
+        for path in [&target, &partial_of(&target), &payload_of(&target)] {
+            vault::ensure_claimable(&session.env, &binding, path, None, None)?;
+        }
+        write_manifest(session, &manifest, true)?;
+    }
     let outcome = run(session, &mut manifest, &backup, &examined, &secrets);
     drop(secrets);
     match outcome {
@@ -465,7 +520,7 @@ pub fn restore(
         }
         Err(mut failure) => {
             if !crashed() {
-                remove_restored(session, &manifest);
+                let _ = remove_restored(session, &manifest);
             }
             failure.extra.insert("path".into(), display(&target).into());
             Err(failure)
@@ -780,12 +835,16 @@ fn promote(session: &Session, manifest: &mut Manifest) -> Result<(), Failure> {
 }
 
 /// Removes what the recorded restore provably created, and the manifest. Never the active vault.
-fn remove_restored(session: &Session, manifest: &Manifest) {
+///
+/// Issue #105: never anything any profile holds either (an active vault by path or identity, a key
+/// an active vault or another profile's work uses, a file another profile reserved). Checked and
+/// removed under one binding lock; if it cannot be taken, nothing is removed and the manifest
+/// stays (`vault_busy`).
+fn remove_restored(session: &Session, manifest: &Manifest) -> Result<(), VaultError> {
+    let binding = BindingLock::acquire(&session.env)?;
+    let env = &session.env;
+    let free = |path: &Path| vault::removable(env, &binding, Some(path), None, WorkKind::Restore);
     let target = manifest.target();
-    let active = |path: &Path| {
-        matches!(vault::resolve(&session.env), Ok(Active::Configured(config))
-            if Path::new(&config.active_vault) == path)
-    };
     let ours = |path: &Path| match &manifest.token {
         Some(token) => vault::vault_token(path).ok().as_deref() == Some(token.as_str()),
         // Before verification only the `.partial` this restore created (`create_new`, under the
@@ -793,28 +852,32 @@ fn remove_restored(session: &Session, manifest: &Manifest) {
         None => path == partial_of(&target),
     };
     for db in [partial_of(&target), target.clone()] {
-        if db.exists() && !active(&db) && ours(&db) {
+        let held = !free(&db);
+        if db.exists() && !held && ours(&db) {
             let _ = fs::remove_file(&db);
         }
-        if !active(&db) {
+        if !held {
             let _ = fs::remove_file(fsutil::with_suffix(&db, "-journal"));
         }
     }
     // B, D: the payload work file, created new under the name this restore reserved (a restore
     // never starts while that name exists); never promoted, never a vault.
     let payload = payload_of(&target);
-    if manifest.mode == VaultMode::Encrypted && !active(&payload) {
+    if manifest.mode == VaultMode::Encrypted && free(&payload) {
         let _ = fs::remove_file(&payload);
         let _ = fs::remove_file(fsutil::with_suffix(&payload, "-journal"));
     }
     if let (Some(vault_id), Some(salt)) = (manifest.vault_id, manifest.cipher_salt) {
-        if let Some(app) = session.env.app_dir.as_deref() {
-            key_store::remove_created(app, &vault_id, Some(&salt));
+        if let Some(app) = env.app_dir.as_deref() {
+            if vault::removable(env, &binding, None, Some(vault_id), WorkKind::Restore) {
+                key_store::remove_created(app, &vault_id, Some(&salt));
+            }
         }
     }
     if let Ok(path) = manifest_path(session) {
         let _ = fs::remove_file(path);
     }
+    Ok(())
 }
 
 /// `vault_restore_discard`.
@@ -822,7 +885,9 @@ pub fn discard(session: &mut Session) -> Result<Value, Failure> {
     require_management(session)?;
     let _lock = ConfigLock::acquire(&session.env)?;
     match read_manifest(session) {
-        Ok(Some(manifest)) if !completed(session, &manifest) => remove_restored(session, &manifest),
+        Ok(Some(manifest)) if !completed(session, &manifest) => {
+            remove_restored(session, &manifest)?
+        }
         // Activated already, nothing recorded, or a manifest this version cannot read (it names
         // nothing that could safely be removed): only the manifest goes.
         _ => {
@@ -881,13 +946,16 @@ pub fn activate(session: &mut Session, message: &Value) -> Result<Value, Failure
     vault::open_checked_in(&target, new.mode, new.vault_id, &keys).map_err(|failure| {
         Failure::with(failure.kind.code(), json!({ "path": display(&target) }))
     })?;
-    vault::switch_active_to(
+    // Issue #105: the activation completes this restore, so it may take what the restore reserved.
+    vault::switch_completing(
         &session.env,
         &lock,
         &new,
         manifest.location_approved,
         &keys,
         true,
+        WorkKind::Restore,
+        &mut || Ok(()),
     )
     .map_err(|error| Failure::with(error.code(), json!({ "path": display(&target) })))?;
     let _ = fs::remove_file(manifest_path(session)?);

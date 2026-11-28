@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::images;
 use memocampus_native_host::active_vault::{self, Publication, PublicationState, VaultMode};
+use memocampus_native_host::profile_scope::{ProfileScope, PROFILES_DIR};
 use memocampus_native_host::schema::{self, SchemaError};
 
 pub use memocampus_native_host::active_vault::{Config, CONFIG_VERSION};
@@ -59,6 +60,18 @@ pub enum VaultError {
     /// An encrypted vault of an earlier scheme (Slices B–D: a random key in a `.mckey` envelope),
     /// unsupported since Slice E. Nothing about it is changed.
     LegacyUnsupported,
+    /// Issue #105: no Chrome profile is known, so no profile's state may be resolved.
+    ProfileScopeRequired,
+    /// Issue #105: the vault is the active vault of another Chrome profile.
+    InUseByOtherProfile,
+    /// Issue #105: whether another profile uses the vault cannot be told now (a profile's config or
+    /// a vault file cannot be read): the selection is refused rather than risked.
+    BindingUnverifiable,
+    /// Issue #105: an event accepted for one selection of the vault would land in another one.
+    SelectionChanged,
+    /// Issue #105: the file is what this profile's own unfinished creation, restore or conversion
+    /// reserved; it becomes a vault only by completing that work.
+    WorkInProgress,
 }
 
 impl VaultError {
@@ -87,21 +100,36 @@ impl VaultError {
             Self::ModeMismatch => "vault_mode_mismatch",
             Self::EncryptionUnsupported => "vault_encryption_unsupported",
             Self::LegacyUnsupported => "vault_legacy_unsupported",
+            Self::ProfileScopeRequired => "profile_scope_required",
+            Self::InUseByOtherProfile => "vault_in_use_by_other_profile",
+            Self::BindingUnverifiable => "vault_binding_unverifiable",
+            Self::SelectionChanged => "vault_selection_changed",
+            Self::WorkInProgress => "vault_work_file",
         }
     }
 }
 
 /// Process-level inputs to path resolution, separated so tests can supply their own.
+///
+/// Issue #105: two directories. `app_dir` holds what every Chrome profile of the Windows user
+/// shares (the policy, the key store, the MCP token). `profile_dir` holds what belongs to one
+/// profile: its `config.json` (the active vault and its MCP publication), `config.lock`, and the
+/// work state of vault operations. A process knows its profile only from a validated
+/// `profileScope` (`for_profile`); until then `profile_dir` is None and nothing of any profile can
+/// be resolved — in particular never the app directory's own `config.json` of v0.1.0.
 #[derive(Debug, Clone)]
 pub struct Environment {
     /// `%LOCALAPPDATA%\Memocampus` (or `MEMOCAMPUS_APP_DIR` for tests).
     pub app_dir: Option<PathBuf>,
+    /// `<app_dir>\profiles\<scope>` once the profile is known (tests may name any directory).
+    pub profile_dir: Option<PathBuf>,
     /// Development override `MEMOCAMPUS_DB`; disables vault management while set.
     pub db_override: Option<PathBuf>,
     pub exe_dir: Option<PathBuf>,
 }
 
 impl Environment {
+    /// The process's directories, with no profile yet.
     pub fn from_process() -> Self {
         let non_empty = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
         let app_dir = non_empty("MEMOCAMPUS_APP_DIR")
@@ -109,6 +137,7 @@ impl Environment {
             .or_else(|| non_empty("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Memocampus")));
         Self {
             app_dir,
+            profile_dir: None,
             db_override: non_empty("MEMOCAMPUS_DB").map(PathBuf::from),
             exe_dir: std::env::current_exe()
                 .ok()
@@ -116,20 +145,38 @@ impl Environment {
         }
     }
 
+    /// The same environment for the Chrome profile `scope` (Issue #105).
+    pub fn for_profile(&self, scope: &ProfileScope) -> Self {
+        Self {
+            profile_dir: self.app_dir.as_deref().map(|app| scope.dir_in(app)),
+            ..self.clone()
+        }
+    }
+
     fn app_dir(&self) -> Result<&Path, VaultError> {
         self.app_dir.as_deref().ok_or(VaultError::AppDirUnavailable)
     }
 
-    pub fn config_path(&self) -> Result<PathBuf, VaultError> {
-        Ok(self.app_dir()?.join("config.json"))
+    /// The directory of this profile's own state. Without a profile there is none.
+    pub fn profile_dir(&self) -> Result<&Path, VaultError> {
+        self.app_dir()?;
+        self.profile_dir
+            .as_deref()
+            .ok_or(VaultError::ProfileScopeRequired)
     }
 
+    pub fn config_path(&self) -> Result<PathBuf, VaultError> {
+        Ok(self.profile_dir()?.join("config.json"))
+    }
+
+    /// The default place of a new vault: in this profile's own directory (Issue #105), so that two
+    /// profiles never offer the same file.
     pub fn default_vault_path(&self) -> Result<PathBuf, VaultError> {
-        Ok(self.app_dir()?.join(DEFAULT_VAULT_NAME))
+        Ok(self.profile_dir()?.join(DEFAULT_VAULT_NAME))
     }
 
     pub fn management_enabled(&self) -> bool {
-        self.db_override.is_none() && self.app_dir.is_some()
+        self.db_override.is_none() && self.app_dir.is_some() && self.profile_dir.is_some()
     }
 }
 
@@ -146,7 +193,7 @@ pub fn resolve(env: &Environment) -> Result<Active, VaultError> {
     if let Some(path) = &env.db_override {
         return Ok(Active::Override(path.clone()));
     }
-    match active_vault::read_config(env.app_dir()?) {
+    match active_vault::read_config(env.profile_dir()?) {
         Ok(Some(config)) => Ok(Active::Configured(config)),
         Ok(None) => Ok(Active::NotConfigured),
         Err(active_vault::ConfigError::Io) => Err(VaultError::Io),
@@ -196,7 +243,7 @@ fn inject(step: ConfigStep) -> io::Result<()> {
 /// (write caches without power-loss protection); this is not verified by an actual power cut.
 pub fn write_config(env: &Environment, config: &Config) -> Result<(), VaultError> {
     let target = env.config_path()?;
-    let dir = env.app_dir()?;
+    let dir = env.profile_dir()?;
     fs::create_dir_all(dir).map_err(|_| VaultError::Io)?;
     let config = Config {
         version: CONFIG_VERSION,
@@ -320,9 +367,19 @@ impl ConfigLock {
     }
 
     pub fn acquire_within(env: &Environment, timeout: Duration) -> Result<Self, VaultError> {
-        let dir = env.app_dir()?;
+        Self::acquire_at(env.profile_dir()?, "config.lock", timeout)
+    }
+
+    /// Issue #105: serializes, across all profiles of the Windows user, the check that a vault is
+    /// no other profile's with the switch that makes it this profile's. Always taken after the
+    /// profile's own `config.lock` (inside a switch), never before it, so the two cannot deadlock.
+    fn acquire_binding(env: &Environment) -> Result<Self, VaultError> {
+        Self::acquire_at(env.app_dir()?, "profile-binding.lock", LOCK_TIMEOUT)
+    }
+
+    fn acquire_at(dir: &Path, name: &str, timeout: Duration) -> Result<Self, VaultError> {
         fs::create_dir_all(dir).map_err(|_| VaultError::Io)?;
-        let path = dir.join("config.lock");
+        let path = dir.join(name);
         let deadline = Instant::now() + timeout;
         loop {
             match open_exclusive(&path) {
@@ -829,6 +886,7 @@ pub fn create_vault(path: &Path) -> Result<(), VaultError> {
 /// exist, or it is definitively not a vault (writers open vaults the same way and would be
 /// refused). Any other failure to open it (lock contention, I/O) aborts the switch with the
 /// configuration unchanged; the caller may retry.
+#[cfg(test)]
 pub fn switch_active(
     env: &Environment,
     lock: &ConfigLock,
@@ -918,6 +976,7 @@ thread_local! {
 ///
 /// The new config names `new_path` as a plain vault. Its publication is pending, unless the new
 /// vault is the very file (same identity) whose publication was already confirmed.
+#[cfg(test)]
 pub fn switch_active_with(
     env: &Environment,
     lock: &ConfigLock,
@@ -935,8 +994,292 @@ pub fn switch_active_with(
     )
 }
 
+// --- Issue #105: what each profile holds, and the lock under which it changes -----------------------
+//
+// A profile holds its active vault and whatever its unfinished vault operations reserve: the files a
+// creation, a restore or a conversion makes (target, `.pending`, `.partial`, work file), their
+// identities once verified (`token`) and the vault ids of their keys. These are its *claims*. One
+// rule keeps profiles apart:
+//
+// - Nothing claimed by a profile is made, selected or written over by any other (`ensure_claimable`),
+//   and a profile selects its own unfinished work only by completing it (`WorkKind`).
+// - Nothing claimed by any profile — its active vault, a key its active vault uses, another
+//   profile's reserved file — is removed by a discard or cancel (`removable`).
+//
+// Claims are compared by path (spelled however), by file identity (`vault_token`: aliases, hard
+// links) and by vault id (a key store entry serves every file of that salt). A claim that cannot be
+// read (a damaged config or manifest, a file that cannot be identified) refuses: a doubt never binds
+// or removes anything. Every check, and the change it allows (a manifest written, a vault made or
+// selected, a key stored, a file or key removed), happens under one lock shared by all profiles
+// (`BindingLock`), so no other profile can claim or release anything in between.
+//
+// Lock order, everywhere: a profile's own `config.lock` (if taken at all) → `profile-binding.lock`
+// → the old vault's write fence (inside a switch). Nothing takes a `config.lock` while holding the
+// binding lock, and the binding lock is never taken twice by one process: code that already holds it
+// calls the `_bound` functions.
+
+/// The unfinished vault operations of a profile, each recorded by its own manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkKind {
+    /// `vault-create.json` (an encrypted vault being created).
+    Create,
+    /// `vault-restore.json`.
+    Restore,
+    /// `vault-convert.json`.
+    Convert,
+}
+
+/// What one profile holds (see above).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Claim {
+    pub paths: Vec<PathBuf>,
+    pub tokens: Vec<String>,
+    pub vault_ids: Vec<VaultId>,
+}
+
+/// `profile-binding.lock`, held: see the notes above.
+pub struct BindingLock {
+    _lock: ConfigLock,
+}
+
+impl BindingLock {
+    pub fn acquire(env: &Environment) -> Result<Self, VaultError> {
+        ConfigLock::acquire_binding(env).map(|lock| Self { _lock: lock })
+    }
+}
+
+/// Whose claims a check looks at.
+#[derive(Debug, Clone, Copy)]
+enum Scope {
+    /// Selecting or making something for this profile: every claim of every other profile, and this
+    /// profile's unfinished work except `completing` (the work this very step completes). Its own
+    /// active vault is not in the way (it is replaced).
+    Select { completing: Option<WorkKind> },
+    /// Removing what this profile's `removing` work made: every profile's active vault (this one's
+    /// included), and every reservation but that work's own.
+    Remove { removing: WorkKind },
+}
+
+struct Held {
+    own: bool,
+    claim: Claim,
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    crate::location::is_within(a, b) && crate::location::is_within(b, a)
+}
+
+/// Issue #105 (re-review NEW-2): a name as Win32 opens it: what follows a `:` names a stream of
+/// the file before it, and trailing dots and spaces are dropped. None for a name that is nothing then.
+fn win32_name(name: &std::ffi::OsStr) -> Option<String> {
+    let name = name.to_string_lossy();
+    let file = name.split(':').next().unwrap_or_default();
+    let trimmed = file.trim_end_matches(['.', ' ']);
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Issue #105 (re-review NEW-2): `path` as the file system resolves it, so that two names of one
+/// file compare equal even when the file does not exist: its nearest existing ancestor canonicalized
+/// (junctions, SUBST drives, short names and case resolved by the file system), then its remaining
+/// names as Win32 opens them (`win32_name`). A UNC path is compared as written (no network I/O).
+///
+/// `strict` (the path an operation is about): anything that cannot be resolved is an error. Else
+/// (a path another claim names): a location this process cannot resolve at all (a drive not ready,
+/// an ancestor it may not open) is compared as written: an operation's own path resolved, so it is
+/// not there.
+fn comparable(path: &Path, strict: bool) -> Result<PathBuf, VaultError> {
+    if crate::location::is_unc(&path.to_string_lossy()) {
+        return Ok(path.to_path_buf());
+    }
+    let mut rest = Vec::new();
+    let mut current = path;
+    let base = loop {
+        match fs::canonicalize(current) {
+            Ok(base) => break Some(crate::location::simplify(&base)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match (current.parent(), current.file_name()) {
+                    (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                        rest.push(name.to_os_string());
+                        current = parent;
+                    }
+                    _ if strict => return Err(VaultError::BindingUnverifiable),
+                    _ => break None,
+                }
+            }
+            Err(_) if strict => return Err(VaultError::BindingUnverifiable),
+            Err(_) => break None,
+        }
+    };
+    let Some(mut resolved) = base else {
+        // Nothing of it resolves: as written, its names as Win32 opens them.
+        let mut written = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::Normal(name) => {
+                    written.push(win32_name(name).ok_or(VaultError::BindingUnverifiable)?)
+                }
+                other => written.push(other.as_os_str()),
+            }
+        }
+        return Ok(written);
+    };
+    for name in rest.iter().rev() {
+        resolved.push(win32_name(name).ok_or(VaultError::BindingUnverifiable)?);
+    }
+    Ok(resolved)
+}
+
+/// The directories of every profile: this one first (whatever directory tests give it), then each
+/// directory under `profiles` a scope names.
+fn profile_dirs(env: &Environment) -> Result<Vec<(bool, PathBuf)>, VaultError> {
+    let own = env.profile_dir()?.to_path_buf();
+    let mut dirs = vec![(true, own.clone())];
+    let root = env.app_dir()?.join(PROFILES_DIR);
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(dirs),
+        Err(_) => return Err(VaultError::BindingUnverifiable),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|_| VaultError::BindingUnverifiable)?;
+        let name = entry.file_name();
+        if ProfileScope::parse(&name.to_string_lossy()).is_none() {
+            continue;
+        }
+        // This profile's own directory is `root.join(scope)` exactly as read here.
+        if same_path(&entry.path(), &own) {
+            continue;
+        }
+        dirs.push((false, entry.path()));
+    }
+    Ok(dirs)
+}
+
+/// Every claim `scope` looks at. Any profile state that cannot be read refuses.
+fn claims(env: &Environment, scope: Scope) -> Result<Vec<Held>, VaultError> {
+    let mut held = Vec::new();
+    for (own, dir) in profile_dirs(env)? {
+        let config = match active_vault::read_config(&dir) {
+            Ok(config) => config,
+            // This profile's own unreadable config is replaced by a switch (as before #105); for a
+            // removal it hides the active vault, so nothing may be removed.
+            Err(_) if own && matches!(scope, Scope::Select { .. }) => None,
+            Err(_) => return Err(VaultError::BindingUnverifiable),
+        };
+        let wants_active = !own || matches!(scope, Scope::Remove { .. });
+        if let (true, Some(config)) = (wants_active, &config) {
+            held.push(Held {
+                own,
+                claim: Claim {
+                    paths: vec![PathBuf::from(&config.active_vault)],
+                    tokens: Vec::new(),
+                    vault_ids: config.vault_id.iter().copied().collect(),
+                },
+            });
+        }
+        let exclude = match scope {
+            Scope::Select { completing } if own => completing,
+            Scope::Remove { removing } if own => Some(removing),
+            _ => None,
+        };
+        let works = crate::manage::work_claims(&dir, config.as_ref(), exclude)
+            .map_err(|()| VaultError::BindingUnverifiable)?;
+        held.extend(works.into_iter().map(|claim| Held { own, claim }));
+    }
+    Ok(held)
+}
+
+/// The identity of the file at `path`, None if there is none; anything else cannot be compared.
+fn identity(path: &Path) -> Result<Option<String>, VaultError> {
+    match active_vault::vault_token(path) {
+        Ok(token) => Ok(Some(token)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(VaultError::BindingUnverifiable),
+    }
+}
+
+/// Whether `claim` covers the file `path` (of identity `token`, if it exists) or the key `vault_id`.
+fn covers(
+    claim: &Claim,
+    path: Option<&Path>,
+    token: Option<&str>,
+    vault_id: Option<VaultId>,
+) -> Result<bool, VaultError> {
+    if vault_id.is_some_and(|id| claim.vault_ids.contains(&id)) {
+        return Ok(true);
+    }
+    if token.is_some_and(|token| claim.tokens.iter().any(|claimed| claimed == token)) {
+        return Ok(true);
+    }
+    let Some(path) = path else {
+        return Ok(false);
+    };
+    let resolved = comparable(path, true)?;
+    for claimed in &claim.paths {
+        if same_path(claimed, path) || same_path(&comparable(claimed, false)?, &resolved) {
+            return Ok(true);
+        }
+        if let Some(token) = token {
+            if identity(claimed)?.as_deref() == Some(token) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Refuses `path` (and the key `vault_id`) for this profile if any claim `Scope::Select` looks at
+/// covers it: `vault_in_use_by_other_profile` for another profile's, `vault_work_in_progress` for
+/// this profile's own unfinished work. `completing`: the work this step completes, which may take
+/// what it reserved. Under the binding lock (the caller holds it until its change is made).
+pub fn ensure_claimable(
+    env: &Environment,
+    _binding: &BindingLock,
+    path: &Path,
+    vault_id: Option<VaultId>,
+    completing: Option<WorkKind>,
+) -> Result<(), VaultError> {
+    let token = identity(path)?;
+    for held in claims(env, Scope::Select { completing })? {
+        if covers(&held.claim, Some(path), token.as_deref(), vault_id)? {
+            return Err(if held.own {
+                VaultError::WorkInProgress
+            } else {
+                VaultError::InUseByOtherProfile
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether the file `path` (and the key `vault_id`) that this profile's `removing` work made may be
+/// removed: no profile's active vault and no other reservation covers it. Any doubt is a no. Under
+/// the binding lock, held until the removal is done.
+pub fn removable(
+    env: &Environment,
+    _binding: &BindingLock,
+    path: Option<&Path>,
+    vault_id: Option<VaultId>,
+    removing: WorkKind,
+) -> bool {
+    let check = || -> Result<bool, VaultError> {
+        let token = match path {
+            Some(path) => identity(path)?,
+            None => None,
+        };
+        for held in claims(env, Scope::Remove { removing })? {
+            if covers(&held.claim, path, token.as_deref(), vault_id)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    check().unwrap_or(false)
+}
+
 /// `switch_active_with` for a vault of either mode. `fresh_publication`: the new vault starts
 /// pending even if it is the very file whose publication was confirmed (a recovered vault).
+#[cfg(test)]
 pub fn switch_active_to(
     env: &Environment,
     lock: &ConfigLock,
@@ -959,18 +1302,84 @@ pub fn switch_active_to(
 /// `switch_active_to` that runs `while_fenced` while the old vault's writers are fenced off, just
 /// before the config is replaced (Issue #51 Slice D: the last copy of a converted vault, so that no
 /// write to the old vault can be missing from the new one). If it fails, the config is not changed.
+#[cfg(test)]
 pub fn switch_active_fenced(
     env: &Environment,
-    _lock: &ConfigLock,
+    lock: &ConfigLock,
     new: &NewActive,
     location_approved: bool,
     keys: &dyn KeySource,
     fresh_publication: bool,
     while_fenced: &mut dyn FnMut() -> Result<(), VaultError>,
 ) -> Result<(), VaultError> {
+    let binding = BindingLock::acquire(env)?;
+    switch_active_bound(
+        env,
+        lock,
+        &binding,
+        new,
+        location_approved,
+        keys,
+        fresh_publication,
+        None,
+        while_fenced,
+    )
+}
+
+/// Issue #105: the switch that completes this profile's unfinished `completing` work (a creation
+/// committed, a restore or conversion activated), which may therefore take what that work reserved.
+#[allow(clippy::too_many_arguments)]
+pub fn switch_completing(
+    env: &Environment,
+    lock: &ConfigLock,
+    new: &NewActive,
+    location_approved: bool,
+    keys: &dyn KeySource,
+    fresh_publication: bool,
+    completing: WorkKind,
+    while_fenced: &mut dyn FnMut() -> Result<(), VaultError>,
+) -> Result<(), VaultError> {
+    let binding = BindingLock::acquire(env)?;
+    switch_active_bound(
+        env,
+        lock,
+        &binding,
+        new,
+        location_approved,
+        keys,
+        fresh_publication,
+        Some(completing),
+        while_fenced,
+    )
+}
+
+/// The switch, for a caller that already holds the binding lock (it checked, and perhaps made
+/// something, under the same lock: Issue #105). The claims are checked again here.
+#[allow(clippy::too_many_arguments)]
+pub fn switch_active_bound(
+    env: &Environment,
+    _lock: &ConfigLock,
+    binding: &BindingLock,
+    new: &NewActive,
+    location_approved: bool,
+    keys: &dyn KeySource,
+    fresh_publication: bool,
+    completing: Option<WorkKind>,
+    while_fenced: &mut dyn FnMut() -> Result<(), VaultError>,
+) -> Result<(), VaultError> {
     let new_path = new.path;
     if (new.mode == VaultMode::Encrypted) != new.vault_id.is_some() {
         return Err(VaultError::InvalidPath);
+    }
+    // Issue #105: one vault (file, identity or key) is held by at most one profile. Checked and made
+    // this profile's under one lock shared by all profiles, held until the config is replaced.
+    ensure_claimable(env, binding, new_path, new.vault_id, completing)?;
+    // Issue #105 (NEW-1): the active vault is left only once no manifest proven to have made it is
+    // left behind (else, no longer active, it would look unfinished and could be discarded with its
+    // key). A manifest that cannot be removed stops the switch here, before anything is fenced or
+    // written, so the vault stays active.
+    if let Ok(Active::Configured(config)) = resolve(env) {
+        crate::manage::forget_completed(env.profile_dir()?, &config)?;
     }
     let (fence, previous) = match resolve(env) {
         Ok(Active::Configured(config)) => {
@@ -1148,7 +1557,35 @@ pub fn withdraw_publication(env: &Environment) -> Result<Withdrawal, VaultError>
     Ok(outcome)
 }
 
+/// Issue #105: `withdraw_publication` for this profile and for every other profile of the Windows
+/// user, since the policy they are all judged by is shared. Any failure is an error, and the caller
+/// must then not initialize (some profiles may already be withdrawn: that is always safe).
+pub fn withdraw_all_publications(env: &Environment) -> Result<(), VaultError> {
+    if !env.management_enabled() {
+        return Ok(());
+    }
+    withdraw_publication(env)?;
+    let root = env.app_dir()?.join(PROFILES_DIR);
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(VaultError::Io),
+    };
+    let own = env.profile_dir.as_deref().and_then(Path::file_name);
+    for entry in entries {
+        let name = entry.map_err(|_| VaultError::Io)?.file_name();
+        let Some(scope) = ProfileScope::parse(&name.to_string_lossy()) else {
+            continue;
+        };
+        if Some(name.as_os_str()) != own {
+            withdraw_publication(&env.for_profile(&scope))?;
+        }
+    }
+    Ok(())
+}
+
 /// The global policy as `migrate_legacy_config` needs to know it.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyReadiness {
     /// Initialized, valid and supported, at this revision.
@@ -1159,6 +1596,7 @@ pub enum PolicyReadiness {
     Unknown,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Migration {
     /// No version 1 config (or vault management is disabled).
@@ -1175,6 +1613,11 @@ pub enum Migration {
 /// vault that cannot be checked now (busy, I/O) or a policy that cannot be read now defers the
 /// migration; nothing is decided from a transient failure. Never waits for the config lock and
 /// never changes a vault.
+///
+/// Issue #105: no longer run by the host. A profile's own config is always version 2, and the
+/// app directory's config.json of v0.1.0 (the only place a version 1 config could be) is never
+/// read or written. Kept with its tests until the PO decides about it (Slice 2).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn migrate_legacy_config(
     env: &Environment,
     policy: impl FnOnce() -> PolicyReadiness,
@@ -1293,6 +1736,8 @@ pub struct ActiveSpec {
     pub path: String,
     pub mode: VaultMode,
     pub vault_id: Option<VaultId>,
+    /// The selection the config records (a new one for every switch); None for the override.
+    pub selection_generation: Option<String>,
 }
 
 /// Holds the connection to the active vault for one host process.
@@ -1350,11 +1795,13 @@ impl Session {
                 path: path.to_string_lossy().into_owned(),
                 mode: VaultMode::Plain,
                 vault_id: None,
+                selection_generation: None,
             }),
             Active::Configured(config) => Ok(ActiveSpec {
                 path: config.active_vault,
                 mode: config.mode,
                 vault_id: config.vault_id,
+                selection_generation: config.selection_generation,
             }),
             Active::NotConfigured => Err(VaultError::NotConfigured),
         }
@@ -1421,6 +1868,10 @@ impl Session {
     /// Runs `f` in a write transaction, after confirming (under the write lock) that the
     /// vault is still the configured one. Otherwise nothing is written and the caller must not
     /// acknowledge, so the extension retries against the new vault.
+    ///
+    /// Issue #105: recording writes with `write_selected` (bound to a selection); this unbound
+    /// form is left to the tests.
+    #[cfg(test)]
     pub fn write(
         &mut self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<usize>,
@@ -1430,12 +1881,27 @@ impl Session {
 
     /// `revalidate: false` lets tests model a switch that lands between the revalidation in
     /// `open` and taking the write lock, the window the locked re-check exists for.
+    #[cfg(test)]
     fn write_with(
         &mut self,
         revalidate: bool,
         f: impl FnOnce(&Connection) -> rusqlite::Result<usize>,
     ) -> Result<(), VaultError> {
-        self.write_checked(revalidate, None, |db| {
+        self.write_checked(revalidate, None, None, |db| {
+            f(db).map(|_| ()).map_err(|_| VaultError::Db)
+        })
+    }
+
+    /// Issue #105: like `write`, but only into the selection `generation` (the config's
+    /// `selectionGeneration` when the event was accepted), checked under the write lock with the
+    /// rest. Any other selection — another vault, or the same vault selected again — fails with
+    /// `SelectionChanged` and nothing is written.
+    pub fn write_selected(
+        &mut self,
+        generation: &str,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<usize>,
+    ) -> Result<(), VaultError> {
+        self.write_checked(true, None, Some(generation), |db| {
             f(db).map(|_| ()).map_err(|_| VaultError::Db)
         })
     }
@@ -1496,13 +1962,14 @@ impl Session {
         ticket: &VaultTicket,
         f: impl FnOnce(&Connection) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.write_checked(true, Some(&ticket.path), f)
+        self.write_checked(true, Some(&ticket.path), None, f)
     }
 
     fn write_checked<T, E: From<VaultError>>(
         &mut self,
         revalidate: bool,
         expected: Option<&str>,
+        generation: Option<&str>,
         f: impl FnOnce(&Connection) -> Result<T, E>,
     ) -> Result<T, E> {
         let overridden = self.env.db_override.is_some();
@@ -1535,6 +2002,18 @@ impl Session {
                     self.reset();
                     return Err(VaultError::Switched.into());
                 }
+            }
+        }
+        // Checked against the config read just above, under the same write lock. The override has
+        // no selection, so a bound write never lands in it.
+        if let Some(generation) = generation {
+            let selected = match resolve(&env)? {
+                Active::Configured(config) => config.selection_generation,
+                _ => None,
+            };
+            if overridden || selected.as_deref() != Some(generation) {
+                drop(tx);
+                return Err(VaultError::SelectionChanged.into());
             }
         }
         // Any error from `f` drops `tx` uncommitted, rolling back everything `f` wrote.
@@ -1731,12 +2210,24 @@ pub mod tests {
             Self(dir)
         }
 
+        /// The app directory doubles as the profile's own directory: the tests from before Issue
+        /// #105 keep their config where they had it. Tests of profiles use `profile_env`.
         pub fn env(&self) -> Environment {
             Environment {
                 app_dir: Some(self.0.join("app")),
+                profile_dir: Some(self.0.join("app")),
                 db_override: None,
                 exe_dir: Some(self.0.join("exe")),
             }
+        }
+
+        /// Issue #105: the environment of the profile `scope`, as the host makes it.
+        pub fn profile_env(&self, scope: &str) -> Environment {
+            Environment {
+                profile_dir: None,
+                ..self.env()
+            }
+            .for_profile(&ProfileScope::parse(scope).expect("a valid test scope"))
         }
     }
 

@@ -2,6 +2,8 @@
 //! one URL. Each test has its own temp directory as `MEMOCAMPUS_APP_DIR` and a synthetic vault; no
 //! user data, policy or Chrome profile is touched.
 
+mod common;
+
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -22,7 +24,7 @@ impl TempDir {
     }
 
     fn vault(&self) -> PathBuf {
-        self.app_dir().join("memocampus.sqlite3")
+        common::profile_dir(&self.app_dir()).join("memocampus.sqlite3")
     }
 }
 
@@ -33,35 +35,16 @@ impl Drop for TempDir {
 }
 
 /// One host process, as Chrome starts one per message: every reply.
+/// Issue #105: as the extension sends it, for the test's Chrome profile (`common`).
 fn exchange(tmp: &TempDir, messages: &[Value]) -> Vec<Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_memocampus-native-host"))
-        .env("MEMOCAMPUS_APP_DIR", tmp.app_dir())
-        .env_remove("MEMOCAMPUS_DB")
-        .current_dir(&tmp.0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    for message in messages {
-        let body = serde_json::to_vec(message).unwrap();
-        stdin.write_all(&(body.len() as u32).to_ne_bytes()).unwrap();
-        stdin.write_all(&body).unwrap();
-    }
-    drop(stdin);
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    assert!(output.stderr.is_empty(), "host must not log");
-    let mut stdout = output.stdout.as_slice();
-    let mut replies = Vec::new();
-    let mut length = [0u8; 4];
-    while stdout.read_exact(&mut length).is_ok() {
-        let mut body = vec![0u8; u32::from_ne_bytes(length) as usize];
-        stdout.read_exact(&mut body).unwrap();
-        replies.push(serde_json::from_slice(&body).unwrap());
-    }
-    replies
+    let workdir = tmp.0.clone();
+    common::exchange_in(
+        &tmp.app_dir(),
+        |command| {
+            command.current_dir(&workdir);
+        },
+        messages,
+    )
 }
 
 fn call(tmp: &TempDir, message: Value) -> Value {
@@ -85,6 +68,8 @@ fn setup() -> TempDir {
         .unwrap()
         .initialize()
         .unwrap();
+    // Issue #105: recording started in the test profile, as its first-run step does.
+    common::start_recording(&tmp.app_dir());
     assert_eq!(
         call(
             &tmp,
@@ -218,8 +203,9 @@ impl Port {
             stdout,
         }
     }
+    /// Issue #105: wrapped with the test's profile, as the extension's port does it.
     fn send(&mut self, message: &Value) -> Value {
-        let body = serde_json::to_vec(message).unwrap();
+        let body = serde_json::to_vec(&common::wrap(common::SCOPE, message)).unwrap();
         self.stdin
             .write_all(&(body.len() as u32).to_ne_bytes())
             .unwrap();
@@ -350,7 +336,7 @@ fn a_url_is_previewed_then_deleted_whole_and_alone() {
     // A new visit of the URL is recorded again: the policy allows it.
     let ack = call(
         &tmp,
-        json!({ "type": "visit", "id": "a9", "url": A, "title": "again", "incognito": false, "visitedAt": T }),
+        json!({ "type": "visit", "id": "a9", "url": A, "title": "again", "incognito": false, "visitedAt": T, "recordingOccurredAt": T }),
     );
     assert_eq!(ack["ok"], true, "{ack}");
 }
@@ -599,7 +585,7 @@ fn apply(tmp: &TempDir, url: &str, action: &str, scope: Option<&str>, etag: &Val
 fn visit(tmp: &TempDir, id: &str, url: &str) -> Value {
     call(
         tmp,
-        json!({ "type": "visit", "id": id, "url": url, "title": "t", "incognito": false, "visitedAt": T }),
+        json!({ "type": "visit", "id": id, "url": url, "title": "t", "incognito": false, "visitedAt": T, "recordingOccurredAt": T }),
     )
 }
 

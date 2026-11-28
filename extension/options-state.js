@@ -4,6 +4,7 @@
 // memory only: it is never stored, so closing the page loses it.
 
 import { SearchError, callHost } from "./search-client.js";
+import { PROFILE_ERROR_CODES } from "./profile-scope.js";
 
 export const CATEGORY_KEYS = ["authentication", "credentials", "government", "webmail", "aiChats"];
 export const LAYER_KEYS = ["neverSave", "saveButNoMcp"];
@@ -27,8 +28,10 @@ const STATE_OF_CODE = {
   policy_busy: "busy",
   policy_unavailable: "unavailable",
 };
-// No answer from a host that runs this protocol.
-const NO_HOST_CODES = new Set(["host_unavailable", "timeout", "unknown_type"]);
+// No answer from a host that runs this protocol; or (Issue #105) none this profile can use: a host
+// to update, or a profile scope that is missing or damaged. Each keeps its code, so the page shows
+// its own text (`describeErrorCode`), never a generic failure.
+const NO_HOST_CODES = new Set(["host_unavailable", "timeout", "unknown_type", ...PROFILE_ERROR_CODES]);
 
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const isCount = (value) => Number.isSafeInteger(value) && value >= 1;
@@ -89,7 +92,8 @@ export async function loadActivePolicy({ send }) {
     const active = readActive(reply);
     if (!active) return { state: "invalid_response", code: "invalid_response" };
     // Version 1 is shown but not edited: changing it to 2 is an explicit migration (Slice 3).
-    return { state: "ready", active, editable: active.schemaVersion === 2 };
+    // Issue #105: the policy is shared, but starting to record is this profile's own step.
+    return { state: "ready", active, editable: active.schemaVersion === 2, profileRecording: typeof status.profileRecording === "string" ? status.profileRecording : null };
   } catch (error) {
     return failure(error);
   }

@@ -6245,5 +6245,109 @@
   "optionsDiscarded": {
     "message": "変更を破棄しました。",
     "description": "Privacy settings page (options-page.js). Status."
+  },
+  "errorProfileScopeUnavailable": {
+    "message": "このChromeプロファイルの識別情報を用意できないため、記録とVaultの操作を止めています。拡張機能を再読み込みしてください。",
+    "description": "Message for the error code \"profile_scope_unavailable\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorProfileScopeInvalid": {
+    "message": "このChromeプロファイルの識別情報が壊れているため、記録とVaultの操作を止めています。識別情報は自動では作り直しません（作り直すと、このプロファイルで選んだVaultとの対応が失われるためです）。",
+    "description": "Message for the error code \"profile_scope_invalid\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorProfileScopeRequired": {
+    "message": "Native HostがChromeプロファイルの識別情報を受け取れませんでした。拡張機能を再読み込みしてください。",
+    "description": "Message for the error code \"profile_scope_required\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorHostUpdateRequired": {
+    "message": "Windowsアプリ（Native Host）が古いため、記録とVaultの操作を止めています。Windowsアプリを新しいバージョンに更新してください。",
+    "description": "Message for the error code \"host_update_required\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorVaultInUseByOtherProfile": {
+    "message": "このVaultは、別のChromeプロファイルで使用中です。1つのVaultを使えるのは1つのプロファイルだけです。別のVaultを選ぶか、新しく作成してください。",
+    "description": "Message for the error code \"vault_in_use_by_other_profile\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorVaultBindingUnverifiable": {
+    "message": "このVaultを別のChromeプロファイルが使用していないことを確認できないため、選択しませんでした。",
+    "description": "Message for the error code \"vault_binding_unverifiable\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorVaultSelectionChanged": {
+    "message": "受け付けたときからVaultの選択が変わったため、保存せずに保留しました。",
+    "description": "Message for the error code \"vault_selection_changed\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorVaultSelectionRequired": {
+    "message": "保存先のVaultが決まっていないため、保存せずに保留しました。",
+    "description": "Message for the error code \"vault_selection_required\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorRecordingNotStarted": {
+    "message": "このChromeプロファイルでは、まだ記録を開始していません。Privacy設定で開始できます。",
+    "description": "Message for the error code \"recording_not_started\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorRecordingStateInvalid": {
+    "message": "このChromeプロファイルの記録開始の状態が壊れているため、記録を止めています。",
+    "description": "Message for the error code \"recording_state_invalid\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorRecordingStateUnavailable": {
+    "message": "このChromeプロファイルの記録開始の状態を読み取れないため、記録を止めています。",
+    "description": "Message for the error code \"recording_state_unavailable\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorMcpTargetPending": {
+    "message": "この開発版では、MCP連携を一時的に利用できません。ChromeプロファイルごとのVaultに合わせたMCP連携は、次の段階で提供します。MCPへの公開は承認されていません。",
+    "description": "Message for the error code \"mcp_target_pending\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorHeldFull": {
+    "message": "保留中のイベントが上限に達したため、配送を止めています。",
+    "description": "Message for the error code \"held_full\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "queueHeld": {
+    "message": "保存先のVaultを確定できず保留したイベント $count$件",
+    "description": "Side panel queue status line (Issue #105).",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "recordHeldCount": {
+    "message": "保存先のVaultを確定できず保留: $count$件",
+    "description": "Line of the \"record all tabs\" result (Issue #105).",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "badgeEventsHeld": {
+    "message": "保存先のVaultを確定できず保留したイベント $count$件",
+    "description": "Toolbar tooltip part (Issue #105).",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "optionsProfileStartHeading": {
+    "message": "このChromeプロファイルでは、まだ記録していません",
+    "description": "Options page: heading of the section shown when the policy is in use but this Chrome profile has not started recording (Issue #105)."
+  },
+  "optionsProfileStartText": {
+    "message": "Privacy設定は、このWindowsユーザーのすべてのChromeプロファイルで共通です。記録の開始とVaultは、Chromeプロファイルごとです。このプロファイル用のVaultを用意してから「このプロファイルで記憶を開始する」を押すと、記録が始まります。",
+    "description": "Options page: explanation of the profile start section (Issue #105). Quotes optionsProfileStartRecording."
+  },
+  "optionsProfileStartRecording": {
+    "message": "このプロファイルで記憶を開始する",
+    "description": "Options page: button that starts recording in this Chrome profile (Issue #105)."
+  },
+  "optionsProfileStarted": {
+    "message": "このプロファイルで記録を開始しました。",
+    "description": "Options page: result of starting recording in this profile (Issue #105)."
+  },
+  "optionsProfileStartFailed": {
+    "message": "このプロファイルで記録を開始できませんでした: $reason$",
+    "description": "Options page: failure of starting recording in this profile (Issue #105).",
+    "placeholders": {
+      "reason": {
+        "content": "$1"
+      }
+    }
   }
 }

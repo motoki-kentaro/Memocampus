@@ -1,6 +1,8 @@
 //! Launches that are not a double-click never show the guide: the host runs its Native
 //! Messaging loop and writes nothing but protocol frames to stdout.
 
+mod common;
+
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -50,7 +52,12 @@ fn nul_as_stdin_is_not_mistaken_for_a_double_click() {
 
 #[test]
 fn a_chrome_style_launch_answers_with_exactly_one_protocol_frame() {
-    let body = br#"{"type":"no_such_type","id":"e1"}"#;
+    // Issue #105: as the extension sends it, naming its Chrome profile.
+    let body = serde_json::to_vec(&common::wrap(
+        common::SCOPE,
+        &serde_json::json!({ "type": "no_such_type", "id": "e1" }),
+    ))
+    .unwrap();
     let mut input = (body.len() as u32).to_ne_bytes().to_vec();
     input.extend(body);
     let args = [

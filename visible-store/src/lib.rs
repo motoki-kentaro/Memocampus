@@ -111,6 +111,8 @@ pub enum VisibleError {
     ThumbnailMissing,
     /// What is stored is not a thumbnail the host would have written.
     ThumbnailInvalid,
+    /// Issue #105, Slice 1: MCP reads no vault until Slice 2 decides which profile's it reads.
+    TargetPending,
 }
 
 impl VisibleError {
@@ -136,6 +138,7 @@ impl VisibleError {
             Self::VaultDecryptFailed => "vault_decrypt_failed",
             Self::ThumbnailMissing => "thumbnail_missing",
             Self::ThumbnailInvalid => "thumbnail_invalid",
+            Self::TargetPending => "mcp_target_pending",
         }
     }
 }
@@ -338,6 +341,11 @@ enum Source {
     Active,
     /// A fixed path, accepted only while it is the active vault file itself.
     Pinned(PathBuf),
+    /// Issue #105, Slice 1: every Chrome profile now has its own active vault, and which one MCP
+    /// reads is decided in Slice 2. Until then the MCP server reads none: not the app directory's
+    /// config.json of earlier versions, not any profile's, not a `--vault` path. Every read is
+    /// refused with `mcp_target_pending`.
+    TargetPending,
     /// This crate's tests only: a vault read without the publication gate.
     #[cfg(test)]
     Ungated(PathBuf, VaultMode, Option<VaultId>),
@@ -369,16 +377,18 @@ impl VisibleStore {
         Ok(Self::with_policy(Source::Pinned(vault), app_dir, policy))
     }
 
-    /// The application directory `%LOCALAPPDATA%\Memocampus` (or `MEMOCAMPUS_APP_DIR`): pinned
-    /// to `vault` if given, else following the active vault.
+    /// The application directory `%LOCALAPPDATA%\Memocampus` (or `MEMOCAMPUS_APP_DIR`), as the MCP
+    /// server reads it.
+    ///
+    /// Issue #105, Slice 1: whether `vault` is given or not, the store reads no vault at all
+    /// (`Source::TargetPending`) until Slice 2 decides which profile's vault MCP reads. The
+    /// publication gate itself (`follow_active`, `pinned`) is unchanged for that.
     pub fn from_process(vault: Option<PathBuf>) -> Result<Self, VisibleError> {
         let policy = PolicyStore::from_process().map_err(|_| VisibleError::PolicyUnavailable)?;
         let app_dir = policy.app_dir().to_path_buf();
-        let source = match vault {
-            Some(vault) => Source::Pinned(vault),
-            None => Source::Active,
-        };
-        Ok(Self::with_policy(source, app_dir, policy))
+        // The path is not even looked at: no file is opened, compared or reported.
+        drop(vault);
+        Ok(Self::with_policy(Source::TargetPending, app_dir, policy))
     }
 
     /// This crate's tests: `vault` without the publication gate, as a plain vault.
@@ -439,6 +449,9 @@ impl VisibleStore {
 
     /// The publication gate: the vault to open now, and what admitted it.
     fn admit(&self) -> Result<(Target, Option<Admitted>), VisibleError> {
+        if matches!(self.source, Source::TargetPending) {
+            return Err(VisibleError::TargetPending);
+        }
         #[cfg(test)]
         if let Source::Ungated(path, mode, vault_id) = &self.source {
             let target = Target {

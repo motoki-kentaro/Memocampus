@@ -111,7 +111,9 @@ function fakeChrome() {
   const calls = { menus: [], updates: [], notifications: [], badge: [], titles: [], session: {} };
   const chrome = {
     i18n: chromeI18n,
-    runtime: { onStartup: on("startup"), onInstalled: on("installed"), onMessage: on("message"), sendMessage: async () => {}, sendNativeMessage() {}, connectNative() {}, lastError: undefined },
+    runtime: { onStartup: on("startup"), onInstalled: on("installed"), onMessage: on("message"), sendMessage: async () => {}, connectNative() {}, lastError: undefined,
+      // Issue #105: asked before a manual save whether the host keeps profiles apart.
+      sendNativeMessage: (_name, message, reply) => reply(message.type === "host_capabilities" ? { ok: true, type: "host_capabilities_result", requestId: message.requestId, capabilities: ["profile_scope_v1"] } : undefined) },
     webNavigation: { onBeforeNavigate: on("before"), onErrorOccurred: on("failed"), onCompleted: on("navigation"), onCommitted: on("committed"), onCreatedNavigationTarget: on("createdTarget"), onHistoryStateUpdated: on("historyState") },
     contextMenus: { create: (item, cb) => (calls.menus.push(item), cb?.()), onClicked: on("menuClick") },
     notifications: { create: async (id, options) => calls.notifications.push(options) },
@@ -120,7 +122,8 @@ function fakeChrome() {
     scripting: { executeScript: async () => [] },
     tabs: { onRemoved: on("tabRemoved"), onReplaced: on("tabReplaced"), get: async () => ({}) },
     storage: {
-      local: { get: async () => ({}), set: async () => {} },
+      // Kept, as chrome.storage.local keeps it (the profile scope must read back: Issue #105).
+      local: (() => { const data = {}; return { get: async (key) => (key in data ? { [key]: data[key] } : {}), set: async (items) => void Object.assign(data, items) }; })(),
       session: {
         get: async (key) => ({ [key]: calls.session[key] }),
         set: async (items) => Object.assign(calls.session, items),

@@ -6,6 +6,7 @@ pub mod navigation;
 pub mod page_metadata;
 pub mod policy;
 pub mod policy_store;
+pub mod profile_scope;
 pub mod public_suffix;
 pub mod schema;
 pub mod secure_vault;

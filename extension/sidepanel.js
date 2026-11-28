@@ -15,6 +15,7 @@ import { DELETE_TEXT, UNKNOWN_CODE, createDeleteDialog, createStatusNotice, dele
 import { createUrlHistory } from "./url-history.js";
 import { createVisitCalendar, formatDate, localDayBounds } from "./visit-calendar.js";
 import { t } from "./i18n.js";
+import { connectScopedPort, createScopeSource, scopedTransport } from "./profile-scope.js";
 
 const DEBOUNCE_MS = 200;
 
@@ -44,7 +45,14 @@ const dateChipText = document.querySelector("#visit-date-chip-text");
 const dateClear = document.querySelector("#visit-date-clear");
 const urlDeleteAll = document.querySelector("#url-delete-all");
 
-const send = chromeNativeTransport(chrome.runtime);
+// Issue #105: every request names this Chrome profile (asked of the service worker, which makes
+// it); only the capability question goes unwrapped.
+const scope = createScopeSource(chrome.runtime);
+const sendUnscoped = chromeNativeTransport(chrome.runtime);
+const send = scopedTransport(sendUnscoped, scope.get);
+/** A lasting port for this profile: the scope is known by the time a person acts. */
+const connectScoped = () => connectScopedPort(() => chrome.runtime.connectNative(HOST_NAME), scope.current());
+void scope.get().catch(() => {});
 const gate = createLatestGate();
 const openPrivacySettings = () => {
   chrome.runtime.openOptionsPage().catch(() => {});
@@ -59,7 +67,7 @@ let calendarSupported = null;
 let deleteSupported = null;
 const itemDialog = createItemDialog({ send, openPrivacySettings, onVaultUnavailable: () => void vaultPanel.refresh() });
 const deleteClient = createDeleteClient({
-  connect: () => chrome.runtime.connectNative(HOST_NAME),
+  connect: connectScoped,
   runtime: chrome.runtime,
   // The port ended or the Vault selection changed: everything shown from the old one is withdrawn.
   onInvalidated: (code) => {
@@ -132,7 +140,7 @@ const gallery = createImageGallery({
 
 // Saves finish in the service worker; refresh the Image tab only when that does not disturb the user.
 const pagePanel = createPagePanel({
-  connect: () => chrome.runtime.connectNative(HOST_NAME), runtime: chrome.runtime,
+  connect: connectScoped, runtime: chrome.runtime,
   isActive: () => tabs.current === "page",
   openUrl: (url) => { if (isWebUrl(url)) chrome.tabs.create({ url }).catch(() => {}); },
 });
@@ -179,8 +187,9 @@ function showPolicyStatus(status) {
   const text = describePolicyStatus(status);
   policyMessage.textContent = text;
   policyStatus.hidden = text === "";
-  // Only first use can be initialized; a damaged or lost policy is never offered a reset.
-  policyInitialize.hidden = !(status?.ok === true && status.state === "uninitialized");
+  // Only first use can be initialized; a damaged or lost policy is never offered a reset. Issue #105:
+  // a profile that has not started recording is sent to the same settings page to start it.
+  policyInitialize.hidden = !(status?.ok === true && (status.state === "uninitialized" || status.state === "not_started"));
 }
 
 async function requestPolicy(type) {
@@ -506,11 +515,13 @@ function chooseAction(select) {
 /** Learns once whether the host offers item actions; asked again after a failure. */
 async function checkItems() {
   if (itemsSupported !== null) return;
-  const answer = await checkHostCapabilities({ send });
+  const answer = await checkHostCapabilities({ send: sendUnscoped });
   if (!answer.ok || itemsSupported !== null) return;
-  itemsSupported = answer.vaultItems;
-  calendarSupported = answer.visitCalendar;
-  deleteSupported = answer.itemDelete;
+  // Issue #105: a host that cannot keep profiles apart is offered nothing that would talk to it (it
+  // could only refuse); the panel's status says to update it.
+  itemsSupported = answer.vaultItems && answer.profileScope;
+  calendarSupported = answer.visitCalendar && answer.profileScope;
+  deleteSupported = answer.itemDelete && answer.profileScope;
   urlHistory.setSupported(deleteSupported);
   updateDeleteAll();
   updateCalendarAvailability();

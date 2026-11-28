@@ -16,7 +16,8 @@ use crate::location::{self, Assessment, Verdict};
 use crate::policy_gate;
 use crate::search::request_id;
 use crate::vault::{
-    self, Active, ConfigLock, PolicyReadiness, PublicationChange, Session, VaultError,
+    self, Active, BindingLock, ConfigLock, KeyStore, NewActive, PublicationChange, Session,
+    VaultError, WorkKind,
 };
 use memocampus_native_host::active_vault::VaultMode;
 use memocampus_native_host::policy_store::{PolicyStore, StoreError};
@@ -176,24 +177,6 @@ pub fn status(session: &Session) -> Value {
     status
 }
 
-/// The global policy, as publication decisions need it (see `vault::migrate_legacy_config`).
-pub fn policy_readiness(env: &vault::Environment) -> PolicyReadiness {
-    let Some(store) = env
-        .app_dir
-        .clone()
-        .and_then(|dir| PolicyStore::new(dir).ok())
-    else {
-        return PolicyReadiness::Unknown;
-    };
-    match store.load() {
-        Ok(snapshot) => PolicyReadiness::Ready(snapshot.policy.revision),
-        Err(StoreError::Missing | StoreError::Invalid | StoreError::Unsupported) => {
-            PolicyReadiness::NotReady
-        }
-        Err(_) => PolicyReadiness::Unknown,
-    }
-}
-
 fn policy_failure(error: StoreError) -> Failure {
     let code = match error {
         StoreError::Missing => policy_gate::NOT_INITIALIZED,
@@ -278,6 +261,13 @@ fn normalize_new(target: &Path) -> Result<PathBuf, Failure> {
     let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(VaultError::InvalidPath.into());
     };
+    // Issue #105 (re-review NEW-2): a name Win32 would open as another (trailing dots or spaces
+    // dropped, or a stream of another file after `:`) is refused, so a new vault's name is the
+    // name of the file it makes. The parent's names are resolved by `canonicalize` below.
+    let text = name.to_string_lossy();
+    if text.contains(':') || text.ends_with(['.', ' ']) {
+        return Err(VaultError::InvalidPath.into());
+    }
     let parent = std::fs::canonicalize(parent).map_err(|_| VaultError::ParentMissing)?;
     Ok(location::simplify(&parent).join(name))
 }
@@ -320,13 +310,80 @@ fn check_location(assessment: &Assessment, target: &Path, approve: bool) -> Resu
     }
 }
 
+/// Issue #105: what the unfinished vault operations recorded in the profile directory `dir` reserve,
+/// but `exclude` (the one a check is about). `active`: that profile's active vault (path, vault id):
+/// an operation that already became it reserves nothing more. Any manifest that cannot be read is an
+/// error.
+pub(crate) fn work_claims(
+    dir: &Path,
+    active: Option<&crate::vault::Config>,
+    exclude: Option<WorkKind>,
+) -> Result<Vec<vault::Claim>, ()> {
+    let mut claims = Vec::new();
+    for kind in [WorkKind::Create, WorkKind::Restore, WorkKind::Convert] {
+        if exclude == Some(kind) {
+            continue;
+        }
+        let claim = match kind {
+            WorkKind::Create => encrypted::claim_at(dir, active)?,
+            WorkKind::Restore => restore::claim_at(dir, active)?,
+            WorkKind::Convert => convert::claim_at(dir, active)?,
+        };
+        claims.extend(claim);
+    }
+    Ok(claims)
+}
+
+/// Issue #105 (NEW-1): before the profile's active vault `config` is left, the manifests of work
+/// proven to have become it (a creation, restore or conversion whose manifest a crash or a held file
+/// left behind) are removed: once it is no longer active, nothing could tell them from unfinished
+/// work, and a discard or cancel would remove the vault and its key. Only those manifests go, never a
+/// vault or a key, and one that cannot be removed stops the switch (`vault_busy`), the vault staying
+/// active. A manifest that is not proven complete (unreadable, another file, another vault id) is left
+/// as it is.
+pub(crate) fn forget_completed(
+    dir: &Path,
+    config: &crate::vault::Config,
+) -> Result<(), VaultError> {
+    let proven = [
+        (encrypted::completed_at(dir, config), encrypted::MANIFEST),
+        (restore::completed_at(dir, config), restore::MANIFEST),
+        (convert::completed_at(dir, config), convert::MANIFEST),
+    ];
+    for (completed, name) in proven {
+        if !completed {
+            continue;
+        }
+        match std::fs::remove_file(dir.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(VaultError::Busy),
+        }
+    }
+    Ok(())
+}
+
+/// Makes `target` this profile's active vault, under the binding lock the caller took before it
+/// checked (and, for a new vault, made) it.
 fn activate(
     session: &mut Session,
     lock: &ConfigLock,
+    binding: &BindingLock,
     target: &Path,
     location_approved: bool,
 ) -> Result<Value, Failure> {
-    vault::switch_active(&session.env, lock, target, location_approved)?;
+    let keys = KeyStore::of(&session.env);
+    vault::switch_active_bound(
+        &session.env,
+        lock,
+        binding,
+        &NewActive::plain(target),
+        location_approved,
+        &keys,
+        false,
+        None,
+        &mut || Ok(()),
+    )?;
     session.reset();
     Ok(json!({ "path": display(target), "status": status(session) }))
 }
@@ -359,9 +416,13 @@ fn create(session: &mut Session, dialogs: &dyn Dialogs, message: &Value) -> Resu
     let assessment = location::probe(&target, session.env.exe_dir.as_deref());
     let location_approved = check_location(&assessment, &target, approved(message))?;
     let lock = ConfigLock::acquire(&session.env)?;
+    // Issue #105: nothing is made where any profile holds something (a vault whose file is gone, a
+    // reserved file), checked and made under one binding lock.
+    let binding = BindingLock::acquire(&session.env)?;
+    vault::ensure_claimable(&session.env, &binding, &target, None, None)?;
     vault::create_vault(&target)
         .map_err(|error| Failure::with(error.code(), json!({ "path": display(&target) })))?;
-    activate(session, &lock, &target, location_approved).map_err(|mut failure| {
+    activate(session, &lock, &binding, &target, location_approved).map_err(|mut failure| {
         // The new vault exists but is not active; it can be opened later.
         failure.extra.insert("path".into(), display(&target).into());
         failure.extra.insert("created".into(), true.into());
@@ -385,14 +446,21 @@ fn open(session: &mut Session, dialogs: &dyn Dialogs, message: &Value) -> Result
     let assessment = location::probe(&target, session.env.exe_dir.as_deref());
     // Location first: a rejected (e.g. network) file is never opened by SQLite.
     let location_approved = check_location(&assessment, &target, approved(message))?;
+    // Issue #105: before the file is even opened (opening may roll back a journal): no other
+    // profile's vault or reserved file, and none of this profile's unfinished work, checked and
+    // switched to under one binding lock.
+    let lock = ConfigLock::acquire(&session.env)?;
+    let binding = BindingLock::acquire(&session.env)?;
+    vault::ensure_claimable(&session.env, &binding, &target, None, None)?;
     // Issue #51 Slice B: a file that is not plain SQLite may be an encrypted vault.
-    if let Some(opened) = encrypted::open_existing(session, &target, location_approved)? {
+    if let Some(opened) =
+        encrypted::open_existing(session, &lock, &binding, &target, location_approved)?
+    {
         return Ok(opened);
     }
     vault::open_vault_checked(&target)
         .map_err(|error| Failure::with(error.code(), json!({ "path": display(&target) })))?;
-    let lock = ConfigLock::acquire(&session.env)?;
-    activate(session, &lock, &target, location_approved)
+    activate(session, &lock, &binding, &target, location_approved)
 }
 
 /// Backs up the vault the user saw: `expectedVaultToken` is the `vaultToken` of the status the panel

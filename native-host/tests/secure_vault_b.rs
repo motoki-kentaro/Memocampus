@@ -10,9 +10,9 @@ use memocampus_native_host::secure_vault::secret::{CipherSalt, VaultId, VaultKey
 use memocampus_native_host::secure_vault::{cipher, key_store, recovery, sidecar, spell};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+
+mod common;
 
 struct TempDir(PathBuf);
 
@@ -43,34 +43,22 @@ impl Drop for TempDir {
 }
 
 /// One host process with `app` as its application directory; also returns its raw stdout.
+/// Issue #105: as the extension sends it, for the test's Chrome profile (`common`).
 fn host_raw(app: &Path, messages: &[Value]) -> (Vec<Value>, Vec<u8>) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_memocampus-native-host"))
-        .env("MEMOCAMPUS_APP_DIR", app)
-        .env_remove("MEMOCAMPUS_DB")
-        .current_dir(app)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    for message in messages {
-        let body = serde_json::to_vec(message).unwrap();
-        stdin.write_all(&(body.len() as u32).to_ne_bytes()).unwrap();
-        stdin.write_all(&body).unwrap();
-    }
-    drop(stdin);
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    assert!(output.stderr.is_empty(), "the host never logs");
-    let mut stdout = output.stdout.as_slice();
-    let (mut responses, mut length) = (Vec::new(), [0u8; 4]);
-    while stdout.read_exact(&mut length).is_ok() {
-        let mut body = vec![0u8; u32::from_ne_bytes(length) as usize];
-        stdout.read_exact(&mut body).unwrap();
-        responses.push(serde_json::from_slice(&body).unwrap());
-    }
-    (responses, output.stdout)
+    let workdir = app.to_owned();
+    common::exchange_scoped_raw(
+        app,
+        common::SCOPE,
+        |command| {
+            command.current_dir(&workdir);
+        },
+        messages,
+    )
+}
+
+/// The test profile's directory in `app`: its config.json lives there (Issue #105).
+fn profile(app: &Path) -> PathBuf {
+    common::profile_dir(app)
 }
 
 fn one(app: &Path, message: Value) -> Value {
@@ -85,14 +73,16 @@ fn status(app: &Path) -> Value {
 
 fn visit(id: &str, url: &str) -> Value {
     json!({ "type": "visit", "id": id, "url": url, "title": "CANARY title", "incognito": false,
-            "visitedAt": "2026-11-09T10:00:00.000Z" })
+            "visitedAt": "2026-11-09T10:00:00.000Z", "recordingOccurredAt": "2026-11-09T10:00:00.000Z" })
 }
 
+/// Issue #105: and recording started in the test profile, as its first-run step does.
 fn init_policy(app: &Path) {
     memocampus_native_host::policy_store::PolicyStore::new(app.to_owned())
         .unwrap()
         .initialize()
         .unwrap();
+    common::start_recording(app);
 }
 
 /// Begins a creation at `target`; returns the spell (43 base64url characters).
@@ -163,7 +153,7 @@ fn salt_of(path: &Path) -> CipherSalt {
 }
 
 fn config(app: &Path) -> Option<active_vault::Config> {
-    active_vault::read_config(app).unwrap()
+    active_vault::read_config(&profile(app)).unwrap()
 }
 
 /// The key of the active encrypted vault, from the key store (test-side check only).
@@ -340,7 +330,7 @@ fn an_encrypted_vault_is_created_only_after_its_whole_spell_is_entered_again() {
     assert!(!PathBuf::from(format!("{}.pending", target.display())).exists());
     // The vault id is the one the file's salt names.
     assert_eq!(active.vault_id, Some(recovery::vault_id(&salt_of(&target))));
-    assert!(!app.join("vault-create.json").exists());
+    assert!(!profile(&app).join("vault-create.json").exists());
 
     // Writes and reads go to the encrypted vault; nothing readable is at rest.
     let acked = one(&app, visit("v1", "https://public.test/CANARY-url"));
@@ -389,14 +379,17 @@ fn a_cancelled_or_abandoned_creation_leaves_nothing_and_never_touches_the_active
         one(&app, json!({ "type": "vault_create", "path": plain }))["ok"],
         true
     );
-    let before = std::fs::read(app.join("config.json")).unwrap();
+    let before = std::fs::read(profile(&app).join("config.json")).unwrap();
     let target = tmp.0.join("enc.sqlite3");
     begin(&app, &target);
     // The plain vault stays active and writable meanwhile.
     assert_eq!(one(&app, visit("p1", "https://public.test/a"))["ok"], true);
     let cancelled = one(&app, json!({ "type": "vault_create_encrypted_cancel" }));
     assert_eq!(cancelled["ok"], true, "{cancelled}");
-    assert_eq!(std::fs::read(app.join("config.json")).unwrap(), before);
+    assert_eq!(
+        std::fs::read(profile(&app).join("config.json")).unwrap(),
+        before
+    );
     let left: Vec<String> = files(&tmp.0)
         .into_iter()
         .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
@@ -408,7 +401,7 @@ fn a_cancelled_or_abandoned_creation_leaves_nothing_and_never_touches_the_active
         .collect();
     assert!(left.is_empty(), "{left:?}");
     assert!(std::fs::read_dir(app.join("keys")).map_or(true, |dir| dir.count() == 0));
-    assert!(!app.join("vault-create.json").exists());
+    assert!(!profile(&app).join("vault-create.json").exists());
     // The confirmation of a cancelled creation is refused.
     assert_eq!(
         commit(&app, &another_spell())["error"],
@@ -433,7 +426,8 @@ fn a_commit_interrupted_after_promotion_completes_on_retry_with_the_same_key() {
     let target = tmp.0.join("enc.sqlite3");
     let shown = begin(&app, &target);
     let manifest: Value =
-        serde_json::from_slice(&std::fs::read(app.join("vault-create.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(profile(&app).join("vault-create.json")).unwrap())
+            .unwrap();
     let id = VaultId::parse_hex(manifest["vaultId"].as_str().unwrap()).unwrap();
     // A crash after the key entry was promoted, before the vault file was.
     std::fs::rename(
@@ -446,7 +440,7 @@ fn a_commit_interrupted_after_promotion_completes_on_retry_with_the_same_key() {
     assert_eq!(done["ok"], true, "{done}");
     assert_eq!(config(&app).unwrap().vault_id, Some(id));
     assert!(!key_store::pending_path(&app, &id).exists());
-    assert!(!app.join("vault-create.json").exists());
+    assert!(!profile(&app).join("vault-create.json").exists());
     assert_eq!(status(&app)["state"], "ready");
 }
 
@@ -687,15 +681,15 @@ fn an_encrypted_vault_is_backed_up_only_encrypted_and_switches_both_ways() {
     assert_eq!(names.len(), 1, "one complete file, nothing partial");
     let bytes = std::fs::read(names[0].path()).unwrap();
     assert!(!contains(&bytes, "SQLite format 3"), "never a plain copy");
-    // Publication decisions work as for a plain vault.
-    let confirmed = one(
+    // Publication decisions work as for a plain vault. Issue #105, Slice 1: the product records no
+    // new approval (`mcp_target_pending`); an existing one is shown as for a plain vault.
+    let refused = one(
         &app,
         json!({ "type": "vault_publication_confirm", "expectedVaultToken": token }),
     );
-    assert_eq!(
-        confirmed["status"]["publication"], "confirmed",
-        "{confirmed}"
-    );
+    assert_eq!(refused["error"], "mcp_target_pending", "{refused}");
+    common::confirm_publication(&app);
+    assert_eq!(status(&app)["publication"], "confirmed");
     // To the plain vault and back: the encrypted vault opens with its key, decision kept for the
     // same file.
     assert_eq!(
@@ -720,7 +714,8 @@ fn an_encrypted_vault_is_backed_up_only_encrypted_and_switches_both_ways() {
 fn an_unreadable_creation_record_can_still_be_discarded_and_blocks_nothing_else() {
     let tmp = TempDir::new();
     let app = tmp.app();
-    std::fs::write(app.join("vault-create.json"), b"{ damaged").unwrap();
+    std::fs::create_dir_all(profile(&app)).unwrap();
+    std::fs::write(profile(&app).join("vault-create.json"), b"{ damaged").unwrap();
     assert_eq!(status(&app)["creationPending"], "");
     let target = tmp.0.join("enc.sqlite3");
     let refused = one(
@@ -732,7 +727,7 @@ fn an_unreadable_creation_record_can_still_be_discarded_and_blocks_nothing_else(
         one(&app, json!({ "type": "vault_create_encrypted_cancel" }))["ok"],
         true
     );
-    assert!(!app.join("vault-create.json").exists());
+    assert!(!profile(&app).join("vault-create.json").exists());
     assert_eq!(status(&app)["creationPending"], json!(null));
     init_policy(&app);
     create(&app, &target);
@@ -832,7 +827,7 @@ fn a_vault_of_an_earlier_scheme_is_refused_as_unsupported_and_left_as_it_is() {
     assert_eq!(opened["error"], "vault_legacy_unsupported", "{opened}");
     // An earlier config naming it: the status says so, and nothing is offered for it.
     std::fs::write(
-        app.join("config.json"),
+        profile(&app).join("config.json"),
         serde_json::to_vec(&active_vault::Config::encrypted(
             target.to_string_lossy().into_owned(),
             false,
@@ -859,7 +854,7 @@ fn a_creation_begun_by_an_earlier_scheme_cannot_complete_and_is_discarded() {
     let target = tmp.0.join("enc.sqlite3");
     let shown = begin(&app, &target);
     // As an earlier build recorded it (manifest version 1, with a sidecar): unreadable here.
-    let path = app.join("vault-create.json");
+    let path = profile(&app).join("vault-create.json");
     let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     manifest["version"] = 1.into();
     std::fs::write(&path, manifest.to_string()).unwrap();

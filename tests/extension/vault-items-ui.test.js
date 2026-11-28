@@ -5,6 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { imageSummary, loadSidePanel, pages, settle, tokenOf } from "./fake-dom.js";
+import { scopedForHost, profileDir, startRecordingFor } from "./real-processes.js";
 const allText = (el) => [el.textContent, ...el.children.map(allText)].join(" ").replace(/\s+/g, " ").trim();
 
 const ITEMS = ["navigation_v1", "vault_items_v1"];
@@ -386,7 +387,7 @@ test("end to end with the real host: a URL hidden and published, a visit, a URL 
   const children = [];
   let closing = false;
   const frame = (child, message) => {
-    const body = Buffer.from(JSON.stringify(message), "utf8");
+    const body = Buffer.from(JSON.stringify(scopedForHost(message)), "utf8");
     const length = Buffer.alloc(4);
     length.writeUInt32LE(body.length);
     child.stdin.write(Buffer.concat([length, body]));
@@ -405,7 +406,7 @@ test("end to end with the real host: a URL hidden and published, a visit, a URL 
         if (out.length < 4) return reject(new Error("no answer"));
         resolve(JSON.parse(out.subarray(4, 4 + out.readUInt32LE(0)).toString("utf8")));
       });
-      const body = Buffer.from(JSON.stringify(message), "utf8");
+      const body = Buffer.from(JSON.stringify(scopedForHost(message)), "utf8");
       const length = Buffer.alloc(4);
       length.writeUInt32LE(body.length);
       child.stdin.end(Buffer.concat([length, body]));
@@ -432,12 +433,13 @@ test("end to end with the real host: a URL hidden and published, a visit, a URL 
     });
     return port;
   };
-  const vault = path.join(appDir, "memocampus.sqlite3");
+  const vault = path.join(profileDir(appDir), "memocampus.sqlite3");
   const A = "https://forum.test/thread/1?page=2";
   const B = "https://blog.test/post";
   try {
     const { seedLegacyPolicy } = await import("./real-processes.js");
     seedLegacyPolicy(appDir);
+    startRecordingFor(appDir);
     assert.equal((await call({ type: "vault_create", requestId: "c", useDefault: true })).ok, true);
     const db = new DatabaseSync(vault);
     try {

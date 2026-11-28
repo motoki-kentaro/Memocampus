@@ -21,8 +21,9 @@ import { describeQueueStatus } from "../../extension/queue-text.js";
 import { evaluatePolicy } from "../../extension/policy.js";
 import defaults from "../../extension/policy-defaults.json" with { type: "json" };
 import { extensionDir } from "./fake-dom.js";
-import { confirmPublication, startMcp } from "./real-processes.js";
+import { REAL_SCOPE, confirmPublication, startMcp, scopedForHost, profileDir, startRecordingFor } from "./real-processes.js";
 import { chromeI18n } from "./i18n-mock.js";
+import { TEST_SELECTION, asScopedHost } from "./profile-fixtures.js";
 
 const T0 = Date.UTC(2026, 10, 6, 12, 0, 0);
 const at = (seconds) => T0 + seconds * 1000;
@@ -362,13 +363,13 @@ test("events of one tab keep their order while another tab is waiting", async ()
 test("the host's capabilities: navigation_v1 only when named; an old host is told apart from a stopped one", async () => {
   const id = () => "r1";
   const answer = (response) => checkHostCapabilities({ send: async () => response, createId: id });
-  assert.deepEqual(await answer({ ok: true, type: "host_capabilities_result", requestId: "r1", capabilities: [CAPABILITY_NAVIGATION] }), { ok: true, navigation: true, vaultItems: false, visitCalendar: false, itemDelete: false });
-  assert.deepEqual(await answer({ ok: true, type: "host_capabilities_result", requestId: "r1", capabilities: [CAPABILITY_NAVIGATION, "vault_items_v1"] }), { ok: true, navigation: true, vaultItems: true, visitCalendar: false, itemDelete: false });
-  assert.deepEqual(await answer({ ok: true, type: "host_capabilities_result", requestId: "r1", capabilities: [CAPABILITY_NAVIGATION, "vault_items_v1", "visit_calendar_v1"] }), { ok: true, navigation: true, vaultItems: true, visitCalendar: true, itemDelete: false });
-  assert.deepEqual(await answer({ ok: true, type: "host_capabilities_result", requestId: "r1", capabilities: ["item_delete_v1"] }), { ok: true, navigation: false, vaultItems: false, visitCalendar: false, itemDelete: true });
-  assert.deepEqual(await answer({ ok: true, type: "host_capabilities_result", requestId: "r1", capabilities: ["visit_calendar_v1"] }), { ok: true, navigation: false, vaultItems: false, visitCalendar: true, itemDelete: false });
-  assert.deepEqual(await answer({ ok: true, type: "host_capabilities_result", requestId: "r1", capabilities: ["something_else"] }), { ok: true, navigation: false, vaultItems: false, visitCalendar: false, itemDelete: false });
-  assert.deepEqual(await answer({ ok: false, eventId: null, error: "unknown_type" }), { ok: true, navigation: false, vaultItems: false, visitCalendar: false, itemDelete: false }, "a host from before #41");
+  assert.deepEqual(await answer({ ok: true, type: "host_capabilities_result", requestId: "r1", capabilities: [CAPABILITY_NAVIGATION] }), { ok: true, navigation: true, vaultItems: false, visitCalendar: false, itemDelete: false, profileScope: false });
+  assert.deepEqual(await answer({ ok: true, type: "host_capabilities_result", requestId: "r1", capabilities: [CAPABILITY_NAVIGATION, "vault_items_v1"] }), { ok: true, navigation: true, vaultItems: true, visitCalendar: false, itemDelete: false, profileScope: false });
+  assert.deepEqual(await answer({ ok: true, type: "host_capabilities_result", requestId: "r1", capabilities: [CAPABILITY_NAVIGATION, "vault_items_v1", "visit_calendar_v1"] }), { ok: true, navigation: true, vaultItems: true, visitCalendar: true, itemDelete: false, profileScope: false });
+  assert.deepEqual(await answer({ ok: true, type: "host_capabilities_result", requestId: "r1", capabilities: ["item_delete_v1"] }), { ok: true, navigation: false, vaultItems: false, visitCalendar: false, itemDelete: true, profileScope: false });
+  assert.deepEqual(await answer({ ok: true, type: "host_capabilities_result", requestId: "r1", capabilities: ["visit_calendar_v1"] }), { ok: true, navigation: false, vaultItems: false, visitCalendar: true, itemDelete: false, profileScope: false });
+  assert.deepEqual(await answer({ ok: true, type: "host_capabilities_result", requestId: "r1", capabilities: ["something_else"] }), { ok: true, navigation: false, vaultItems: false, visitCalendar: false, itemDelete: false, profileScope: false });
+  assert.deepEqual(await answer({ ok: false, eventId: null, error: "unknown_type" }), { ok: true, navigation: false, vaultItems: false, visitCalendar: false, itemDelete: false, profileScope: false }, "a host from before #41");
   for (const response of [
     { ok: true, type: "host_capabilities_result", requestId: "other", capabilities: [CAPABILITY_NAVIGATION] },
     { ok: true, type: "policy_result", requestId: "r1", capabilities: [CAPABILITY_NAVIGATION] },
@@ -404,10 +405,11 @@ function fakeStorage() {
 }
 
 const allowAll = { current: async () => ({ ok: true, version: "v" }), evaluate: async (urls) => ({ ok: true, version: "v", decisions: new Map(urls.map((url) => [url, "allow"])) }) };
-const plainVisit = (id, url = A) => ({ type: "visit", id, url, title: "t", incognito: false, visitedAt: iso(0) });
+// Issue #105: queued as the worker queues it, naming the selection it was accepted for.
+const plainVisit = (id, url = A) => ({ type: "visit", id, url, title: "t", incognito: false, visitedAt: iso(0), selectionGeneration: TEST_SELECTION });
 const navVisit = (id, url = A, navigation = nav({ sourceVisitId: null })) => ({ ...plainVisit(id, url), navigation });
 
-/** A host like the Rust one: `mode` "modern" stores navigations, "old" ignores them. */
+/** A host like the Rust one: `mode` "modern" stores navigations, "old" ignores them. Both keep profiles apart (Issue #105). */
 function queueHost({ mode = "modern" } = {}) {
   const host = {
     mode,
@@ -420,7 +422,7 @@ function queueHost({ mode = "modern" } = {}) {
     async capabilities() {
       host.capabilityChecks += 1;
       if (host.down) return { ok: false, code: "host_unavailable" };
-      return { ok: true, navigation: host.mode === "modern" };
+      return { ok: true, navigation: host.mode === "modern", profileScope: true };
     },
     async send(event) {
       if (host.down) throw new QueueError("host_unavailable");
@@ -440,13 +442,13 @@ function makeQueue(host, { policy = allowAll } = {}) {
   return { queue, storage, pending: () => storage.data.get(QUEUE_KEY) ?? [], dead: () => storage.data.get(DEAD_LETTER_KEY) ?? [], stats: () => storage.data.get(STATS_KEY) ?? {} };
 }
 
-test("plain visits are delivered as before, without asking for capabilities", async () => {
+test("plain visits are delivered as before, the host asked once per delivery run (Issue #105)", async () => {
   const host = queueHost();
   const { queue, pending } = makeQueue(host);
   await queue.enqueueAll([plainVisit("p1"), plainVisit("p2")]);
   assert.equal(await queue.flush(), null);
   assert.deepEqual(pending(), []);
-  assert.equal(host.capabilityChecks, 0);
+  assert.equal(host.capabilityChecks, 1, "whether it keeps profiles apart, before anything is sent");
   assert.ok(host.sent.every((event) => !Object.hasOwn(event, "navigation")));
 });
 
@@ -633,7 +635,7 @@ function swHost({ capability = "modern" } = {}) {
   return host;
 }
 
-async function startWorker({ host = swHost(), session = new Map(), local = new Map(), tabs = {}, frames = {}, transport = null, readPage = null } = {}) {
+async function startWorker({ host = swHost(), session = new Map(), local = new Map(), tabs = {}, frames = {}, transport = null, readPage = null, starts = false } = {}) {
   const listeners = {};
   const on = (name) => ({ addListener: (fn) => ((listeners[name] ??= []).push(fn)) });
   const badge = { text: "", title: "" };
@@ -661,9 +663,16 @@ async function startWorker({ host = swHost(), session = new Map(), local = new M
         runtime.lastError = undefined;
         return;
       }
-      reply(clone(host.respond(clone(message))));
+      // Issue #105: a host from before #41 is also one from before #105: it knows no wrapper and
+      // answers it as an unknown event. A modern one takes the request out of it.
+      if (host.capability !== "modern") {
+        reply(clone(message.type === "scoped_request" ? { ok: false, eventId: null, error: "unknown_type" } : host.respond(clone(message))));
+        return;
+      }
+      reply(clone(scopedHost(clone(message))));
     },
   };
+  const scopedHost = asScopedHost((request) => host.respond(request));
   globalThis.chrome = {
     i18n: chromeI18n,
     runtime,
@@ -727,6 +736,9 @@ async function startWorker({ host = swHost(), session = new Map(), local = new M
       tabOf(tabId, options.incognito);
       tabs[tabId].url = url;
       frames[tabId] = documentId;
+      // Issue #105 (`starts`): the navigation's start is seen, as Chrome reports it, so a profile with its
+      // own start of recording can place the visit after it.
+      if (starts) await fire("before", { tabId, frameId: 0, url, timeStamp: at(options.seconds ?? 0) + 100 });
       await fire("committed", commit(tabId, documentId, url, options));
       await fire("completed", { tabId, frameId: 0, documentId, url, timeStamp: at(options.seconds ?? 0) + 500 });
     },
@@ -747,14 +759,16 @@ async function startWorker({ host = swHost(), session = new Map(), local = new M
 }
 
 
-test("with a host from before #41 visits are still recorded, without navigation, and the loss is shown", async () => {
+test("with a host from before #41 (and so from before #105) nothing is recorded or kept, and the update is asked for", async () => {
   const worker = await startWorker({ host: swHost({ capability: "old" }) });
   await worker.document(1, "d1", A, { transitionType: "typed" });
   await worker.document(1, "d2", B);
-  assert.deepEqual(worker.visits().map((event) => [event.url, Object.hasOwn(event, "navigation")]), [[A, false], [B, false]]);
-  const status = await worker.message({ type: "queue-status" });
-  assert.equal(status.navigationNotStored, 2);
-  assert.match(worker.badge.title, /遷移情報を保存できなかった訪問 2件/);
+  // Issue #105: it cannot tell profiles apart, so it is sent nothing it could store in the vault of
+  // v0.1.0: the visits are not even queued.
+  assert.deepEqual(worker.visits(), []);
+  assert.deepEqual(worker.host.received, []);
+  assert.deepEqual(worker.local.get(QUEUE_KEY) ?? [], []);
+  assert.match(worker.badge.title, /Windowsアプリ（Native Host）が古いため/);
   assert.equal(worker.badge.text, "!");
 });
 
@@ -796,9 +810,9 @@ test("end to end with the real host: navigations stored in a fresh schema 10 vau
       child.on("close", () => {
         const out = Buffer.concat(chunks);
         if (out.length < 4) return reject(new Error("no answer"));
-        resolve(JSON.parse(out.subarray(4, 4 + out.readUInt32LE(0)).toString("utf8")));
+        const answer = JSON.parse(out.subarray(4, 4 + out.readUInt32LE(0)).toString("utf8")); resolve(answer);
       });
-      const body = Buffer.from(JSON.stringify(message), "utf8");
+      const body = Buffer.from(JSON.stringify(scopedForHost(message)), "utf8");
       const length = Buffer.alloc(4);
       length.writeUInt32LE(body.length);
       child.stdin.end(Buffer.concat([length, body]));
@@ -806,9 +820,11 @@ test("end to end with the real host: navigations stored in a fresh schema 10 vau
   try {
     const { seedLegacyPolicy } = await import("./real-processes.js");
     seedLegacyPolicy(appDir);
+    startRecordingFor(appDir);
     assert.equal((await call({ type: "vault_create", requestId: "c", useDefault: true })).ok, true);
-    assert.deepEqual((await call({ type: "host_capabilities", requestId: "h" })).capabilities, [CAPABILITY_NAVIGATION, "vault_items_v1", "visit_calendar_v1", "item_delete_v1", "history_v1"]);
-    const worker = await startWorker({ transport: call });
+    assert.deepEqual((await call({ type: "host_capabilities", requestId: "h" })).capabilities, [CAPABILITY_NAVIGATION, "vault_items_v1", "visit_calendar_v1", "item_delete_v1", "history_v1", "profile_scope_v1"]);
+    // Issue #105: the worker of the test profile (its scope already made), as the real host knows it.
+    const worker = await startWorker({ transport: call, local: new Map([["profileScope", REAL_SCOPE]]), starts: true });
     await worker.document(1, "d1", A, { transitionType: "typed", qualifiers: ["from_address_bar"] });
     await worker.document(1, "d2", B, { seconds: 1 });
     await worker.document(1, "d3", NEVER, { seconds: 2 });
@@ -822,7 +838,7 @@ test("end to end with the real host: navigations stored in a fresh schema 10 vau
     assert.deepEqual(worker.local.get(QUEUE_KEY), [], "everything acknowledged");
     const status = await worker.message({ type: "queue-status" });
     assert.deepEqual([status.navigationInvalid, status.navigationNotStored, status.deadLetters], [0, 0, 0]);
-    const db = new DatabaseSync(path.join(appDir, "memocampus.sqlite3"), { readOnly: true });
+    const db = new DatabaseSync(path.join(profileDir(appDir), "memocampus.sqlite3"), { readOnly: true });
     try {
       assert.equal(db.prepare("PRAGMA user_version").get().user_version, 10);
       const rows = db
@@ -1305,15 +1321,16 @@ test("end to end without SPA visits: no private title or page in the vault or MC
         if (out.length < 4) return reject(new Error("no answer"));
         resolve(JSON.parse(out.subarray(4, 4 + out.readUInt32LE(0)).toString("utf8")));
       });
-      const body = Buffer.from(JSON.stringify(message), "utf8");
+      const body = Buffer.from(JSON.stringify(scopedForHost(message)), "utf8");
       const length = Buffer.alloc(4);
       length.writeUInt32LE(body.length);
       child.stdin.end(Buffer.concat([length, body]));
     });
-  const vault = path.join(appDir, "memocampus.sqlite3");
+  const vault = path.join(profileDir(appDir), "memocampus.sqlite3");
   try {
     const { seedLegacyPolicy } = await import("./real-processes.js");
     seedLegacyPolicy(appDir);
+    startRecordingFor(appDir);
     const created = await call({ type: "vault_create", requestId: "c", useDefault: true });
     assert.equal(created.ok, true);
     assert.equal(created.status.publication, "pending", "a new vault starts unpublished");

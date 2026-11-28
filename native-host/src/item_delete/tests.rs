@@ -1074,6 +1074,7 @@ fn malformed_requests_are_refused_before_any_vault_is_opened() {
     let tmp = TempDir::new();
     let mut s = Session::new(vault::Environment {
         app_dir: Some(tmp.0.join("app")),
+        profile_dir: Some(tmp.0.join("app")),
         db_override: None,
         exe_dir: None,
     });

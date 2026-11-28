@@ -11,6 +11,7 @@ import { checkHostCapabilities } from "./host-capabilities.js";
 import { t } from "./i18n.js";
 import { SAVE_IMAGE_MENU_ID, describeImageSaveResult, registerImageMenu, saveImageFromClick } from "./image-save.js";
 import { SAVE_PAGE_MENU_ID, createPageSaver, describePageSaveResult, registerPageMenu } from "./page-save.js";
+import { HOST_UPDATE_REQUIRED, ProfileScopeError, connectScopedPort, createProfileScopeOwner, scopedTransport } from "./profile-scope.js";
 
 const EXCLUDED_SCHEMES = new Set(["chrome:", "edge:", "about:", "chrome-extension:", "file:", "devtools:"]);
 
@@ -23,13 +24,39 @@ function isRecordableUrl(rawUrl) {
   }
 }
 
-function sendNative(event) {
+/** One message to the host as it is: only the capability question goes so (Issue #105). */
+function sendNativeUnscoped(message) {
   return new Promise((resolve, reject) => {
-    chrome.runtime.sendNativeMessage(HOST_NAME, event, (response) => {
+    chrome.runtime.sendNativeMessage(HOST_NAME, message, (response) => {
       if (chrome.runtime.lastError) return reject(new QueueError("host_unavailable"));
       resolve(response);
     });
   });
+}
+
+// Issue #105: this Chrome profile's scope. Only the service worker makes it; every request to the
+// host carries it, and without it nothing is sent.
+const profileScope = createProfileScopeOwner({ storage: chrome.storage.local });
+const sendNative = scopedTransport(sendNativeUnscoped, () => profileScope.ensure());
+
+/** A lasting port for this profile; the scope must be known (`profileScope.ensure()` first). */
+function connectScoped() {
+  return connectScopedPort(() => chrome.runtime.connectNative(HOST_NAME), profileScope.current());
+}
+
+/**
+ * Before a manual save (a lasting port): this profile's scope, and a host that takes it. A host from
+ * before #105 would not answer a wrapped request in a way the save could read; it is named instead.
+ */
+async function readyForPort() {
+  try {
+    await profileScope.ensure();
+  } catch (error) {
+    return error?.code ?? "profile_scope_unavailable";
+  }
+  const answer = await checkHostCapabilities({ send: sendNativeUnscoped });
+  if (!answer.ok) return answer.code;
+  return answer.profileScope ? null : HOST_UPDATE_REQUIRED;
 }
 
 // Quarantined or dropped events are surfaced on the toolbar icon, never discarded silently.
@@ -58,6 +85,7 @@ async function updateBadge() {
     const policyProblem = policy.problem();
     if (policyProblem) titles.push(describeErrorCode(policyProblem));
     if (problems > 0) titles.push(t("badgeEventsNotRecorded", status.deadLetters, status.dropped));
+    if (status.held > 0) titles.push(t("badgeEventsHeld", status.held));
     const navigationLost = status.navigationInvalid + status.navigationNotStored;
     if (navigationLost > 0) titles.push(t("badgeNavigationLost", navigationLost));
     if (imageFailure) titles.push(t("badgeImageFailure", imageFailure));
@@ -70,12 +98,12 @@ async function updateBadge() {
   }
 }
 
-const policy = createPolicyGate({ send: chromeNativeTransport(chrome.runtime), onChange: () => void updateBadge() });
+const policy = createPolicyGate({ send: scopedTransport(chromeNativeTransport(chrome.runtime), () => profileScope.ensure()), onChange: () => void updateBadge() });
 const queue = createEventQueue({
   storage: chrome.storage.local,
   send: sendNative,
   policy,
-  capabilities: () => checkHostCapabilities({ send: sendNative }),
+  capabilities: () => checkHostCapabilities({ send: sendNativeUnscoped }),
   onChange: () => void updateBadge(),
 });
 
@@ -149,10 +177,14 @@ async function recordAllTabs() {
   // Only tabs known to be normal are shown to the host, and only those it allows are kept: the others
   // leave no trace, not even a count. Without a complete answer nothing is recorded at all.
   const tabs = (await chrome.tabs.query({})).filter((tab) => tab.incognito === false && isRecordableUrl(tab.url || ""));
-  const judged = await policy.evaluate(tabs.map((tab) => tab.url));
+  // Issue #105: only in a profile that started recording and selected a vault; the snapshots go to
+  // that selection only.
+  const judged = await policy.evaluate(tabs.map((tab) => tab.url), { record: true });
   if (!judged.ok) throw new QueueError(judged.code);
   const recordedAt = new Date().toISOString();
-  const events = tabs.filter((tab) => judged.decisions.get(tab.url) === "allow").map((tab) => snapshotEvent(tab, recordedAt));
+  const events = tabs
+    .filter((tab) => judged.decisions.get(tab.url) === "allow")
+    .map((tab) => ({ ...snapshotEvent(tab, recordedAt), selectionGeneration: judged.selection }));
   if (events.length === 0) return { ok: true, queued: 0, stored: 0, pending: 0, deadLettered: 0 };
   await queue.enqueueAll(events);
   const blockedBy = await flushQueue();
@@ -181,8 +213,9 @@ chrome.webNavigation.onCompleted.addListener(async (details) => {
     return;
   }
   if (tab?.incognito !== false) return;
-  // Decided before anything is written: a refused or undecidable visit is not kept anywhere.
-  const judged = await policy.evaluate([details.url], { occurredAt });
+  // Decided before anything is written: a refused or undecidable visit is not kept anywhere. Issue
+  // #105: nor one in a profile that has not started recording or selected a vault.
+  const judged = await policy.evaluate([details.url], { occurredAt, record: true });
   if (!judged.ok || judged.decisions.get(details.url) !== "allow") return;
   const event = {
     type: "visit",
@@ -195,6 +228,8 @@ chrome.webNavigation.onCompleted.addListener(async (details) => {
     visitedAt: new Date().toISOString(),
     // Navigation start time is distinct from the visit timestamp; retries keep it unchanged.
     recordingOccurredAt: occurredAt === null ? null : new Date(occurredAt).toISOString(),
+    // Issue #105: the selection of the vault this visit was accepted for; stored there or nowhere.
+    selectionGeneration: judged.selection,
   };
   // Only now, for an allowed URL in a normal tab, is the page read: once, in this very document.
   // Without an answer the visit is recorded as before, and a stored row is left as it is.
@@ -248,6 +283,9 @@ function registerMenus() {
     registerPageMenu(chrome.contextMenus, chrome.runtime).catch(report),
   ]);
 }
+// Issue #105: the scope is made (or read) at every start of the worker; a failure is retried by the
+// next request that needs it, and nothing is sent meanwhile.
+void profileScope.ensure().catch(() => {});
 chrome.runtime.onStartup.addListener(() => {
   void flushQueue();
   registerMenus();
@@ -312,13 +350,16 @@ const imageDeps = {
   OffscreenCanvas: globalThis.OffscreenCanvas,
   subtle: crypto.subtle,
   randomUUID: () => crypto.randomUUID(),
-  connect: () => chrome.runtime.connectNative(HOST_NAME),
+  connect: connectScoped,
   runtime: chrome.runtime,
 };
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId !== SAVE_IMAGE_MENU_ID) return;
-  void saveImageFromClick(info, tab, imageDeps).then(reportImageSave);
+  // Issue #105: into this profile's vault only, through a host that keeps profiles apart.
+  void readyForPort()
+    .then((code) => (code === null ? saveImageFromClick(info, tab, imageDeps) : { ok: false, code }))
+    .then(reportImageSave);
 });
 
 // Page captures are deliberately independent of automatic recording/policy and Image uploads.
@@ -327,14 +368,15 @@ const pageSaver = createPageSaver({
   capture: (options) => chrome.pageCapture.saveAsMHTML(options),
   randomUUID: () => crypto.randomUUID(), now: () => Date.now(),
   connect: () => {
-    const port = chrome.runtime.connectNative(HOST_NAME);
+    const port = connectScoped();
     port.onDisconnect.addListener(() => { void chrome.runtime.lastError; });
     return port;
   },
 });
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId !== SAVE_PAGE_MENU_ID) return;
-  void pageSaver.save(info, tab).then(async (result) => {
+  // Issue #105: into this profile's vault only, through a host that keeps profiles apart.
+  void readyForPort().then((code) => (code === null ? pageSaver.save(info, tab) : { ok: false, code })).then(async (result) => {
     const { title, message } = describePageSaveResult(result);
     try {
       if (result.ok) await chrome.storage.session.remove(PAGE_FAILURE_KEY);
@@ -351,6 +393,15 @@ chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => 
 void updateBadge();
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  // Issue #105: every page of the extension asks for this profile's scope here (only this worker
+  // makes one).
+  if (message?.type === "profile-scope") {
+    profileScope.ensure().then(
+      (scope) => sendResponse({ ok: true, scope }),
+      (error) => sendResponse({ ok: false, code: error instanceof ProfileScopeError ? error.code : "profile_scope_unavailable" }),
+    );
+    return true;
+  }
   if (message?.type === "page-vault-changed") {
     pageSaver.cancel(); sendResponse({ ok: true }); return false;
   }
@@ -359,11 +410,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return false;
   }
   if (message?.type === "policy-status") {
-    const request = policy.current({ maxAgeMs: 0 }).then((verdict) => policy.view(verdict));
+    const request = policy.current({ maxAgeMs: 0 });
     request.then(
-      async (view) => {
-        // A policy that became usable releases what was held back while it was not.
-        if (view.state === "ready") await flushQueue().catch(() => {});
+      async (verdict) => {
+        const view = policy.view(verdict);
+        // A policy that became usable releases what was held back while it was not. Issue #105: in a
+        // profile that may not record (no start, no vault, an unreadable start), the run still
+        // sweeps what the policy refuses (`policyVersion`: the policy itself is usable).
+        if (verdict.ok || typeof verdict.policyVersion === "string") await flushQueue().catch(() => {});
         sendResponse({ ok: true, ...view, message: view.code ? describeErrorCode(view.code) : null });
       },
       () => sendResponse({ ok: false }),

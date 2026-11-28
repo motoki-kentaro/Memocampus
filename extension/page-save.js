@@ -1,5 +1,7 @@
 import { captureAndUploadPage, PageSaveError } from "./page-upload.js";
 import { t } from "./i18n.js";
+import { describeErrorCode } from "./search-client.js";
+import { PROFILE_ERROR_CODES } from "./profile-scope.js";
 import { registerMenuItem } from "./menu-item.js";
 
 export const SAVE_PAGE_MENU_ID = "memocampus-save-page";
@@ -79,6 +81,8 @@ const PAGE_ERROR_KEYS = Object.freeze({
 
 export function describePageSaveResult(result) {
   if (result.ok) return { title: t("pageSavedTitle"), message: t("pageSavedMessage") };
+  // Issue #105: a profile scope failure (an outdated host, a damaged scope) has its own text.
+  if (PROFILE_ERROR_CODES.has(result.code)) return { title: t("pageSaveFailedTitle"), message: describeErrorCode(result.code) };
   const key = typeof result.code === "string" && Object.hasOwn(PAGE_ERROR_KEYS, result.code) ? PAGE_ERROR_KEYS[result.code] : "pageSaveErrorGeneric";
   return { title: t("pageSaveFailedTitle"), message: t(key) };
 }

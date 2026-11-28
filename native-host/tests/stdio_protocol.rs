@@ -1,5 +1,8 @@
 //! Drives the real host binary over stdio with Native Messaging framing.
 //! Every test uses its own temp directory as `MEMOCAMPUS_APP_DIR`; no user data is touched.
+//! Issue #105: as the extension, for one Chrome profile (`common`).
+
+mod common;
 
 use memocampus_native_host::policy_store::PolicyStore;
 use rusqlite::Connection;
@@ -24,8 +27,14 @@ impl TempDir {
         self.0.join("app")
     }
 
+    /// Issue #105: in the profile's own directory.
     fn default_vault(&self) -> PathBuf {
-        self.app_dir().join("memocampus.sqlite3")
+        self.profile_dir().join("memocampus.sqlite3")
+    }
+
+    /// The test profile's directory (Issue #105): its config.json lives there.
+    fn profile_dir(&self) -> PathBuf {
+        common::profile_dir(&self.app_dir())
     }
 }
 
@@ -43,20 +52,26 @@ fn real_path(path: &Path) -> String {
     path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
 }
 
-/// One host process: sends all messages, closes stdin, collects every framed response.
+/// One host process for the test profile: each message as the extension sends it, answered
+/// before the next one goes (`common::exchange_in`).
 fn exchange_with(
     tmp: &TempDir,
     configure: impl FnOnce(&mut Command),
     messages: &[Value],
 ) -> Vec<Value> {
-    let bodies: Vec<Vec<u8>> = messages
-        .iter()
-        .map(|message| serde_json::to_vec(message).unwrap())
-        .collect();
-    exchange_raw(tmp, configure, &bodies)
+    let workdir = tmp.0.clone();
+    common::exchange_in(
+        &tmp.app_dir(),
+        |command| {
+            command.current_dir(&workdir);
+            configure(command);
+        },
+        messages,
+    )
 }
 
-/// Like `exchange_with`, but sends pre-encoded bodies (to test malformed JSON).
+/// Like `exchange_with`, but sends pre-encoded bodies as they are (to test malformed JSON and
+/// requests that name no profile).
 fn exchange_raw(
     tmp: &TempDir,
     configure: impl FnOnce(&mut Command),
@@ -109,6 +124,8 @@ fn backup_of_shown(tmp: &TempDir, directory: &Path) -> Value {
 }
 
 /// Explicit first-use step; repeating it is harmless because it never replaces the policy.
+/// Issue #105: recording is also started in the test profile (at 1970 + 1 ms, before every test
+/// timestamp), as the first-run step does for the profile that takes it.
 fn initialize_policy(tmp: &TempDir) {
     // Existing installations use the legacy marker and may contain historical test timestamps.
     let result = store_of(tmp).initialize();
@@ -119,6 +136,7 @@ fn initialize_policy(tmp: &TempDir) {
                 Err(memocampus_native_host::policy_store::StoreError::AlreadyInitialized)
             )
     );
+    common::start_recording(&tmp.app_dir());
 }
 
 fn create_default_vault(tmp: &TempDir) {
@@ -130,8 +148,10 @@ fn create_default_vault(tmp: &TempDir) {
     assert_eq!(response["ok"], true, "{response}");
 }
 
+/// Issue #105: every profile has its own start of recording, so a visit names when its navigation
+/// started (here its `visitedAt`), as the extension does whenever it knows.
 fn visit(id: &str, url: &str, at: &str) -> Value {
-    json!({ "type": "visit", "id": id, "url": url, "title": "Rust Book", "incognito": false, "visitedAt": at })
+    json!({ "type": "visit", "id": id, "url": url, "title": "Rust Book", "incognito": false, "visitedAt": at, "recordingOccurredAt": at })
 }
 
 fn snapshot(id: &str, url: &str, at: &str) -> Value {
@@ -294,12 +314,13 @@ fn a_legacy_database_in_the_working_directory_is_ignored_and_untouched() {
     let before = std::fs::read(&legacy).unwrap();
 
     initialize_policy(&tmp);
+    // Issue #105: without a selected vault there is no selection an event could name.
     assert_eq!(
         exchange(
             &tmp,
             &[visit("v0", "https://a.test/", "2026-10-29T10:00:00.000Z")]
         )[0]["error"],
-        "vault_not_configured"
+        "vault_selection_required"
     );
     create_default_vault(&tmp);
     assert_eq!(
@@ -460,10 +481,15 @@ fn development_override_writes_there_and_disables_management() {
             json!({ "type": "vault_status", "requestId": "s" }),
         ],
     );
-    assert_eq!(responses[0], json!({ "ok": true, "eventId": "v1" }));
+    // Issue #105: automatic recording goes only into a selection of a profile's vault, and the
+    // override is no selection: it is read and written by hand, never recorded into.
+    assert_eq!(
+        responses[0],
+        json!({ "ok": false, "eventId": "v1", "error": "vault_selection_changed" })
+    );
     assert_eq!(responses[1]["error"], "management_disabled");
     assert_eq!(responses[2]["status"]["overridden"], true);
-    assert_eq!(row_dump(&dev).len(), 1);
+    assert_eq!(row_dump(&dev).len(), 0);
 
     let missing = exchange_with(
         &tmp,
@@ -488,9 +514,9 @@ fn rejected_events_are_answered_and_do_not_block_later_events() {
         &[
             visit("bad-url", "javascript:alert(1)", "2026-10-29T10:00:00.000Z"),
             json!({ "type": "visit", "id": "no-url", "title": "T", "incognito": false, "visitedAt": "2026-10-29T10:00:00.000Z" }),
-            json!({ "type": "visit", "url": "https://a.test/", "title": "T", "incognito": false, "visitedAt": "2026-10-29T10:00:00.000Z" }),
+            json!({ "type": "visit", "url": "https://a.test/", "title": "T", "incognito": false, "visitedAt": "2026-10-29T10:00:00.000Z", "recordingOccurredAt": "2026-10-29T10:00:00.000Z" }),
             json!({ "type": "tab_snapshot", "id": "bad-snap", "url": "https://a.test/", "title": "T", "incognito": false }),
-            json!({ "type": "visit", "id": "", "url": "https://a.test/", "title": "T", "incognito": false, "visitedAt": "2026-10-29T10:00:00.000Z" }),
+            json!({ "type": "visit", "id": "", "url": "https://a.test/", "title": "T", "incognito": false, "visitedAt": "2026-10-29T10:00:00.000Z", "recordingOccurredAt": "2026-10-29T10:00:00.000Z" }),
             visit("good", "https://good.test/", "2026-10-29T11:00:00.000Z"),
         ],
     );
@@ -515,10 +541,13 @@ fn rejected_events_are_answered_and_do_not_block_later_events() {
 fn undecodable_json_gets_a_structured_error_and_the_host_keeps_serving() {
     let tmp = TempDir::new();
     create_default_vault(&tmp);
-    let good = serde_json::to_vec(&visit(
-        "good",
-        "https://good.test/",
-        "2026-10-29T11:00:00.000Z",
+    let good = serde_json::to_vec(&common::wrap(
+        common::SCOPE,
+        &common::stamp(
+            &tmp.app_dir(),
+            common::SCOPE,
+            &visit("good", "https://good.test/", "2026-10-29T11:00:00.000Z"),
+        ),
     ))
     .unwrap();
     let responses = exchange_raw(
@@ -1331,7 +1360,7 @@ fn every_vault_other_than_schema_10_is_refused_for_every_operation_and_left_unto
         let tmp = TempDir::new();
         let vault = make_active_vault_from(&tmp, &sql);
         let before = std::fs::read(&vault).unwrap();
-        let config = std::fs::read(tmp.app_dir().join("config.json")).unwrap();
+        let config = std::fs::read(tmp.profile_dir().join("config.json")).unwrap();
         let dest = tmp.0.join("backups");
         std::fs::create_dir(&dest).unwrap();
         let bytes = png_of_size(40, 30, 5000);
@@ -1368,7 +1397,7 @@ fn every_vault_other_than_schema_10_is_refused_for_every_operation_and_left_unto
             "{name}: file changed"
         );
         assert_eq!(
-            std::fs::read(tmp.app_dir().join("config.json")).unwrap(),
+            std::fs::read(tmp.profile_dir().join("config.json")).unwrap(),
             config,
             "{name}"
         );
@@ -1377,7 +1406,8 @@ fn every_vault_other_than_schema_10_is_refused_for_every_operation_and_left_unto
             0,
             "{name}: backup written"
         );
-        let mut neighbours: Vec<_> = std::fs::read_dir(tmp.app_dir())
+        // Issue #105: the default vault is in the profile's own directory.
+        let mut neighbours: Vec<_> = std::fs::read_dir(tmp.profile_dir())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .filter(|file| file.contains("sqlite3"))
@@ -1725,7 +1755,7 @@ fn an_uninitialized_policy_stores_nothing_and_never_answers_success() {
     assert_policy_failure(&responses[2], "snap", "policy_not_initialized");
     assert_eq!(
         responses[3],
-        json!({ "ok": true, "type": "policy_result", "requestId": "s", "state": "uninitialized" })
+        json!({ "ok": true, "type": "policy_result", "requestId": "s", "state": "uninitialized", "profileRecording": "not_started", "vaultSelected": true })
     );
     assert_eq!(row_dump(&vault), Vec::<String>::new());
     let app = tmp.app_dir();
@@ -2343,7 +2373,7 @@ fn the_status_names_a_version_and_no_rule_and_get_returns_the_document() {
     assert_eq!(
         reply,
         json!({ "ok": true, "type": "policy_result", "requestId": "s", "state": "ready", "etag": current.etag,
-                "revision": 2, "schemaVersion": 1, "engineVersion": 1 })
+                "revision": 2, "schemaVersion": 1, "engineVersion": 1, "profileRecording": "started", "vaultSelected": false })
     );
     assert!(!reply.to_string().contains("canary"));
     let got = exchange(&tmp, &[json!({ "type": "policy_get", "requestId": "g" })]).remove(0);
@@ -2499,7 +2529,7 @@ fn a_policy_with_an_unsupported_regular_expression_is_refused_everywhere_and_lef
     std::fs::write(&path, &bytes).unwrap();
     assert_eq!(
         status(&tmp),
-        json!({ "ok": true, "type": "policy_result", "requestId": "s", "state": "unsupported" })
+        json!({ "ok": true, "type": "policy_result", "requestId": "s", "state": "unsupported", "profileRecording": "started", "vaultSelected": true })
     );
     assert_eq!(
         exchange(
@@ -2872,7 +2902,7 @@ fn an_unusable_regex_stops_every_judgement_and_is_never_echoed() {
             let state = code.trim_start_matches("policy_");
             assert_eq!(
                 replies[2],
-                json!({ "ok": true, "type": "policy_result", "requestId": "s", "state": state })
+                json!({ "ok": true, "type": "policy_result", "requestId": "s", "state": state, "profileRecording": "started", "vaultSelected": true })
             );
             for reply in &replies {
                 assert!(!reply.to_string().contains("CANARY"), "{reply}");
@@ -3696,8 +3726,11 @@ fn simultaneous_first_start_processes_have_one_winner() {
     assert_eq!(store_of(&tmp).load().unwrap().policy.revision, 1);
 }
 
+/// Issue #105: a policy initialized before onboarding (the legacy marker, no start of its own)
+/// gave no boundary. Now every profile has its own start, so a profile on such a policy needs the
+/// same evidence: no profile records what it cannot place after its own start.
 #[test]
-fn first_start_requires_navigation_start_evidence_but_legacy_delivery_keeps_its_contract() {
+fn first_start_requires_navigation_start_evidence_in_every_profile_also_on_a_legacy_policy() {
     let tmp = TempDir::new();
     assert_eq!(
         call(
@@ -3732,18 +3765,21 @@ fn first_start_requires_navigation_start_evidence_but_legacy_delivery_keeps_its_
             "https://unknown-start.test/",
             "2099-01-01T00:00:00.000Z",
         );
-        if let Some(evidence) = evidence {
-            event["recordingOccurredAt"] = evidence;
+        match evidence {
+            Some(evidence) => event["recordingOccurredAt"] = evidence,
+            None => {
+                event.as_object_mut().unwrap().remove("recordingOccurredAt");
+            }
         }
         assert_eq!(call(&tmp, event.clone()), dropped(&id));
         assert_eq!(
             call(&legacy, event),
-            stored(&id),
-            "legacy policies do not acquire a new admission requirement"
+            dropped(&id),
+            "a legacy policy does not exempt a profile from its own start"
         );
     }
     assert!(row_dump(&tmp.default_vault()).is_empty());
-    assert_eq!(row_dump(&legacy.default_vault()).len(), 4);
+    assert!(row_dump(&legacy.default_vault()).is_empty());
 }
 
 #[test]
@@ -5160,7 +5196,7 @@ fn the_host_names_its_capabilities_without_a_vault_or_a_policy() {
     assert_eq!(
         replies,
         [
-            json!({ "ok": true, "type": "host_capabilities_result", "requestId": "h", "capabilities": ["navigation_v1", "vault_items_v1", "visit_calendar_v1", "item_delete_v1", "history_v1"] }),
+            json!({ "ok": true, "type": "host_capabilities_result", "requestId": "h", "capabilities": ["navigation_v1", "vault_items_v1", "visit_calendar_v1", "item_delete_v1", "history_v1", "profile_scope_v1"] }),
             json!({ "ok": false, "type": "host_capabilities_result", "requestId": null, "error": "invalid_request_id" }),
         ]
     );

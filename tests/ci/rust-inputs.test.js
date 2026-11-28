@@ -94,6 +94,13 @@ const REVIEWED = [
   ["native-host/src/policy/tests.rs", "dotdot-literal", "/x/../private/a", "a URL path"],
   ["native-host/src/policy/tests.rs", "dotdot-literal", "example.com/a/../b", "a URL rule pattern"],
   ["native-host/src/policy/tests.rs", "dotdot-literal", "example.com/a/*.png/..", "a URL rule pattern"],
+  // The longer literal first: a reviewed entry matches every text it begins.
+  ["native-host/src/profile_scope.rs", "dotdot-literal", "../profiles/3f2504e0-4f89-41d3-9a0c-0305e82c3301", "a hostile profile scope the parser must refuse (Issue #105)"],
+  ["native-host/src/profile_scope.rs", "dotdot-literal", "..", "a hostile profile scope the parser must refuse (Issue #105)"],
+  ["native-host/src/profile_scope.rs", "dotdot-literal", "3f2504e0-4f89-41d3-9a0c-0305e82c3301/..", "a hostile profile scope the parser must refuse (Issue #105)"],
+  ["native-host/tests/profile_scope.rs", "dotdot-literal", "../{SCOPE}", "a hostile profile scope the host must refuse (Issue #105)"],
+  ["native-host/tests/profile_scope.rs", "dotdot-literal", "{SCOPE}\\..", "a hostile profile scope the host must refuse (Issue #105)"],
+  ["native-host/tests/profile_scope.rs", "dotdot-literal", "..\\..\\Windows", "a hostile profile scope the host must refuse (Issue #105)"],
   ["native-host/src/secure_vault/container/tests.rs", "dotdot-literal", "../../etc", "a hostile vault id the container must refuse"],
   ["native-host/src/secure_vault/container/tests.rs", "dotdot-literal", "../evil", "a hostile section kind the container must refuse"],
   ["page-extract/tests/integration.rs", "manifest-dir-dynamic", "page-extract/tests/fixtures/chrome then .join(name)", "fixture(name): names are literals in this crate (checked below)"],

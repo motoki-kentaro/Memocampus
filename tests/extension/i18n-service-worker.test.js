@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { extensionDir, settle } from "./fake-dom.js";
 import { QUEUE_KEY } from "../../extension/event-queue.js";
 import { chromeI18n, createI18n, withLocale } from "./i18n-mock.js";
+import { asScopedHost } from "./profile-fixtures.js";
 
 const ALLOWED = "https://normal.test/article";
 const REFUSED = "https://refused.test/secret";
@@ -82,8 +83,10 @@ async function startWorker({ i18n = chromeI18n, host = fakeHost(), menus: existi
   const runtime = {
     onStartup: on("startup"), onInstalled: on("installed"), onMessage: on("message"),
     sendMessage: async () => {}, connectNative() {}, lastError: undefined,
-    sendNativeMessage: (_name, message, reply) => reply(structuredClone(host.respond(structuredClone(message)))),
+    // Issue #105: as a host that keeps profiles apart (the request out of its wrapper).
+    sendNativeMessage: (_name, message, reply) => reply(structuredClone(scopedHost(structuredClone(message)))),
   };
+  const scopedHost = asScopedHost((request) => host.respond(request));
   const contextMenus = existing ?? fakeMenus(runtime);
   if (existing) existing.rebind?.(runtime);
   const tabs = {};

@@ -15,6 +15,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import defaults from "../../extension/policy-defaults.json" with { type: "json" };
+import { TEST_SCOPE } from "./profile-fixtures.js";
 
 /** Existing-user regression fixture, deliberately using the pre-onboarding marker and dates.
  * Only isolated temp app directories; fresh onboarding tests use the real policy_start instead. */
@@ -25,6 +26,32 @@ export function seedLegacyPolicy(appDir) {
   for (const [name, value] of [["policy.json", JSON.stringify(defaults)], ["policy.initialized", "Memocampus policy initialization v1\n"], ["policy.lock", ""]]) {
     writeFileSync(path.join(appDir, name), value, { flag: "wx" });
   }
+}
+
+// Issue #105: the host serves one Chrome profile per process. The opt-in tests talk to it as the
+// extension of one profile does (`REAL_SCOPE`), whose own files are in `profileDir(appDir)`.
+// The same scope the fake service worker gives the pages (`profile-fixtures.js`), so a page's own
+// wrapped requests and the test's reach the same profile.
+export const REAL_SCOPE = TEST_SCOPE;
+
+/** `message` as the extension sends it: wrapped with the profile (but the capability question, or one wrapped already). */
+export function scopedForHost(message) {
+  if (message?.type === "host_capabilities" || message?.type === "scoped_request") return message;
+  return { type: "scoped_request", profileScope: REAL_SCOPE, request: message };
+}
+
+/** Where the host keeps the test profile's config, work files and default vault. */
+export const profileDir = (appDir) => path.join(appDir, "profiles", REAL_SCOPE);
+
+/**
+ * Records that recording was started in the test profile (as its first-run step does), at 1970 +
+ * 1 ms, before every test timestamp. Only isolated temp app directories.
+ */
+export function startRecordingFor(appDir) {
+  const relative = path.relative(os.tmpdir(), appDir);
+  assert.ok(relative && !relative.startsWith("..") && !path.isAbsolute(relative));
+  mkdirSync(profileDir(appDir), { recursive: true });
+  writeFileSync(path.join(profileDir(appDir), "recording.json"), JSON.stringify({ version: 1, startedAt: 1 }));
 }
 
 export class ProcessFailure extends Error {

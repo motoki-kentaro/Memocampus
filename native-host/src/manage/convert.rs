@@ -68,7 +68,8 @@ use super::{
 use crate::dialog::Dialogs;
 use crate::location;
 use crate::vault::{
-    self, Active, ConfigLock, KeyRequest, KeyStore, NewActive, Session, VaultError,
+    self, Active, BindingLock, ConfigLock, KeyRequest, KeyStore, NewActive, Session, VaultError,
+    WorkKind,
 };
 use memocampus_native_host::active_vault::VaultMode;
 use memocampus_native_host::secure_vault::convert::{self as copy, CopyError, Ends, Keyed};
@@ -227,12 +228,57 @@ fn app_dir(session: &Session) -> Result<PathBuf, VaultError> {
         .ok_or(VaultError::AppDirUnavailable)
 }
 
+/// In the profile's own directory (Issue #105): a conversion belongs to the profile that started it.
 fn manifest_path(session: &Session) -> Result<PathBuf, VaultError> {
-    Ok(app_dir(session)?.join(MANIFEST))
+    Ok(session.env.profile_dir()?.join(MANIFEST))
 }
 
 fn read_manifest(session: &Session) -> Result<Option<Manifest>, Failure> {
-    match fsutil::read_bounded(&manifest_path(session)?, 16 * 1024) {
+    read_manifest_at(&manifest_path(session)?)
+}
+
+/// Issue #105: what the conversion recorded in the profile directory `dir` reserves (its target,
+/// its work file, the converted file's identity and its new vault id), unless it is that profile's
+/// active vault already. The source is that profile's active vault, held as such. A manifest that
+/// cannot be read is an error.
+pub(crate) fn claim_at(
+    dir: &Path,
+    active: Option<&crate::vault::Config>,
+) -> Result<Option<vault::Claim>, ()> {
+    let manifest = match read_manifest_at(&dir.join(MANIFEST)) {
+        Ok(Some(manifest)) => manifest,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    if active.is_some_and(|config| proven_completed(&manifest, config)) {
+        return Ok(None);
+    }
+    Ok(Some(vault::Claim {
+        paths: vec![manifest.work(), manifest.target()],
+        tokens: manifest.token.clone().into_iter().collect(),
+        vault_ids: manifest.vault_id.into_iter().collect(),
+    }))
+}
+
+/// Issue #105 (NEW-1): the conversion became `config`'s active vault, proven by more than its
+/// path: the same mode and vault id, and the active file being the very file it verified.
+fn proven_completed(manifest: &Manifest, config: &crate::vault::Config) -> bool {
+    config.active_vault == manifest.target
+        && config.mode == manifest.mode()
+        && config.vault_id == manifest.vault_id
+        && manifest.token.as_deref().is_some_and(|token| {
+            vault::vault_token(&manifest.target()).ok().as_deref() == Some(token)
+        })
+}
+
+/// Issue #105 (NEW-1): whether the manifest in `dir` records a conversion proven to be `config`'s
+/// active vault. Anything unreadable is not proven.
+pub(crate) fn completed_at(dir: &Path, config: &crate::vault::Config) -> bool {
+    matches!(read_manifest_at(&dir.join(MANIFEST)), Ok(Some(manifest)) if proven_completed(&manifest, config))
+}
+
+fn read_manifest_at(path: &Path) -> Result<Option<Manifest>, Failure> {
+    match fsutil::read_bounded(path, 16 * 1024) {
         Ok(bytes) => match serde_json::from_slice::<Manifest>(&bytes) {
             Ok(manifest) if manifest.consistent() => Ok(Some(manifest)),
             _ => Err(Failure::with("vault_convert_damaged", json!({}))),
@@ -512,8 +558,16 @@ pub fn start(
         token: None,
         location_approved,
     };
-    fs::create_dir_all(app_dir(session)?).map_err(|_| VaultError::Io)?;
-    write_manifest(session, &manifest, true)?;
+    fs::create_dir_all(session.env.profile_dir()?).map_err(|_| VaultError::Io)?;
+    // Issue #105: the target and the work file are reserved (the manifest) only if no profile holds
+    // them, checked and reserved under one binding lock; the copy itself runs outside it.
+    {
+        let binding = BindingLock::acquire(&session.env)?;
+        for path in [&target, &work] {
+            vault::ensure_claimable(&session.env, &binding, path, manifest.vault_id, None)?;
+        }
+        write_manifest(session, &manifest, true)?;
+    }
     let outcome = match made {
         Some(made) => encrypt(session, &mut manifest, made),
         None => decrypt(session, &mut manifest),
@@ -531,7 +585,7 @@ pub fn start(
         }
         Err(mut failure) => {
             if !crashed() {
-                remove_converted(session, &manifest);
+                let _ = remove_converted(session, &manifest);
             }
             failure.extra.insert("path".into(), display(&target).into());
             Err(failure)
@@ -815,13 +869,15 @@ pub fn activate(session: &mut Session, message: &Value) -> Result<Value, Failure
         Failure::with(failure.kind.code(), json!({ "path": display(&target) }))
     })?;
     let mut refreshed: Option<Failure> = None;
-    let switched = vault::switch_active_fenced(
+    // Issue #105: the activation completes this conversion, so it may take what it reserved.
+    let switched = vault::switch_completing(
         &session.env,
         &lock,
         &new,
         manifest.location_approved,
         &keys,
         true,
+        WorkKind::Convert,
         &mut || {
             // Writers of the old active vault (normally the source) are fenced off: the copy is
             // brought up to date with every write the source took since the conversion.
@@ -870,13 +926,18 @@ pub fn keep(session: &mut Session) -> Result<Value, Failure> {
 
 /// Removes what the recorded conversion provably created, and the manifest. Never the source,
 /// never the active vault.
-fn remove_converted(session: &Session, manifest: &Manifest) {
+///
+/// Issue #105: never anything any profile holds either (an active vault by path or identity, a key
+/// an active vault or another profile's work uses, a file another profile reserved). Checked and
+/// removed under one binding lock; if it cannot be taken, nothing is removed and the manifest
+/// stays (`vault_busy`).
+fn remove_converted(session: &Session, manifest: &Manifest) -> Result<(), VaultError> {
+    let binding = BindingLock::acquire(&session.env)?;
+    let env = &session.env;
     let target = manifest.target();
     let work = manifest.work();
-    let active = |path: &Path| {
-        matches!(vault::resolve(&session.env), Ok(Active::Configured(config))
-            if Path::new(&config.active_vault) == path)
-    };
+    let active =
+        |path: &Path| !vault::removable(env, &binding, Some(path), None, WorkKind::Convert);
     let source = |path: &Path| {
         path == Path::new(&manifest.source)
             || vault::vault_token(path).ok().as_deref() == Some(manifest.source_token.as_str())
@@ -900,13 +961,16 @@ fn remove_converted(session: &Session, manifest: &Manifest) {
         }
     }
     if let Some((vault_id, salt)) = manifest.new_ids() {
-        if let Some(app) = session.env.app_dir.as_deref() {
-            key_store::remove_created(app, &vault_id, Some(&salt));
+        if let Some(app) = env.app_dir.as_deref() {
+            if vault::removable(env, &binding, None, Some(vault_id), WorkKind::Convert) {
+                key_store::remove_created(app, &vault_id, Some(&salt));
+            }
         }
     }
     if let Ok(path) = manifest_path(session) {
         let _ = fs::remove_file(path);
     }
+    Ok(())
 }
 
 /// `vault_convert_discard`.
@@ -915,7 +979,7 @@ pub fn discard(session: &mut Session) -> Result<Value, Failure> {
     let _lock = ConfigLock::acquire(&session.env)?;
     match read_manifest(session) {
         Ok(Some(manifest)) if !completed(session, &manifest) => {
-            remove_converted(session, &manifest)
+            remove_converted(session, &manifest)?
         }
         // Activated already, nothing recorded, or a manifest this version cannot read (it names
         // nothing that could safely be removed): only the manifest goes.

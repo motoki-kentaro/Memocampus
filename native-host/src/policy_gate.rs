@@ -28,7 +28,7 @@
 //! when no policy and no marker exist) first withdraws the active vault's MCP publication.
 //! Ordinary edits (`policy_apply`, `policy_item_apply`, `policy_migrate`, domain approvals) keep it.
 
-use crate::vault;
+use crate::{recording, vault};
 use memocampus_native_host::policy::{
     self, CompiledPolicy, Decision, DomainApprovals, Policy, Problem, RuleSpec, TypedRule,
 };
@@ -86,17 +86,81 @@ const BUSY_WAIT: Duration = Duration::from_millis(20);
 
 pub struct PolicyGate {
     store: Result<PolicyStore, StoreError>,
-    /// Where the MCP publication lives, withdrawn before a policy is initialized (Issue #51,
-    /// F-02). None only in tests that do not involve a vault.
+    /// The Chrome profile's environment (Issue #105): where its MCP publication lives (withdrawn,
+    /// with every other profile's, before a policy is initialized: Issue #51, F-02), its selected
+    /// vault and its own start of recording. None only in tests that do not involve a vault.
     vaults: Option<vault::Environment>,
 }
 
+/// `purpose` of a `policy_evaluate_batch` that decides what is recorded (Issue #105).
+const PURPOSE_RECORD: &str = "record";
+
+/// One judged batch: the policy's version, one decision per item, and for a batch that decides
+/// recording the selection its events go to (Issue #105).
+struct Judged {
+    etag: String,
+    revision: u64,
+    items: Vec<Value>,
+    selection: Option<String>,
+}
+
 impl PolicyGate {
-    pub fn from_process() -> Self {
+    /// The shared policy, for the profile of `env` (`vault::Environment::for_profile`).
+    pub fn for_profile(env: vault::Environment) -> Self {
         Self {
             store: PolicyStore::from_process(),
-            vaults: Some(vault::Environment::from_process()),
+            vaults: Some(env),
         }
+    }
+
+    /// This profile's start of recording, required (Issue #105). Without a profile environment
+    /// (tests of the policy alone) there is nothing to require.
+    pub fn require_recording(&self) -> Result<Option<u64>, &'static str> {
+        match &self.vaults {
+            None => Ok(None),
+            Some(env) => recording::require_started(env).map(Some),
+        }
+    }
+
+    /// The boundary before which nothing is recorded: the later of the policy's own start (Phase 1)
+    /// and this profile's, if each is known.
+    fn boundary(snapshot: &Snapshot, profile: Option<u64>) -> Option<u64> {
+        snapshot
+            .recording_started_at
+            .into_iter()
+            .chain(profile)
+            .max()
+    }
+
+    /// The selection of this profile's vault that recording goes to now (Issue #105): the
+    /// `selectionGeneration` of its config. No selected vault, no selection.
+    fn selection(&self) -> Result<Option<String>, &'static str> {
+        let Some(env) = &self.vaults else {
+            return Ok(None);
+        };
+        match vault::resolve(env) {
+            Ok(vault::Active::Configured(config)) => config
+                .selection_generation
+                .map(Some)
+                .ok_or(vault::VaultError::NotConfigured.code()),
+            Ok(_) => Err(vault::VaultError::NotConfigured.code()),
+            Err(error) => Err(error.code()),
+        }
+    }
+
+    /// For `policy_status`: whether this profile started recording (`started`, `not_started`, or
+    /// the code that hides it), and whether it has selected a vault. Absent without a profile.
+    fn profile_fields(&self, reply: &mut Value) {
+        let Some(env) = &self.vaults else {
+            return;
+        };
+        reply["profileRecording"] = match recording::started_at(env) {
+            Ok(Some(_)) => "started".into(),
+            Ok(None) => "not_started".into(),
+            Err(code) => code.into(),
+        };
+        reply["vaultSelected"] =
+            matches!(vault::resolve(env), Ok(vault::Active::Configured(_))).into();
     }
 
     /// A gate over the policy of `store` (a test's own directory).
@@ -128,14 +192,10 @@ impl PolicyGate {
     ) -> Result<Snapshot, StoreError> {
         store.start_with_then(policy, || match &self.vaults {
             None => Ok(()),
-            Some(env) => {
-                vault::withdraw_publication(env)
-                    .map(|_| ())
-                    .map_err(|error| match error {
-                        vault::VaultError::Busy => StoreError::Busy,
-                        _ => StoreError::Io,
-                    })
-            }
+            Some(env) => vault::withdraw_all_publications(env).map_err(|error| match error {
+                vault::VaultError::Busy => StoreError::Busy,
+                _ => StoreError::Io,
+            }),
         })
     }
 
@@ -167,9 +227,11 @@ impl PolicyGate {
     }
 
     /// Automatic events keep their original occurrence time through every asynchronous step/retry.
+    /// Issue #105: and only in a profile that started recording, after its own start.
     pub fn decide_visit(&self, url: &str, at: Option<&str>) -> Result<Decision, &'static str> {
         let snapshot = self.load()?;
-        if let Some(started) = snapshot.recording_started_at {
+        let profile = self.require_recording()?;
+        if let Some(started) = Self::boundary(&snapshot, profile) {
             let boundary = memocampus_native_host::domain_approvals::timestamp(
                 std::time::SystemTime::UNIX_EPOCH + Duration::from_millis(started),
             );
@@ -187,10 +249,21 @@ impl PolicyGate {
             return json!({ "ok": false, "type": BATCH_RESULT, "requestId": null, "error": "invalid_request_id" });
         };
         match self.judge_batch(message) {
-            Ok((etag, revision, items)) => json!({
-                "ok": true, "type": BATCH_RESULT, "requestId": id, "etag": etag,
-                "revision": revision, "items": items,
-            }),
+            Ok(Judged {
+                etag,
+                revision,
+                items,
+                selection,
+            }) => {
+                let mut reply = json!({
+                    "ok": true, "type": BATCH_RESULT, "requestId": id, "etag": etag,
+                    "revision": revision, "items": items,
+                });
+                if let Some(selection) = selection {
+                    reply["selectionGeneration"] = selection.into();
+                }
+                reply
+            }
             Err(code) => {
                 json!({ "ok": false, "type": BATCH_RESULT, "requestId": id, "error": code })
             }
@@ -198,10 +271,33 @@ impl PolicyGate {
     }
 
     /// The shape first, so a bad request never reads the policy; one policy for the whole batch.
-    fn judge_batch(&self, message: &Value) -> Result<(String, u64, Vec<Value>), &'static str> {
+    ///
+    /// Issue #105: a batch with `purpose: "record"` decides what is recorded, so it is answered
+    /// only in a profile that started recording and selected a vault, and the answer names that
+    /// selection (`selectionGeneration`): the events made from it are stored only in it.
+    fn judge_batch(&self, message: &Value) -> Result<Judged, &'static str> {
         let items = batch_items(message)?;
+        let recording = match message.get("purpose") {
+            None => false,
+            Some(purpose) if purpose.as_str() == Some(PURPOSE_RECORD) => true,
+            Some(_) => return Err(INVALID_BATCH),
+        };
         let snapshot = self.load()?;
-        let before_start = snapshot.recording_started_at.is_some_and(|started| {
+        let (profile, selection) = if recording {
+            let profile = self.require_recording()?;
+            (profile, self.selection()?)
+        } else {
+            // Judging what is already kept (the queue's sweep, the side panel) needs no start and
+            // no vault, so a profile that may not record can still have its kept events refused.
+            // The profile's start bounds an `occurredAt` if it can be read; an unreadable one only
+            // stops recording (above), never this judgement.
+            let profile = match &self.vaults {
+                Some(env) => recording::started_at(env).ok().flatten(),
+                None => None,
+            };
+            (profile, None)
+        };
+        let before_start = Self::boundary(&snapshot, profile).is_some_and(|started| {
             message
                 .get("occurredAt")
                 .is_some_and(|at| !at.as_u64().is_some_and(|at| at > started))
@@ -212,7 +308,12 @@ impl PolicyGate {
                 json!({ "id": id, "decision": decision_code(if before_start { Decision::NeverSave } else { snapshot.compiled.evaluate(url) }) })
             })
             .collect();
-        Ok((snapshot.etag, snapshot.policy.revision, answers))
+        Ok(Judged {
+            etag: snapshot.etag,
+            revision: snapshot.policy.revision,
+            items: answers,
+            selection,
+        })
     }
 
     pub fn handle(&self, message: &Value) -> Value {
@@ -236,13 +337,16 @@ impl PolicyGate {
                 reply["ok"] = true.into();
                 reply["type"] = "policy_result".into();
                 reply["requestId"] = id.into();
+                self.profile_fields(&mut reply);
                 reply
             }
             Err(code) if initialize => {
                 json!({ "ok": false, "type": "policy_result", "requestId": id, "error": code })
             }
             Err(code) => {
-                json!({ "ok": true, "type": "policy_result", "requestId": id, "state": state_of(code) })
+                let mut reply = json!({ "ok": true, "type": "policy_result", "requestId": id, "state": state_of(code) });
+                self.profile_fields(&mut reply);
+                reply
             }
         }
     }
@@ -509,7 +613,30 @@ impl PolicyGate {
                     other => store_code(other),
                 })
             })?;
+            // Issue #105: the start is this profile's. If it cannot be written, the policy stays
+            // and the profile starts with `profile_recording_start`.
+            if let Some(env) = &self.vaults {
+                recording::start_at(env, started.recording_started_at).map_err(Refusal::Code)?;
+            }
             Ok(version_of(&started))
+        })
+    }
+
+    /// Issue #105: starts recording in this profile under the policy already in use (the first
+    /// profile started it with `policy_start`). Explicit, never automatic; needs a usable vault and
+    /// a usable policy, and changes neither. A profile that started already keeps its start.
+    ///
+    /// ```text
+    /// → { type: "profile_recording_start", requestId }
+    /// ← { ok: true, type: "profile_recording_start_result", requestId, startedAt }
+    /// ```
+    pub fn start_profile(&self, message: &Value, vault: Result<(), &'static str>) -> Value {
+        answer(message, "profile_recording_start_result", || {
+            let env = self.vaults.as_ref().ok_or(Refusal::Code(UNAVAILABLE))?;
+            vault.map_err(Refusal::Code)?;
+            self.load().map_err(Refusal::Code)?;
+            let at = recording::start(env).map_err(Refusal::Code)?;
+            Ok(json!({ "startedAt": at }))
         })
     }
 

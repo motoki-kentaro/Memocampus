@@ -9,7 +9,7 @@
 // validation and identity checks. Rules are never matched by this page or typed into the tables.
 
 import { describeErrorCode, createLatestGate } from "./search-client.js";
-import { loadPreset, startDraft } from "./onboarding-state.js";
+import { loadPreset, startDraft, startProfile } from "./onboarding-state.js";
 import { vaultRequest, describeStatus } from "./vault-client.js";
 import { messageTable, t } from "./i18n.js";
 import { CsvImportError, csvImportCandidate, downloadCsv, draftZoneCsv, readPolicyCsvFile } from "./policy-csv.js";
@@ -170,6 +170,15 @@ export function startOptionsPage({ document, window, send, download = downloadCs
   let onboarding = false;
   let startPending = false;
   let vaultReady = false;
+  // Issue #105: the policy is in use, but this Chrome profile has not started recording: its own
+  // explicit step (`profile_recording_start`), with its own usable vault.
+  let profileStarting = false;
+  let profileNote = "";
+  const profileNotStarted = () => view.state === "ready" && view.profileRecording === "not_started";
+  // Issue #105: a start the host cannot read (`recording_state_invalid` / `_unavailable`): recording
+  // stays stopped and the page says why; it is never shown as started, and never started over it.
+  const profileStartBroken = () => view.state === "ready" && typeof view.profileRecording === "string" && view.profileRecording.startsWith("recording_state_");
+  const profileNeedsAttention = () => profileNotStarted() || profileStartBroken();
   let draft = null;
   let loading = false;
   let notice = "";
@@ -227,6 +236,13 @@ export function startOptionsPage({ document, window, send, download = downloadCs
     $("start-recheck").hidden = !onboarding || !startPending;
     $("start-recheck").disabled = busy !== null;
     $("vault-recheck").disabled = busy !== null;
+    $("profile-start").hidden = !profileNeedsAttention();
+    $("profile-start-recording").hidden = profileStartBroken();
+    $("profile-start-recording").disabled = !profileNotStarted() || !vaultReady || profileStarting || busy !== null || loading;
+    $("profile-vault-recheck").disabled = profileStarting || busy !== null;
+    const note = profileStartBroken() ? [profileNote, errorText(view.profileRecording)].filter(Boolean).join("\n") : profileNote;
+    $("profile-start-status").textContent = note;
+    $("profile-start-status").hidden = note === "";
     $("checker-description").textContent = t("optionsCheckerDescription", applyButtonName(onboarding));
   }
 
@@ -985,9 +1001,12 @@ export function startOptionsPage({ document, window, send, download = downloadCs
     try {
       const reply = await vaultRequest("vault_status", {}, { send });
       vaultReady = reply.status?.state === "ready";
-      $("onboarding-vault").textContent = vaultReady ? t("optionsVaultReady") : t("optionsVaultNotReady", describeStatus(reply.status));
+      const text = vaultReady ? t("optionsVaultReady") : t("optionsVaultNotReady", describeStatus(reply.status));
+      $("onboarding-vault").textContent = text;
+      $("profile-start-vault").textContent = text;
     } catch {
       $("onboarding-vault").textContent = t("optionsVaultUnknown");
+      $("profile-start-vault").textContent = t("optionsVaultUnknown");
     }
     render();
   }
@@ -997,7 +1016,15 @@ export function startOptionsPage({ document, window, send, download = downloadCs
     render();
     const loaded = await loadActivePolicy({ send });
     if (loaded.state === "ready") {
-      adopt(loaded, () => t("optionsStartConfirmed"));
+      // Issue #105: the policy is stored, but recording has started only if this profile's own start
+      // is (the first start may have stored the policy and failed to record the profile's own start).
+      if (loaded.profileRecording === "started") {
+        adopt(loaded, () => t("optionsStartConfirmed"));
+        return;
+      }
+      profileNote = t("optionsProfileStartFailed", errorText(result && !result.ok ? result.code : loaded.profileRecording ?? "invalid_response"));
+      adopt(loaded, () => "");
+      if (profileNotStarted()) await refreshVault();
       return;
     }
     if (loaded.state === "uninitialized") {
@@ -1015,6 +1042,18 @@ export function startOptionsPage({ document, window, send, download = downloadCs
     }
     startPending = true;
     finish(() => t("optionsStartUnknown", loadReason(loaded)));
+  }
+
+  /** Issue #105: starts recording in this profile, then reads everything again. */
+  async function startProfileRecording() {
+    if (!profileNotStarted() || !vaultReady || profileStarting || busy !== null || loading) return;
+    profileStarting = true;
+    profileNote = "";
+    render();
+    const result = await startProfile({ send });
+    profileStarting = false;
+    profileNote = result.ok ? t("optionsProfileStarted") : t("optionsProfileStartFailed", errorText(result.code));
+    await load({ keepProfileNote: true });
   }
 
   async function startRecording() {
@@ -1153,8 +1192,9 @@ export function startOptionsPage({ document, window, send, download = downloadCs
 
   // --- Loading ------------------------------------------------------------------------------------
 
-  async function load() {
+  async function load({ keepProfileNote = false } = {}) {
     if (locked()) return;
+    if (!keepProfileNote) profileNote = "";
     const token = loadGate.next();
     validateGate.next();
     loading = true;
@@ -1199,6 +1239,7 @@ export function startOptionsPage({ document, window, send, download = downloadCs
       }
       await refreshVault();
     }
+    if (profileNeedsAttention()) await refreshVault();
     for (const key of LAYER_KEYS) buildRules(key);
     render();
   }
@@ -1280,6 +1321,8 @@ export function startOptionsPage({ document, window, send, download = downloadCs
   $("start-recording").addEventListener("click", () => void startRecording());
   $("start-recheck").addEventListener("click", () => void checkStart());
   $("vault-recheck").addEventListener("click", () => void refreshVault());
+  $("profile-vault-recheck").addEventListener("click", () => void refreshVault());
+  $("profile-start-recording").addEventListener("click", () => void startProfileRecording());
   $("relax-confirm-no").addEventListener("click", () => hideRelaxConfirm(true));
   $("relax-confirm").addEventListener("keydown", (event) => {
     if (event.key === "Escape") hideRelaxConfirm(true);

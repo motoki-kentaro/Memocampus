@@ -30,16 +30,31 @@
 //     host without `navigation_v1`             -> sent without it, navigationNotStored
 //   No URL is copied anywhere for these counts. An answer with any other `navigation` value is an
 //   invalid ACK (temporary), as before.
+// - Issue #105: a visit or snapshot is stored only in the selection of the vault it was accepted for
+//   (`selectionGeneration`, named by the `policy_evaluate_batch` that allowed it). One that names no
+//   selection (left by an earlier version) is never sent; one whose selection the host no longer has
+//   (the user switched vaults meanwhile) is not stored. Both are moved, whole, to the held list: not
+//   delivered to whatever vault is selected now, not quarantined as faulty, and never deleted
+//   silently (the policy's sweep still removes what it refuses, as for the other lists). What becomes
+//   of them is the user's decision. Nothing is sent to a host that does not name `profile_scope_v1`.
 
 export const QUEUE_KEY = "pendingVisitEvents";
 export const DEAD_LETTER_KEY = "deadLetterEvents";
+/** Issue #105: events whose vault cannot be told (see above). */
+export const HELD_KEY = "heldEvents";
 export const STATS_KEY = "queueStats";
 export const MAX_PENDING = 5000;
 export const MAX_DEAD_LETTERS = 1000;
+export const MAX_HELD = MAX_PENDING;
 export const SEND_TIMEOUT_MS = 30_000;
 
 /** Host error codes meaning "this exact event can never be stored". */
 export const PERMANENT_ERRORS = new Set(["invalid_url", "invalid_event", "invalid_message", "unknown_type"]);
+
+/** Issue #105: host error codes meaning "this event's vault is not the one selected now". */
+export const HOLD_ERRORS = new Set(["vault_selection_required", "vault_selection_changed"]);
+
+const isSelection = (value) => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
 
 /** The host's refusal of an event not declared normal: discarded, never quarantined. */
 export const INCOGNITO_ERROR = "incognito_not_allowed";
@@ -73,6 +88,7 @@ export function classifyResponse(event, response) {
   if (response?.ok === false && typeof response.error === "string") {
     const sameEvent = response.eventId === event?.id || response.eventId === null;
     if (response.error === INCOGNITO_ERROR && sameEvent) return { kind: "discard", code: response.error };
+    if (HOLD_ERRORS.has(response.error) && response.eventId === event?.id) return { kind: "hold", code: response.error };
     if (PERMANENT_ERRORS.has(response.error) && sameEvent) return { kind: "permanent", code: response.error };
     return { kind: "temporary", code: response.error };
   }
@@ -91,6 +107,9 @@ function withoutNavigation(event) {
 const isUndeclared = (event) => (event.type === "visit" || event.type === "tab_snapshot") && event.incognito !== false;
 
 const isRecording = (event) => event?.type === "visit" || event?.type === "tab_snapshot";
+
+/** Issue #105: a recording event that names the selection it was accepted for. */
+const isBound = (event) => !isRecording(event) || isSelection(event.selectionGeneration);
 
 const hasId = (event) => typeof event?.id === "string" && event.id !== "";
 
@@ -115,7 +134,11 @@ function withTimeout(promise, timeoutMs) {
  * `capabilities()` resolves to `{ ok: true, navigation }` or `{ ok: false, code }` (host-capabilities.js).
  * Without it, no host is taken to store navigations.
  */
-export function createEventQueue({ storage, send, policy, capabilities = async () => ({ ok: true, navigation: false }), now = () => new Date(), timeoutMs = SEND_TIMEOUT_MS, onChange = () => {} }) {
+/**
+ * Issue #105: `capabilities()` must also name `profileScope: true`, once per delivery run, before
+ * anything is sent; otherwise delivery pauses with `host_update_required` and nothing is sent.
+ */
+export function createEventQueue({ storage, send, policy, capabilities = async () => ({ ok: true, navigation: false, profileScope: true }), now = () => new Date(), timeoutMs = SEND_TIMEOUT_MS, onChange = () => {} }) {
   if (typeof policy?.current !== "function") throw new TypeError("createEventQueue needs a policy");
   let tail = Promise.resolve();
   let sweptVersion = null;
@@ -198,10 +221,11 @@ export function createEventQueue({ storage, send, policy, capabilities = async (
   function sweep(decisions) {
     const refused = (event) => isRecording(event) && (typeof event.url !== "string" || decisions.get(event.url) === "deny");
     return exclusive(async () => {
-      const stored = await storage.get([QUEUE_KEY, DEAD_LETTER_KEY]);
+      const stored = await storage.get([QUEUE_KEY, DEAD_LETTER_KEY, HELD_KEY]);
       const list = (key) => (Array.isArray(stored?.[key]) ? stored[key] : []);
       const queue = list(QUEUE_KEY);
       const dead = list(DEAD_LETTER_KEY);
+      const held = list(HELD_KEY);
       const removedIds = new Set();
       const keep = (event) => {
         if (!refused(event)) return true;
@@ -214,6 +238,7 @@ export function createEventQueue({ storage, send, policy, capabilities = async (
         return false;
       });
       const keptDead = dead.filter((entry) => keep(entry?.event));
+      const keptHeld = held.filter((entry) => keep(entry?.event));
       // A visit that stays may name a refused one as its source: that id goes too (audit F-4). Only the
       // reference changes; the event keeps its id and place, and the host still judges any source.
       let unlinked = 0;
@@ -223,9 +248,33 @@ export function createEventQueue({ storage, send, policy, capabilities = async (
         return { ...event, navigation: { ...event.navigation, sourceVisitId: null } };
       };
       const finalQueue = keptQueue.map(unlink);
-      const finalDead = keptDead.map((entry) => (entry?.event ? { ...entry, event: unlink(entry.event) } : entry));
-      if (keptQueue.length === queue.length && keptDead.length === dead.length && unlinked === 0) return;
-      await storage.set({ [QUEUE_KEY]: finalQueue, [DEAD_LETTER_KEY]: finalDead });
+      const unlinkEntry = (entry) => (entry?.event ? { ...entry, event: unlink(entry.event) } : entry);
+      const finalDead = keptDead.map(unlinkEntry);
+      const finalHeld = keptHeld.map(unlinkEntry);
+      if (keptQueue.length === queue.length && keptDead.length === dead.length && keptHeld.length === held.length && unlinked === 0) return;
+      await storage.set({ [QUEUE_KEY]: finalQueue, [DEAD_LETTER_KEY]: finalDead, [HELD_KEY]: finalHeld });
+    });
+  }
+
+  /**
+   * Issue #105: moves `event` to the held list, whole, then out of the queue (as `quarantine` does,
+   * so a crash between the writes only leaves a copy that the retry finds).
+   */
+  function hold(event, heldCode) {
+    return exclusive(async () => {
+      const held = await readList(HELD_KEY);
+      const eventId = hasId(event) ? event.id : null;
+      const already = eventId !== null && held.some((entry) => entry?.eventId === eventId);
+      if (!already) {
+        if (held.length >= MAX_HELD) throw new QueueError("held_full");
+        try {
+          await storage.set({ [HELD_KEY]: [...held, { heldCode, eventId, heldAt: now().toISOString(), event }] });
+        } catch {
+          throw new QueueError("storage_write_failed");
+        }
+      }
+      const queue = await readList(QUEUE_KEY);
+      await storage.set({ [QUEUE_KEY]: queue.filter((item) => !sameEvent(item, event)) });
     });
   }
 
@@ -265,16 +314,25 @@ export function createEventQueue({ storage, send, policy, capabilities = async (
     let fresh = true;
     // Whether this host stores navigations: asked once per drain, and again after a doubtful ACK.
     let navigationSupport = null;
+    // Issue #105: whether this host takes profile-scoped requests, asked once per drain before the
+    // first event is sent (a host may have been replaced since the last drain).
+    let scopeSupported = false;
     for (;;) {
-      const stored = await storage.get([QUEUE_KEY, DEAD_LETTER_KEY]);
+      const stored = await storage.get([QUEUE_KEY, DEAD_LETTER_KEY, HELD_KEY]);
       const pendingCount = Array.isArray(stored?.[QUEUE_KEY]) ? stored[QUEUE_KEY].length : 0;
       const deadCount = Array.isArray(stored?.[DEAD_LETTER_KEY]) ? stored[DEAD_LETTER_KEY].length : 0;
-      if (pendingCount === 0 && (deadCount === 0 || !fresh)) return null;
+      const heldCount = Array.isArray(stored?.[HELD_KEY]) ? stored[HELD_KEY].length : 0;
+      if (pendingCount === 0 && ((deadCount === 0 && heldCount === 0) || !fresh)) return null;
       const verdict = await policy.current({ fresh });
       fresh = false;
-      if (verdict?.ok !== true) return pendingCount > 0 ? verdict?.code || "policy_unavailable" : null;
-      if (verdict.version !== sweptVersion) {
-        const events = [...(Array.isArray(stored?.[QUEUE_KEY]) ? stored[QUEUE_KEY] : []), ...(Array.isArray(stored?.[DEAD_LETTER_KEY]) ? stored[DEAD_LETTER_KEY].map((entry) => entry?.event) : [])];
+      // Issue #105: a profile that may not record (no start, no vault) still has its policy, and
+      // what it kept is judged by it: the sweep runs whenever the policy itself is usable
+      // (`policyVersion`); only delivery needs the profile to record.
+      const version = verdict?.ok === true ? verdict.version : verdict?.policyVersion;
+      if (typeof version !== "string") return pendingCount > 0 ? verdict?.code || "policy_unavailable" : null;
+      if (version !== sweptVersion) {
+        const entries = (key) => (Array.isArray(stored?.[key]) ? stored[key].map((entry) => entry?.event) : []);
+        const events = [...(Array.isArray(stored?.[QUEUE_KEY]) ? stored[QUEUE_KEY] : []), ...entries(DEAD_LETTER_KEY), ...entries(HELD_KEY)];
         const judged = await policy.evaluate(events.filter(isRecording).map((event) => event.url));
         if (judged?.ok !== true) return pendingCount > 0 ? judged?.code || "policy_unavailable" : null;
         try {
@@ -284,8 +342,25 @@ export function createEventQueue({ storage, send, policy, capabilities = async (
         }
         sweptVersion = judged.version;
       }
+      if (verdict.ok !== true) return pendingCount > 0 ? verdict.code || "policy_unavailable" : null;
       const [head] = await readList(QUEUE_KEY);
       if (head === undefined) return null;
+      // Issue #105: an event that names no selection is held, never sent to the vault selected now.
+      if (head && typeof head === "object" && !isUndeclared(head) && !isBound(head)) {
+        try {
+          await hold(head, "vault_selection_required");
+        } catch (error) {
+          return error instanceof QueueError ? error.code : "storage_write_failed";
+        }
+        continue;
+      }
+      if (!scopeSupported && !isUndeclared(head)) {
+        const answer = await capabilities();
+        if (answer?.ok !== true) return typeof answer?.code === "string" ? answer.code : "host_unavailable";
+        if (answer.profileScope !== true) return "host_update_required";
+        scopeSupported = true;
+        navigationSupport = answer.navigation === true;
+      }
       let sent = head;
       if (carriesNavigation(head) && !isUndeclared(head)) {
         if (navigationSupport === null) {
@@ -304,6 +379,7 @@ export function createEventQueue({ storage, send, policy, capabilities = async (
         if (outcome.kind === "delivered") await remove(head, lost);
         else if (outcome.kind === "discard") await remove(head);
         else if (outcome.kind === "permanent") await quarantine(head, outcome.code);
+        else if (outcome.kind === "hold") await hold(head, outcome.code);
         else return outcome.code;
       } catch (error) {
         return error instanceof QueueError ? error.code : "storage_write_failed";
@@ -333,13 +409,14 @@ export function createEventQueue({ storage, send, policy, capabilities = async (
   }
 
   async function status() {
-    const stored = await storage.get([QUEUE_KEY, DEAD_LETTER_KEY, STATS_KEY]);
+    const stored = await storage.get([QUEUE_KEY, DEAD_LETTER_KEY, HELD_KEY, STATS_KEY]);
     const list = (key) => (Array.isArray(stored?.[key]) ? stored[key] : []);
     const dead = list(DEAD_LETTER_KEY);
     return {
       pending: list(QUEUE_KEY).length,
       deadLetters: dead.length,
       deadLetterCodes: [...new Set(dead.map((entry) => entry?.errorCode).filter(Boolean))],
+      held: list(HELD_KEY).length,
       dropped: Number(stored?.[STATS_KEY]?.dropped) || 0,
       navigationInvalid: Number(stored?.[STATS_KEY]?.navigationInvalid) || 0,
       navigationNotStored: Number(stored?.[STATS_KEY]?.navigationNotStored) || 0,
@@ -349,18 +426,22 @@ export function createEventQueue({ storage, send, policy, capabilities = async (
 
   /** Where the given event ids currently are: still pending, quarantined, or neither (stored). */
   async function locate(ids) {
-    const stored = await storage.get([QUEUE_KEY, DEAD_LETTER_KEY]);
+    const stored = await storage.get([QUEUE_KEY, DEAD_LETTER_KEY, HELD_KEY]);
     const pendingIds = new Set((Array.isArray(stored?.[QUEUE_KEY]) ? stored[QUEUE_KEY] : []).map((event) => event?.id));
     const deadIds = new Set((Array.isArray(stored?.[DEAD_LETTER_KEY]) ? stored[DEAD_LETTER_KEY] : []).map((entry) => entry?.eventId));
+    const heldIds = new Set((Array.isArray(stored?.[HELD_KEY]) ? stored[HELD_KEY] : []).map((entry) => entry?.eventId));
     let pending = 0;
     let deadLettered = 0;
+    let held = 0;
     let refused = 0;
     for (const id of ids) {
       if (pendingIds.has(id)) pending += 1;
       else if (deadIds.has(id)) deadLettered += 1;
+      else if (heldIds.has(id)) held += 1;
       else if (discarded.delete(id)) refused += 1;
     }
-    const where = { pending, deadLettered, stored: ids.length - pending - deadLettered - refused };
+    const where = { pending, deadLettered, stored: ids.length - pending - deadLettered - held - refused };
+    if (held > 0) where.held = held;
     return refused > 0 ? { ...where, refused } : where;
   }
 

@@ -335,6 +335,7 @@ fn fingerprint(env: &Env) -> (Vec<u8>, std::time::SystemTime, Vec<String>) {
 // --- Protocol ---------------------------------------------------------------------------------
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn the_handshake_negotiates_every_version_claude_clients_use_and_lists_five_read_only_tools() {
     let env = Env::new();
     for (asked, agreed) in [
@@ -411,6 +412,7 @@ fn the_handshake_negotiates_every_version_claude_clients_use_and_lists_five_read
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn malformed_messages_unknown_tools_and_bad_arguments_leave_the_server_working() {
     let env = Env::new();
     visit(
@@ -537,6 +539,7 @@ fn malformed_messages_unknown_tools_and_bad_arguments_leave_the_server_working()
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn an_empty_result_is_a_normal_answer() {
     let env = Env::new();
     let mut client = env.start();
@@ -566,6 +569,7 @@ fn an_empty_result_is_a_normal_answer() {
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn the_server_refuses_to_start_without_a_usable_vault_and_creates_nothing() {
     let env = Env::new();
     let run = |args: &[&std::ffi::OsStr]| {
@@ -772,6 +776,7 @@ fn the_server_refuses_to_start_without_a_usable_vault_and_creates_nothing() {
 // --- Search -----------------------------------------------------------------------------------
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn visits_are_found_by_url_title_and_every_metadata_text_field() {
     let env = Env::new();
     let db = env.writer();
@@ -862,6 +867,7 @@ fn visits_are_found_by_url_title_and_every_metadata_text_field() {
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn repeated_visits_of_a_url_are_separate_results_with_the_same_metadata() {
     let env = Env::new();
     let db = env.writer();
@@ -908,6 +914,7 @@ fn repeated_visits_of_a_url_are_separate_results_with_the_same_metadata() {
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn date_bounds_take_local_days_or_exact_instants() {
     let env = Env::new();
     let db = env.writer();
@@ -985,6 +992,7 @@ fn date_bounds_take_local_days_or_exact_instants() {
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn pages_continue_with_their_cursor_and_large_rows_end_a_page_early() {
     let env = Env::new();
     let db = env.writer();
@@ -1081,6 +1089,7 @@ fn pages_continue_with_their_cursor_and_large_rows_end_a_page_early() {
 // --- Domains ----------------------------------------------------------------------------------
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn domains_count_visits_of_public_pages_only() {
     let env = Env::new();
     let db = env.writer();
@@ -1283,6 +1292,7 @@ fn seed_canaries(env: &Env) {
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn no_private_value_reaches_any_answer_count_page_or_log() {
     let env = Env::new();
     seed_canaries(&env);
@@ -1425,6 +1435,7 @@ fn client_lines(env: &Env) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn policy_changes_apply_from_the_next_call_and_failures_close_everything() {
     let env = Env::new();
     let db = env.writer();
@@ -1515,6 +1526,7 @@ fn policy_changes_apply_from_the_next_call_and_failures_close_everything() {
 // --- Vault and concurrency --------------------------------------------------------------------
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn a_session_never_changes_the_vault_or_leaves_files_beside_it() {
     let env = Env::new();
     seed_canaries(&env);
@@ -1539,6 +1551,7 @@ fn a_session_never_changes_the_vault_or_leaves_files_beside_it() {
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn a_vault_that_disappears_or_is_replaced_is_reported_and_never_served_from_memory() {
     let env = Env::new();
     visit(
@@ -1583,6 +1596,7 @@ fn a_vault_that_disappears_or_is_replaced_is_reported_and_never_served_from_memo
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn host_writes_continue_while_the_server_reads_and_no_read_sees_half_a_transaction() {
     let env = Env::new();
     {
@@ -1681,6 +1695,7 @@ fn host_writes_continue_while_the_server_reads_and_no_read_sees_half_a_transacti
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn a_short_lock_is_waited_for_and_a_long_one_is_an_error_the_server_recovers_from() {
     let env = Env::new();
     visit(
@@ -1729,6 +1744,7 @@ fn a_short_lock_is_waited_for_and_a_long_one_is_an_error_the_server_recovers_fro
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn requests_in_flight_are_answered_and_closing_stdin_ends_the_server() {
     let env = Env::new();
     {
@@ -1799,6 +1815,7 @@ fn names(events: &[Value]) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn a_session_is_logged_from_start_to_exit_in_a_file_and_stdout_stays_protocol_only() {
     let env = Env::new();
     let mut client = env.start();
@@ -1881,6 +1898,7 @@ fn a_session_is_logged_from_start_to_exit_in_a_file_and_stdout_stays_protocol_on
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn a_refused_start_is_logged_with_its_stage_and_os_error_but_not_the_path() {
     let env = Env::new();
     let missing = env.dir.join("CANARY-missing.sqlite3");
@@ -1938,6 +1956,7 @@ fn a_refused_start_is_logged_with_its_stage_and_os_error_but_not_the_path() {
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn a_log_that_cannot_be_written_changes_nothing_for_the_client() {
     let env = Env::new();
     // A file where the log directory would be: neither the directory nor the log can be made.
@@ -1969,6 +1988,7 @@ fn urls_of(client: &mut Client) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn a_running_server_follows_the_active_vault_and_never_reads_the_one_switched_away_from() {
     let env = Env::new();
     visit(
@@ -2038,6 +2058,7 @@ fn a_running_server_follows_the_active_vault_and_never_reads_the_one_switched_aw
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn a_server_cannot_be_started_on_a_vault_that_is_not_the_published_active_one() {
     let env = Env::new();
     let b = env.second_vault();
@@ -2215,6 +2236,7 @@ impl Client {
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn a_public_images_thumbnail_comes_as_one_image_block_with_its_metadata_in_a_text_block() {
     let env = Env::new();
     let stored = seed_thumbnails(&env);
@@ -2258,6 +2280,7 @@ fn a_public_images_thumbnail_comes_as_one_image_block_with_its_metadata_in_a_tex
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn the_largest_thumbnail_is_sent_and_one_byte_more_is_not() {
     let env = Env::new();
     seed_thumbnails(&env);
@@ -2285,6 +2308,7 @@ fn the_largest_thumbnail_is_sent_and_one_byte_more_is_not() {
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn every_failure_is_a_fixed_code_without_an_image_and_unknown_looks_like_private() {
     let env = Env::new();
     seed_thumbnails(&env);
@@ -2373,6 +2397,7 @@ fn every_failure_is_a_fixed_code_without_an_image_and_unknown_looks_like_private
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn an_unpublished_or_switched_vault_gives_no_thumbnail() {
     let env = Env::new();
     seed_thumbnails(&env);
@@ -2415,6 +2440,7 @@ fn an_unpublished_or_switched_vault_gives_no_thumbnail() {
 }
 
 #[test]
+#[ignore = "Issue #105 Slice 1: the MCP server reads no vault until Slice 2 decides which profile's vault it reads"]
 fn the_server_instructions_tell_the_client_an_image_is_untrusted_content() {
     let env = Env::new();
     let mut client = Client::spawn(env.command(&env.vault));

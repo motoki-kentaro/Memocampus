@@ -35,13 +35,35 @@ const CODE_OF_STATE = {
   unavailable: "policy_unavailable",
   unsupported: "policy_unsupported",
 };
-const STATE_OF_CODE = Object.fromEntries(Object.entries(CODE_OF_STATE).map(([state, code]) => [code, state]));
+// Issue #105: what stops recording in this profile although the shared policy is usable. Shown as
+// states of their own (the side panel offers the way out of each), never as a policy fault.
+const PROFILE_STATES = {
+  not_started: "recording_not_started",
+  no_vault: "vault_not_configured",
+  host_update_required: "host_update_required",
+};
+const STATE_OF_CODE = Object.fromEntries(Object.entries({ ...CODE_OF_STATE, ...PROFILE_STATES }).map(([state, code]) => [code, state]));
+/** The host's word for a profile start it cannot read: an error, never "started". */
+const RECORDING_ERRORS = new Set(["recording_state_invalid", "recording_state_unavailable"]);
+const isSelection = (value) => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
 
 function fromResponse(response) {
   if (response.state !== "ready") return { ok: false, code: CODE_OF_STATE[response.state] ?? "invalid_response" };
   if (typeof response.etag !== "string" || response.etag === "") return { ok: false, code: "invalid_response" };
   // The status carries no rule; the extension needs none, as the host alone judges.
   if (!Number.isSafeInteger(response.revision)) return { ok: false, code: "policy_invalid" };
+  // Issue #105: recording also needs this profile's own start and its own selected vault. Without
+  // them the policy itself is still usable for judging what is already kept (the queue's sweep), so
+  // its version goes with the refusal (`policyVersion`); nothing is recorded or delivered.
+  const judging = { policyVersion: response.etag, policyRevision: response.revision };
+  if (response.profileRecording !== "started") {
+    if (RECORDING_ERRORS.has(response.profileRecording)) return { ok: false, code: response.profileRecording, ...judging };
+    if (response.profileRecording !== "not_started") return { ok: false, code: "invalid_response" };
+    return { ok: false, code: "recording_not_started", ...judging };
+  }
+  if (response.vaultSelected !== true) {
+    return response.vaultSelected === false ? { ok: false, code: "vault_not_configured", ...judging } : { ok: false, code: "invalid_response" };
+  }
   return { ok: true, version: response.etag, revision: response.revision };
 }
 
@@ -115,8 +137,13 @@ export function createPolicyGate({ send, now = () => Date.now(), ttlMs = POLICY_
    * Asks the host about `urls`: `{ ok: true, version, decisions }`, where `decisions` maps each string
    * in `urls` to "allow" or "deny", or `{ ok: false, code }`, which holds for all of them. A list of
    * any length is split as needed, and all parts must come from one version of the policy.
+   *
+   * Issue #105: `record: true` asks to record what is allowed. The host then answers only in a
+   * profile that started recording and selected a vault, and names that selection: the result has
+   * `selection`, which every event made from it carries (`selectionGeneration`), so that the host
+   * stores it in that selection or nowhere. All parts must name the same one.
    */
-  async function evaluate(urls, { occurredAt } = {}) {
+  async function evaluate(urls, { occurredAt, record = false } = {}) {
     const atGeneration = generation;
     const decisions = new Map();
     const asked = new Set();
@@ -126,24 +153,35 @@ export function createPolicyGate({ send, now = () => Date.now(), ttlMs = POLICY_
       else asked.add(url);
     }
     let found = null;
+    let selection = null;
     try {
       for (const part of splitForHost(asked)) {
         const urlOfId = new Map(part.map((url, index) => [String(index), url]));
         const response = await callHost(
-          { type: "policy_evaluate_batch", ...(occurredAt === undefined ? {} : { occurredAt }), items: [...urlOfId].map(([id, url]) => ({ id, url })) },
+          { type: "policy_evaluate_batch", ...(occurredAt === undefined ? {} : { occurredAt }), ...(record ? { purpose: "record" } : {}), items: [...urlOfId].map(([id, url]) => ({ id, url })) },
           { send, resultType: "policy_evaluate_batch_result", timeoutMs },
         );
         const judged = readBatchAnswer(response, urlOfId);
         if (!judged) return settle({ ok: false, code: "invalid_response" }, atGeneration, true);
         if (found && found.version !== response.etag) return settle({ ok: false, code: "policy_busy" }, atGeneration, true);
+        if (record) {
+          if (!isSelection(response.selectionGeneration)) return settle({ ok: false, code: "invalid_response" }, atGeneration, true);
+          if (selection !== null && selection !== response.selectionGeneration) return settle({ ok: false, code: "vault_selection_changed" }, atGeneration, true);
+          selection = response.selectionGeneration;
+        }
         found = { ok: true, version: response.etag, revision: response.revision };
         for (const [id, judgement] of judged) decisions.set(urlOfId.get(id), judgement);
       }
     } catch (error) {
       return settle({ ok: false, code: failureCode(error) }, atGeneration, true);
     }
+    // Issue #105: only a recording answer says this profile may record. A judgement of what is
+    // already kept succeeds without a start or a vault, so it never replaces what `current` knows
+    // about this profile (the policy itself was usable: no failure to forget either).
+    if (!record) return atGeneration === generation ? { ...found, decisions } : settle(found, atGeneration, true);
     const settled = settle(found, atGeneration, true);
-    return settled.ok ? { ...settled, decisions } : settled;
+    if (!settled.ok) return settled;
+    return { ...settled, decisions, selection };
   }
 
   /** Delivery found the policy unusable: stop using the cached one immediately. */

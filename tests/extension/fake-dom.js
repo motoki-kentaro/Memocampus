@@ -3,6 +3,7 @@
 
 import { pathToFileURL } from "node:url";
 import { createDeletePort } from "./delete-fixtures.js";
+import { TEST_SCOPE, unwrapScoped, unwrappingPort } from "./profile-fixtures.js";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { chromeI18n } from "./i18n-mock.js";
@@ -766,8 +767,16 @@ function createChrome(host) {
     },
     onMessage: { addListener: (listener) => host.runtimeListeners.push(listener) },
     // The lasting port of reviewed deletion (and Page management, which tests replace with their own).
-    connectNative: () => createDeletePort(host),
-    sendNativeMessage(_name, message, callback) {
+    // Issue #105: what the panel posts arrives wrapped with its profile; the fake sees the request.
+    connectNative: () => unwrappingPort(createDeletePort(host), { expected: TEST_SCOPE }),
+    sendNativeMessage(_name, wrapped, callback) {
+      // Issue #105: as the host takes it: the request out of its wrapper, or the host's refusal.
+      const { request: message, refusal } = unwrapScoped(wrapped, { expected: TEST_SCOPE });
+      if (refusal) {
+        (host.unscopedRequests ??= []).push(structuredClone(wrapped));
+        setTimeout(() => callback(refusal), 0);
+        return;
+      }
       if (host.disconnected) {
         host.requests.push(structuredClone(message));
         setTimeout(() => {
@@ -779,10 +788,16 @@ function createChrome(host) {
       }
       Promise.resolve(host.handle(structuredClone(message))).then((response) => {
         runtime.lastError = undefined;
+        // Issue #105: a current host names profile_scope_v1 (tests of an older one set `noProfileScope`).
+        if (message?.type === "host_capabilities" && response?.ok === true && Array.isArray(response.capabilities) && !host.noProfileScope && !response.capabilities.includes("profile_scope_v1")) {
+          response = { ...response, capabilities: [...response.capabilities, "profile_scope_v1"] };
+        }
         callback(response);
       });
     },
     async sendMessage(message) {
+      // Issue #105: the service worker gives every page this profile's scope.
+      if (message?.type === "profile-scope") return host.profileScopeAnswer ?? { ok: true, scope: TEST_SCOPE };
       // Everything the page asks the service worker (which owns the durable queue), for checks
       // that no secret ever goes there.
       (host.workerMessages ??= []).push(structuredClone(message));

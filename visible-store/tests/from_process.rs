@@ -8,8 +8,12 @@ use memocampus_native_host::policy_store::PolicyStore;
 use memocampus_visible_store::{SearchVisits, VisibleError, VisibleStore};
 use rusqlite::Connection;
 
+/// Issue #105, Slice 1: the store the MCP server makes reads no vault until Slice 2 decides which
+/// Chrome profile's vault MCP reads. Not the app directory's config.json of earlier versions, even
+/// one that names a published vault under a ready policy, and not a `--vault` path: every read is
+/// refused with `mcp_target_pending`, and nothing is created.
 #[test]
-fn config_and_policy_come_from_the_local_app_dir_independently_of_the_vault() {
+fn the_mcp_store_reads_no_vault_until_its_target_is_decided() {
     let dir = std::env::temp_dir().join(format!("memocampus-process-{}", uuid::Uuid::new_v4()));
     let elsewhere = dir.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
@@ -24,18 +28,23 @@ fn config_and_policy_come_from_the_local_app_dir_independently_of_the_vault() {
             memocampus_native_host::schema::create_sql()
         ))
         .unwrap();
+    let vault_before = std::fs::read(&vault).unwrap();
 
     let active = VisibleStore::from_process(None).unwrap();
     let pinned = VisibleStore::from_process(Some(vault.clone())).unwrap();
-    for store in [&active, &pinned] {
+    let refused = |store: &VisibleStore| {
         assert_eq!(
             store.search_visits(&SearchVisits::default()).err(),
-            Some(VisibleError::VaultNotConfigured),
-            "nothing was configured under LOCALAPPDATA yet"
+            Some(VisibleError::TargetPending)
         );
+        assert_eq!(store.check_vault().err(), Some(VisibleError::TargetPending));
+    };
+    for store in [&active, &pinned] {
+        refused(store);
     }
     assert!(!dir.join("Memocampus").exists(), "a read creates nothing");
 
+    // The configuration of v0.1.0: a published active vault and a ready policy.
     let app = dir.join("Memocampus");
     std::fs::create_dir_all(&app).unwrap();
     let config = Config {
@@ -51,19 +60,15 @@ fn config_and_policy_come_from_the_local_app_dir_independently_of_the_vault() {
         )
     };
     std::fs::write(app.join("config.json"), config.to_bytes()).unwrap();
+    PolicyStore::new(app.clone()).unwrap().initialize().unwrap();
     for store in [&active, &pinned] {
-        assert_eq!(
-            store.search_visits(&SearchVisits::default()).err(),
-            Some(VisibleError::PolicyUnavailable),
-            "no policy was initialized yet"
-        );
+        refused(store);
     }
-    PolicyStore::new(app).unwrap().initialize().unwrap();
-    for store in [&active, &pinned] {
-        assert_eq!(
-            store.search_visits(&SearchVisits::default()).unwrap().total,
-            1
-        );
-    }
+    assert_eq!(VisibleError::TargetPending.code(), "mcp_target_pending");
+    assert_eq!(
+        std::fs::read(app.join("config.json")).unwrap(),
+        config.to_bytes()
+    );
+    assert_eq!(std::fs::read(&vault).unwrap(), vault_before);
     std::fs::remove_dir_all(&dir).unwrap();
 }

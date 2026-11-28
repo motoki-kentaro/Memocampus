@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { loadSidePanel, pages, settle, tokenOf } from "./fake-dom.js";
+import { scopedForHost, profileDir, startRecordingFor } from "./real-processes.js";
 
 const backups = (host) => host.requests.filter((message) => message.type === "vault_backup");
 
@@ -158,7 +159,7 @@ test("end to end with the real host: the vault shown is backed up; one switched 
         if (out.length < 4) return reject(new Error("no answer"));
         resolve(JSON.parse(out.subarray(4, 4 + out.readUInt32LE(0)).toString("utf8")));
       });
-      const body = Buffer.from(JSON.stringify(message), "utf8");
+      const body = Buffer.from(JSON.stringify(scopedForHost(message)), "utf8");
       const length = Buffer.alloc(4);
       length.writeUInt32LE(body.length);
       child.stdin.end(Buffer.concat([length, body]));
