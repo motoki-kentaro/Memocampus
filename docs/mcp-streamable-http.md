@@ -6,6 +6,26 @@ registration are not part of it.
 
 Markers: **[verified]** by an automated test or a measured run, **[code]** read in the code, **[inferred]** not tested.
 
+> **Issue #105, Slice 2A (supersedes what follows where they differ).** Every server is one MCP instance reading one target
+> vault: `memocampus-mcp --instance <UUID v4> --vault <absolute path> [--name <text>] [--description <text>] …`, both
+> `--instance` and `--vault` required on stdio and HTTP. The vault is read only while that instance's approval in
+> `%LOCALAPPDATA%\Memocampus\mcp-publications.json` names this very file (written by the Native Host only; no product
+> path grants one yet). The bearer token is per instance, in `%LOCALAPPDATA%\Memocampus\mcp\instances\<id>\http-token`,
+> made at the first HTTP start of an approved instance and checked against that file on every request; the common
+> `mcp-http-token` of earlier versions is never read. Chrome's active vault and every `config.json` play no part.
+> `--name` / `--description` appear as `serverInfo.title` / `description`; the name, tools and instructions are
+> unchanged. The examples below that omit `--instance` and `--vault` are from before this slice.
+>
+> **Slice 2A, Round 1.** A server is bound for its whole life to the approval generation it started under: after a
+> revocation, a re-approval (even of the same vault), a retarget or a policy initialization, every read is refused
+> (`mcp_approval_superseded` or `vault_publication_pending`) and no later approval revives it; a newly started server
+> reads. The token is read or made only under the approvals lock, after the start's approval is confirmed under it, and is
+> put in place by a rename that never replaces (concurrent starts agree on one complete token). The Native Host removes an
+> instance's token with every revocation, policy-initialization withdrawal, deletion and retarget, and before any grant
+> that is not a direct re-approval of the instance's current vault; a direct re-approval keeps it. `--vault` must be a
+> drive path (`C:\…` or `\\?\C:\…`): a network, device or volume path is refused (`vault_not_local`) before any file
+> system call.
+
 ## 1. Architecture
 
 ```text

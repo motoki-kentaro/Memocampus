@@ -28,7 +28,9 @@
 //! when no policy and no marker exist) first withdraws the active vault's MCP publication.
 //! Ordinary edits (`policy_apply`, `policy_item_apply`, `policy_migrate`, domain approvals) keep it.
 
+use crate::manage::mcp_approve;
 use crate::{recording, vault};
+use memocampus_native_host::mcp_publication::PublicationError;
 use memocampus_native_host::policy::{
     self, CompiledPolicy, Decision, DomainApprovals, Policy, Problem, RuleSpec, TypedRule,
 };
@@ -190,12 +192,26 @@ impl PolicyGate {
         store: &PolicyStore,
         policy: &Policy,
     ) -> Result<Snapshot, StoreError> {
-        store.start_with_then(policy, || match &self.vaults {
-            None => Ok(()),
-            Some(env) => vault::withdraw_all_publications(env).map_err(|error| match error {
-                vault::VaultError::Busy => StoreError::Busy,
+        store.start_with_then(policy, || {
+            // Issue #105, Slice 2A: every MCP instance's approval first (they are the Windows user's,
+            // like the policy). A file that is not valid stops the initialization: it is never
+            // replaced, and an approval it may hold must not outlive this policy.
+            // The instances' tokens go with them (Round 1, F-01); one that cannot be removed stops
+            // the initialization too (a retry removes it), though it reads nothing.
+            mcp_approve::withdraw_all(store.app_dir()).map_err(|error| match error {
+                mcp_approve::RevokeError::Approvals {
+                    error: PublicationError::Busy,
+                    ..
+                } => StoreError::Busy,
                 _ => StoreError::Io,
-            }),
+            })?;
+            match &self.vaults {
+                None => Ok(()),
+                Some(env) => vault::withdraw_all_publications(env).map_err(|error| match error {
+                    vault::VaultError::Busy => StoreError::Busy,
+                    _ => StoreError::Io,
+                }),
+            }
         })
     }
 

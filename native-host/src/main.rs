@@ -572,8 +572,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Issue #105: nothing of any profile is known before the first request names its profile. The
     // vault is then resolved from that profile's config.json and opened lazily; nothing is created
-    // implicitly. The config.json of v0.1.0 in the app directory is never read or written.
+    // implicitly. The config.json of v0.1.0 in the app directory is never selected or migrated.
     let process = vault::Environment::from_process();
+    // Issue #105, Slice 2A: only its MCP publication is set back to pending, at every start until
+    // that is done, so an MCP server of v0.1.0 still running reads nothing more under it. A failure
+    // is said (Chrome logs a host's stderr) and tried again at the next start; it never blocks the
+    // profile's own work, and no new approval is ever made from the old one.
+    if let Err(error) = vault::withdraw_legacy_publication(&process) {
+        eprintln!(
+            "memocampus-native-host: legacy MCP publication not withdrawn: {}",
+            error.code()
+        );
+    }
     let mut profile: Option<Profile> = None;
     // Upload state lives only as long as this process, i.e. one connectNative port: when Chrome
     // closes the port, the process exits and any unconfirmed image bytes are gone with it.

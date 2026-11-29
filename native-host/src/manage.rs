@@ -533,6 +533,10 @@ fn backup(session: &mut Session, dialogs: &dyn Dialogs, message: &Value) -> Resu
 mod backup;
 mod convert;
 mod encrypted;
+// Issue #105, Slice 2A: approving a vault for an MCP instance. Reached from no message yet (the tray
+// asks for it in a later slice); verified by its tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod mcp_approve;
 mod restore;
 
 #[cfg(test)]

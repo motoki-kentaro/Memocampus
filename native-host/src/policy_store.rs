@@ -147,6 +147,13 @@ impl PolicyStore {
         let _lock = self.read_lock()?;
         self.load_unlocked()
     }
+    /// Issue #105, Slice 2A: runs `f` while the stored policy loads and its read lock is held, so no
+    /// initialization or update (which take the write lock without waiting) happens meanwhile.
+    pub fn while_loaded<T>(&self, f: impl FnOnce(&Snapshot) -> T) -> Result<T, StoreError> {
+        let _lock = self.read_lock()?;
+        let snapshot = self.load_unlocked()?;
+        Ok(f(&snapshot))
+    }
     /// Readers only open an existing lock. No directory or file is created by a read.
     /// Sharing this OS lock avoids Windows delete-pending races during replacement.
     fn read_lock(&self) -> Result<File, StoreError> {
@@ -424,8 +431,10 @@ fn etag_of(bytes: &[u8]) -> String {
 pub fn fits(policy: &Policy) -> bool {
     serde_json::to_vec_pretty(policy).is_ok_and(|bytes| bytes.len() as u64 <= MAX_BYTES)
 }
+/// Replaces `to` with `from` (same directory) in one step. A file utility, also used by the Native
+/// Host's writer of the MCP approvals (`manage::mcp_approve::store`); it knows nothing of them.
 #[cfg(windows)]
-fn atomic_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn atomic_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -447,7 +456,7 @@ fn atomic_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 #[cfg(not(windows))]
-fn atomic_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn atomic_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::rename(from, to)
 }
 #[cfg(windows)]

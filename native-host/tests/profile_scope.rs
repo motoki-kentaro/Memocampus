@@ -602,10 +602,13 @@ fn the_shared_policy_refuses_the_same_urls_in_every_profile() {
     }
 }
 
-// --- 7. The config of v0.1.0 is never read, followed or changed ------------------------------------
+// --- 7. The config of v0.1.0 is never followed; only its MCP publication is withdrawn -------------
 
+/// Issue #105: the config of v0.1.0 binds no profile and is never selected or migrated. Slice 2A: its
+/// MCP publication alone is set back to pending (at the host's start), so an MCP server of v0.1.0
+/// still running reads nothing more; its vault, mode, location and token stay as they were.
 #[test]
-fn the_config_and_vault_of_v0_1_0_are_left_exactly_as_they_were() {
+fn the_config_of_v0_1_0_is_never_followed_and_only_its_publication_is_withdrawn() {
     let tmp = TempDir::new();
     init_policy(&tmp);
     std::fs::create_dir_all(tmp.app()).unwrap();
@@ -622,7 +625,7 @@ fn the_config_and_vault_of_v0_1_0_are_left_exactly_as_they_were() {
         std::fs::read(tmp.app().join("config.json")).unwrap(),
         std::fs::read(&legacy).unwrap(),
     );
-    let files_before = files_under(&tmp.app());
+    let mut files_before = files_under(&tmp.app());
     let replies = host(
         &tmp,
         SCOPE,
@@ -638,11 +641,16 @@ fn the_config_and_vault_of_v0_1_0_are_left_exactly_as_they_were() {
     assert_eq!(replies[1]["ok"], false);
     assert_eq!(replies[2]["error"], "vault_not_configured");
     assert_eq!(replies[3]["vaultSelected"], false);
-    assert_eq!(
-        files_under(&tmp.app()),
-        files_before,
-        "nothing was made in the app directory"
-    );
+    // Nothing was made in the app directory but the lock v0.1.0 itself writes under.
+    files_before.push("config.lock".into());
+    files_before.sort();
+    assert_eq!(files_under(&tmp.app()), files_before);
+    let mut withdrawn: Value = serde_json::from_slice(&config_before).unwrap();
+    withdrawn["publication"]["state"] = "pending".into();
+    let now: Value =
+        serde_json::from_slice(&std::fs::read(tmp.app().join("config.json")).unwrap()).unwrap();
+    assert_eq!(now, withdrawn, "only the publication's state changed");
+    let config_before = std::fs::read(tmp.app().join("config.json")).unwrap();
     // The user selects it again by hand: it is a vault like any other, its MCP approval not carried.
     let opened = one(
         &tmp,

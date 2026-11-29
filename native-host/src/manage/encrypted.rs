@@ -551,7 +551,7 @@ pub(super) fn requested_spell(message: &Value) -> Result<RecoverySpell, Failure>
 /// True when the encrypted file at `path`, starting with `salt`, is a vault of an earlier scheme
 /// (Slices B–D): a `.mckey` sidecar or a version 1 key store entry names its salt. Such a vault's
 /// key is random, never derived from a spell, so this build cannot open or recover it.
-pub(super) fn is_legacy(path: &Path, salt: &CipherSalt, app: &Path) -> bool {
+pub(crate) fn is_legacy(path: &Path, salt: &CipherSalt, app: &Path) -> bool {
     sidecar::legacy_for(path, salt) || key_store::legacy_entry_for(app, salt)
 }
 

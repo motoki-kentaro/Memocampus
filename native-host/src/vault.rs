@@ -242,13 +242,18 @@ fn inject(step: ConfigStep) -> io::Result<()> {
 /// rename. Whether a given disk honours that across a power cut is outside the program's control
 /// (write caches without power-loss protection); this is not verified by an actual power cut.
 pub fn write_config(env: &Environment, config: &Config) -> Result<(), VaultError> {
-    let target = env.config_path()?;
-    let dir = env.profile_dir()?;
-    fs::create_dir_all(dir).map_err(|_| VaultError::Io)?;
     let config = Config {
         version: CONFIG_VERSION,
         ..config.clone()
     };
+    write_config_bytes(env, &config.to_bytes())
+}
+
+/// `write_config` of bytes already made (Issue #105, Slice 2A: v0.1.0's config edited in place).
+fn write_config_bytes(env: &Environment, bytes: &[u8]) -> Result<(), VaultError> {
+    let target = env.config_path()?;
+    let dir = env.profile_dir()?;
+    fs::create_dir_all(dir).map_err(|_| VaultError::Io)?;
     let temp = dir.join(format!("config.json.{}.tmp", uuid::Uuid::new_v4()));
     #[allow(unused_mut)]
     let mut crashed = false;
@@ -258,7 +263,7 @@ pub fn write_config(env: &Environment, config: &Config) -> Result<(), VaultError
         let mut file = create_renamable(&temp)?;
         #[cfg(test)]
         inject(ConfigStep::Write)?;
-        file.write_all(&config.to_bytes())?;
+        file.write_all(bytes)?;
         #[cfg(test)]
         inject(ConfigStep::Sync)?;
         file.sync_all()?;
@@ -1252,6 +1257,110 @@ pub fn ensure_claimable(
     Ok(())
 }
 
+/// Issue #105, Slice 2A: refuses `path` (and the key `vault_id`) for an MCP approval while any
+/// unfinished work of any profile reserves it (a creation, restore or conversion not completed,
+/// including one a crash left behind), or the app directory's own work of v0.1.0 does. A profile's
+/// active vault is no obstacle: MCP only reads, so the vault Chrome records into and any earlier
+/// one may be approved alike. Needs no profile of its own. Any state that cannot be read refuses
+/// (`vault_binding_unverifiable`). Under the binding lock, held until the approval is recorded, so
+/// no reservation can be made between the check and the record.
+pub fn ensure_not_in_work(
+    env: &Environment,
+    _binding: &BindingLock,
+    path: &Path,
+    vault_id: Option<VaultId>,
+) -> Result<(), VaultError> {
+    let app = env.app_dir()?;
+    let mut dirs = vec![app.to_path_buf()];
+    match fs::read_dir(app.join(PROFILES_DIR)) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|_| VaultError::BindingUnverifiable)?;
+                if ProfileScope::parse(&entry.file_name().to_string_lossy()).is_some() {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(VaultError::BindingUnverifiable),
+    }
+    let token = identity(path)?;
+    for dir in dirs {
+        let config =
+            active_vault::read_config(&dir).map_err(|_| VaultError::BindingUnverifiable)?;
+        let works = crate::manage::work_claims(&dir, config.as_ref(), None)
+            .map_err(|()| VaultError::BindingUnverifiable)?;
+        for claim in works {
+            if covers(&claim, Some(path), token.as_deref(), vault_id)? {
+                return Err(VaultError::WorkInProgress);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Issue #105, Slice 2A: the MCP publication of v0.1.0, recorded in the app directory's own
+/// `config.json` (which no host of #105 reads or selects), set back to pending, so an MCP server of
+/// v0.1.0 still running somewhere reads nothing more under it (it checks the publication at every
+/// read). Nothing else of that config changes (its vault, location, mode, token stay), nothing is
+/// created when there is no such file, and a version 1 config (never published) is left as it is.
+/// Under that directory's own `config.lock`, as v0.1.0 wrote it; replaced atomically. Idempotent;
+/// any failure is reported, never taken for done. New approvals are never made from it.
+pub fn withdraw_legacy_publication(env: &Environment) -> Result<Withdrawal, VaultError> {
+    // Needs no profile, and is done even with a development database override: making a vault
+    // pending is always safe.
+    let Some(app) = env.app_dir.clone() else {
+        return Ok(Withdrawal::NothingPublished);
+    };
+    let confirmed = |config: &Config| {
+        !config.is_legacy()
+            && matches!(&config.publication, Some(p) if p.state == PublicationState::Confirmed)
+    };
+    // Looked at first without the lock, so that nothing (not even the lock file) is made where
+    // there is nothing to withdraw; what is found is checked again under the lock.
+    match active_vault::read_config(&app) {
+        Ok(Some(config)) if confirmed(&config) => {}
+        Ok(_) | Err(active_vault::ConfigError::Invalid) => return Ok(Withdrawal::NothingPublished),
+        Err(active_vault::ConfigError::Io) => return Err(VaultError::Io),
+    }
+    let root = Environment {
+        profile_dir: Some(app.clone()),
+        ..env.clone()
+    };
+    let _lock = ConfigLock::acquire(&root)?;
+    let path = app.join(active_vault::CONFIG_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        // Gone meanwhile: v0.1.0 reads nothing from it either.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Withdrawal::NothingPublished)
+        }
+        Err(_) => return Err(VaultError::Io),
+    };
+    match Config::parse(&bytes) {
+        Ok(config) if confirmed(&config) => {}
+        _ => return Ok(Withdrawal::NothingPublished),
+    }
+    // Edited as JSON, so that exactly the publication's state changes (and its informational
+    // policy revision goes, as with every withdrawal); every other field stays as v0.1.0 wrote it.
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| VaultError::ConfigInvalid)?;
+    let publication = value
+        .get_mut("publication")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or(VaultError::ConfigInvalid)?;
+    publication.insert("state".into(), "pending".into());
+    publication.remove("policyRevision");
+    let edited = serde_json::to_vec_pretty(&value).map_err(|_| VaultError::Io)?;
+    // What is written is a config that publishes nothing, or nothing is written.
+    match Config::parse(&edited) {
+        Ok(config) if !confirmed(&config) && config.publication.is_some() => {}
+        _ => return Err(VaultError::ConfigInvalid),
+    }
+    write_config_bytes(&root, &edited)?;
+    Ok(Withdrawal::Withdrawn)
+}
+
 /// Whether the file `path` (and the key `vault_id`) that this profile's `removing` work made may be
 /// removed: no profile's active vault and no other reservation covers it. Any doubt is a no. Under
 /// the binding lock, held until the removal is done.
@@ -1565,6 +1674,8 @@ pub fn withdraw_all_publications(env: &Environment) -> Result<(), VaultError> {
         return Ok(());
     }
     withdraw_publication(env)?;
+    // Issue #105, Slice 2A: and v0.1.0's, in the app directory's own config.
+    withdraw_legacy_publication(env)?;
     let root = env.app_dir()?.join(PROFILES_DIR);
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,

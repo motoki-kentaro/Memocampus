@@ -2,6 +2,7 @@
 //! rules for page metadata and navigation facts, and the active vault's config and publication.
 pub mod active_vault;
 pub mod domain_approvals;
+pub mod mcp_publication;
 pub mod navigation;
 pub mod page_metadata;
 pub mod policy;

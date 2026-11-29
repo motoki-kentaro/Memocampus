@@ -444,9 +444,20 @@ fn checked_range(
     ))
 }
 
+/// Issue #105, Slice 2A: what the user calls this server instance, shown to an MCP client as data
+/// about the server (`serverInfo.title` / `description`), never as instructions: it grants nothing and
+/// changes neither the tools nor `instructions`. Checked by `main` (length, no control characters).
+/// Never a vault path, a token or a key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub name: Option<String>,
+    pub description: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Memocampus {
     store: Arc<VisibleStore>,
+    identity: Identity,
     tool_router: ToolRouter<Self>,
 }
 
@@ -464,9 +475,10 @@ async fn blocking<T: Send + 'static>(
 
 #[tool_router]
 impl Memocampus {
-    pub fn new(store: VisibleStore) -> Self {
+    pub fn new(store: VisibleStore, identity: Identity) -> Self {
         Self {
             store: Arc::new(store),
+            identity,
             tool_router: Self::tool_router(),
         }
     }
@@ -698,11 +710,17 @@ impl Memocampus {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Memocampus {
     fn get_info(&self) -> ServerConfig {
+        // The name and the tools stay the same for every instance; a client tells instances apart by
+        // the name it registered each under, helped by the user's title and description.
+        let mut info = Implementation::new("memocampus-mcp", env!("CARGO_PKG_VERSION"));
+        if let Some(name) = &self.identity.name {
+            info = info.with_title(name.clone());
+        }
+        if let Some(description) = &self.identity.description {
+            info = info.with_description(description.clone());
+        }
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(
-                "memocampus-mcp",
-                env!("CARGO_PKG_VERSION"),
-            ))
+            .with_server_info(info)
             .with_instructions(INSTRUCTIONS)
     }
 }

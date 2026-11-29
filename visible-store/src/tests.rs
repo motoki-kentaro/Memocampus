@@ -3,6 +3,7 @@
 use super::*;
 use crate::snapshot::{RawImageSave, RawVisit};
 use crate::visible_set::like_pattern;
+use memocampus_native_host::mcp_publication::{self, InstanceId};
 use memocampus_native_host::policy::{CompiledPolicy, Policy};
 use memocampus_native_host::schema::{self, APP_ID, SCHEMA_VERSION as SUPPORTED_SCHEMA};
 use rusqlite::{params, Connection};
@@ -707,6 +708,11 @@ fn a_relative_or_network_path_is_refused_before_any_access() {
         r"\\server\share\CANARY.sqlite3",
         r"\\?\UNC\server\share\CANARY.sqlite3",
         r"\\.\pipe\CANARY",
+        // Round 1, F-04: device and volume paths, and DOS device names, by their text alone.
+        r"\\.\C:\CANARY.sqlite3",
+        r"\\?\GLOBALROOT\Device\Mup\server\share\CANARY.sqlite3",
+        r"\\?\Volume{00000000-0000-0000-0000-000000000000}\CANARY.sqlite3",
+        r"C:\CANARY\NUL",
     ] {
         assert_eq!(
             location::resolve_local(Path::new(unc)),
@@ -4130,25 +4136,128 @@ fn image_tags_never_reach_a_reader() {
     assert_eq!(f.store.check_vault(), Ok(()));
 }
 
-// --- Issue #51, Slice B0: publication gate (B0-1, B0-2) and vault mode (B0-4) ------------------
+// --- Issue #51, Slice B0 / Issue #105, Slice 2A: the publication gate and vault mode ------------
+//
+// A store reads one target vault for one MCP instance, only while that instance's approval (in the
+// app directory's `mcp-publications.json`) names this very file, at the generation the store was
+// made under (its server's start; Round 1, F-03). The Native Host alone writes approvals, after its
+// own checks; no library this crate links can (F-05). These tests of the reader write the file as
+// the Native Host leaves it (`mcp_publication::encode`), without the lock (nothing else runs).
 
-/// Names `vault` as the active vault of `app` in `mode`, with a publication `state` for its file.
-/// The vault id `activate` records for an encrypted vault.
+/// The MCP instance the gate tests read for, and another one.
+const INSTANCE: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const OTHER_INSTANCE: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+/// The vault id `approve` records for an encrypted vault.
 const ENCRYPTED_ID: &str = "33333333333333333333333333333333";
 
-fn activate(app: &Path, vault: &Path, mode: &str, state: Option<&str>) {
-    let mut config = serde_json::json!({"version": 2, "activeVault": vault, "mode": mode});
-    if mode == "encrypted" {
-        config["vaultId"] = ENCRYPTED_ID.into();
+fn instance(text: &str) -> InstanceId {
+    InstanceId::parse(text).unwrap()
+}
+
+/// What a server of `id` started now would be bound to: its approval's generation, or (none) one
+/// no approval has.
+fn start_generation(app: &Path, id: &str) -> Generation {
+    mcp_publication::read(app)
+        .unwrap()
+        .into_iter()
+        .find(|approval| approval.instance_id == id)
+        .map(|approval| Generation::parse(&approval.generation).unwrap())
+        .unwrap_or_else(|| Generation::parse(&uuid::Uuid::new_v4().to_string()).unwrap())
+}
+
+/// A store reading `vault` for the test instance, as a server started now: bound to the current
+/// approval's generation.
+fn target_store(app: &Path, vault: &Path) -> VisibleStore {
+    store_for(app, INSTANCE, vault)
+}
+
+fn store_for(app: &Path, id: &str, vault: &Path) -> VisibleStore {
+    VisibleStore::target(
+        app.to_path_buf(),
+        instance(id),
+        vault.to_path_buf(),
+        start_generation(app, id),
+    )
+    .unwrap()
+}
+
+/// `state` "confirmed": approves `vault` in `mode` for the test instance (a new approval, with a new
+/// generation, replacing any it had). Otherwise ("pending", None): revokes the instance's approval.
+fn approve(app: &Path, vault: &Path, mode: &str, state: Option<&str>) {
+    approve_for(app, INSTANCE, vault, mode, state);
+}
+
+fn approve_for(app: &Path, id: &str, vault: &Path, mode: &str, state: Option<&str>) {
+    if state != Some("confirmed") {
+        revoke(app, id);
+        return;
     }
-    if let Some(state) = state {
-        config["publication"] = serde_json::json!({
-            "vaultToken": active_vault::vault_token(vault).unwrap(),
-            "state": state,
-        });
-    }
+    let (mode, vault_id) = match mode {
+        "plain" => (VaultMode::Plain, None),
+        "encrypted" => (
+            VaultMode::Encrypted,
+            Some(serde_json::from_value(serde_json::json!(ENCRYPTED_ID)).unwrap()),
+        ),
+        other => panic!("{other}: not a mode; see `raw_approval`"),
+    };
+    record(app, id, vault, mode, vault_id);
+}
+
+/// The approvals file with `change` made to what it holds.
+fn rewrite(app: &Path, change: impl FnOnce(&mut Vec<mcp_publication::Approval>)) {
     fs::create_dir_all(app).unwrap();
-    fs::write(app.join("config.json"), config.to_string()).unwrap();
+    let mut approvals = mcp_publication::read(app).unwrap();
+    change(&mut approvals);
+    fs::write(
+        app.join(mcp_publication::FILE_NAME),
+        mcp_publication::encode(&approvals).unwrap(),
+    )
+    .unwrap();
+}
+
+fn revoke(app: &Path, id: &str) {
+    rewrite(app, |approvals| approvals.retain(|a| a.instance_id != id));
+}
+
+fn record(
+    app: &Path,
+    id: &str,
+    vault: &Path,
+    mode: VaultMode,
+    vault_id: Option<memocampus_native_host::secure_vault::secret::VaultId>,
+) {
+    let approval = mcp_publication::Approval {
+        instance_id: id.to_owned(),
+        vault_path: mcp_publication::canonical_path(vault)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        vault_token: memocampus_native_host::active_vault::vault_token(vault).unwrap(),
+        mode,
+        vault_id,
+        generation: uuid::Uuid::new_v4().to_string(),
+        approved_at: 1,
+    };
+    rewrite(app, |approvals| {
+        approvals.retain(|a| a.instance_id != id);
+        approvals.push(approval);
+    });
+}
+
+/// An approvals file holding one approval of the test instance with `mode` written as given.
+fn raw_approval(app: &Path, vault: &Path, mode: &str) {
+    let file = serde_json::json!({
+        "version": 1,
+        "approvals": [{
+            "instanceId": INSTANCE,
+            "vaultPath": mcp_publication::canonical_path(vault).unwrap(),
+            "vaultToken": memocampus_native_host::active_vault::vault_token(vault).unwrap(),
+            "mode": mode,
+            "generation": uuid::Uuid::new_v4().to_string(),
+            "approvedAt": 1,
+        }],
+    });
+    fs::write(app.join(mcp_publication::FILE_NAME), file.to_string()).unwrap();
 }
 
 /// The fixture's vault (public rows 1 and 2, private canaries) and a second vault `b` with one
@@ -4161,37 +4270,56 @@ fn two_vaults(f: &Fixture) -> PathBuf {
     b
 }
 
+fn urls(store: &VisibleStore) -> Result<Vec<String>, VisibleError> {
+    let page = store.search_visits(&ALL)?;
+    assert_clean(&page);
+    Ok(page.items.into_iter().map(|item| item.url).collect())
+}
+
 #[test]
-fn a_following_store_reads_whichever_vault_is_active_and_published_now() {
+fn a_store_reads_its_target_only_while_approved_and_never_follows_another_vault() {
     let f = Fixture::new();
     let b = two_vaults(&f);
-    let store = VisibleStore::follow_active(f.app.clone()).unwrap();
-    let urls = |store: &VisibleStore| -> Result<Vec<String>, VisibleError> {
-        let page = store.search_visits(&ALL)?;
-        assert_clean(&page);
-        Ok(page.items.into_iter().map(|item| item.url).collect())
-    };
-    assert_eq!(urls(&store), Err(VisibleError::VaultNotConfigured));
-    activate(&f.app, &f.vault, "plain", Some("confirmed"));
-    assert_eq!(urls(&store).unwrap().len(), 2);
-    activate(&f.app, &b, "plain", Some("confirmed"));
+    // Nothing approved: nothing, and nothing is created by reading.
+    let unapproved = target_store(&f.app, &f.vault);
     assert_eq!(
-        urls(&store).unwrap(),
-        ["https://b.public.test/"],
-        "the old vault still exists and is never read"
+        urls(&unapproved),
+        Err(VisibleError::VaultPublicationPending)
     );
-    assert!(f.vault.exists());
-    // Back to A, but A is not confirmed in this config: nothing.
-    activate(&f.app, &f.vault, "plain", Some("pending"));
-    assert_eq!(urls(&store), Err(VisibleError::VaultPublicationPending));
-    activate(&f.app, &f.vault, "plain", None);
-    assert_eq!(urls(&store), Err(VisibleError::VaultPublicationPending));
+    assert!(!f.app.join(mcp_publication::FILE_NAME).exists());
+    approve(&f.app, &f.vault, "plain", Some("confirmed"));
+    // A server started before the approval is never brought to life by it (F-03).
+    assert_eq!(urls(&unapproved), Err(VisibleError::ApprovalSuperseded));
+    let store = target_store(&f.app, &f.vault);
+    assert_eq!(urls(&store).unwrap().len(), 2);
+    assert_eq!(
+        urls(&target_store(&f.app, &b)),
+        Err(VisibleError::VaultPublicationPending)
+    );
+    // The instance approved for B instead: the store of A reads nothing, a store of B reads B.
+    approve(&f.app, &b, "plain", Some("confirmed"));
+    assert_eq!(urls(&store), Err(VisibleError::ApprovalSuperseded));
+    let store_b = target_store(&f.app, &b);
+    assert_eq!(urls(&store_b).unwrap(), ["https://b.public.test/"]);
+    assert_eq!(
+        urls(&target_store(&f.app, &f.vault)),
+        Err(VisibleError::VaultPublicationPending)
+    );
+    assert!(f.vault.exists(), "A still exists and is never read");
+    // Back to A only by a new approval, read by a new store; neither earlier store reads again.
+    approve(&f.app, &f.vault, "plain", Some("confirmed"));
+    assert_eq!(urls(&store), Err(VisibleError::ApprovalSuperseded));
+    assert_eq!(urls(&store_b), Err(VisibleError::ApprovalSuperseded));
+    let store = target_store(&f.app, &f.vault);
+    assert_eq!(urls(&store).unwrap().len(), 2);
+    approve(&f.app, &f.vault, "plain", Some("pending"));
     let day_request = VisitsByDay {
         date: "2026-10-01",
         utc_offset: "+00:00",
         ..VisitsByDay::default()
     };
     for (name, read) in [
+        ("visits", store.search_visits(&ALL).map(|_| ())),
         (
             "domains",
             store.domain_stats(&DomainStats::default()).map(|_| ()),
@@ -4205,25 +4333,47 @@ fn a_following_store_reads_whichever_vault_is_active_and_published_now() {
 }
 
 #[test]
-fn a_pinned_store_reads_only_while_its_file_is_the_published_active_vault() {
+fn an_approval_is_for_its_instance_and_its_file_however_the_path_is_spelled() {
     let f = Fixture::new();
-    let b = two_vaults(&f);
-    let pinned = VisibleStore::pinned(f.vault.clone(), f.app.clone()).unwrap();
-    activate(&f.app, &f.vault, "plain", Some("confirmed"));
-    assert_eq!(pinned.search_visits(&ALL).unwrap().total, 2);
-    pinned.check_vault().unwrap();
-    activate(&f.app, &b, "plain", Some("confirmed"));
-    assert_failed(pinned.search_visits(&ALL), VisibleError::VaultNotActive);
-    assert_failed(pinned.check_vault(), VisibleError::VaultNotActive);
-    activate(&f.app, &f.vault, "plain", Some("confirmed"));
+    f.seed();
+    approve(&f.app, &f.vault, "plain", Some("confirmed"));
+    // Another instance with the same target: not approved.
+    assert_failed(
+        store_for(&f.app, OTHER_INSTANCE, &f.vault).search_visits(&ALL),
+        VisibleError::VaultPublicationPending,
+    );
+    // Approved for it too: both read the one vault, each under its own approval.
+    approve_for(&f.app, OTHER_INSTANCE, &f.vault, "plain", Some("confirmed"));
+    let other = store_for(&f.app, OTHER_INSTANCE, &f.vault);
+    assert_eq!(other.search_visits(&ALL).unwrap().total, 2);
+    assert_eq!(
+        target_store(&f.app, &f.vault)
+            .search_visits(&ALL)
+            .unwrap()
+            .total,
+        2
+    );
+    approve(&f.app, &f.vault, "plain", None);
+    assert_eq!(
+        other.search_visits(&ALL).unwrap().total,
+        2,
+        "only its own revoked"
+    );
+    approve(&f.app, &f.vault, "plain", Some("confirmed"));
     if cfg!(windows) {
-        // The pinned path need not be spelled like the config's.
+        // The target need not be spelled like the approval.
         let spelled = PathBuf::from(f.vault.to_string_lossy().to_uppercase());
-        let other_spelling = VisibleStore::pinned(spelled, f.app.clone()).unwrap();
-        assert_eq!(other_spelling.search_visits(&ALL).unwrap().total, 2);
+        assert_eq!(
+            target_store(&f.app, &spelled)
+                .search_visits(&ALL)
+                .unwrap()
+                .total,
+            2
+        );
     }
-    let missing = VisibleStore::pinned(f.dir.join("none.sqlite3"), f.app.clone()).unwrap();
-    assert_failed(missing.search_visits(&ALL), VisibleError::VaultNotActive);
+    // A target that does not exist: unavailable, and nothing is created.
+    let missing = target_store(&f.app, &f.dir.join("none.sqlite3"));
+    assert_failed(missing.search_visits(&ALL), VisibleError::VaultUnavailable);
     assert!(!f.dir.join("none.sqlite3").exists());
 }
 
@@ -4231,41 +4381,44 @@ fn a_pinned_store_reads_only_while_its_file_is_the_published_active_vault() {
 fn the_gate_refuses_before_the_policy_and_fails_closed_on_every_problem() {
     let f = Fixture::new();
     f.seed();
-    let store = VisibleStore::follow_active(f.app.clone()).unwrap();
     let vault_before = fs::read(&f.vault).unwrap();
-    // Gate first: a pending vault is refused as pending even without a policy.
-    activate(&f.app, &f.vault, "plain", Some("pending"));
+    // Gate first: an unapproved vault is refused as pending even without a policy.
     let away = f.dir.join("policy.json.away");
     fs::rename(f.app.join("policy.json"), &away).unwrap();
     assert_failed(
-        store.search_visits(&ALL),
+        target_store(&f.app, &f.vault).search_visits(&ALL),
         VisibleError::VaultPublicationPending,
     );
-    // Confirmed, but no policy: still nothing.
-    activate(&f.app, &f.vault, "plain", Some("confirmed"));
+    // Approved, but no policy: still nothing.
+    approve(&f.app, &f.vault, "plain", Some("confirmed"));
+    let store = target_store(&f.app, &f.vault);
     assert_failed(store.search_visits(&ALL), VisibleError::PolicyUnavailable);
     fs::rename(&away, f.app.join("policy.json")).unwrap();
     assert_eq!(store.search_visits(&ALL).unwrap().total, 2);
-    // A version 1 config is never published, whatever it names.
-    let legacy = serde_json::json!({"version": 1, "activeVault": f.vault}).to_string();
-    fs::write(f.app.join("config.json"), legacy).unwrap();
+    // An approvals file that is not one this version writes: nothing.
+    let good = fs::read(f.app.join(mcp_publication::FILE_NAME)).unwrap();
+    for text in ["{\"version\":1,", "", "{\"version\":2,\"approvals\":[]}"] {
+        fs::write(f.app.join(mcp_publication::FILE_NAME), text).unwrap();
+        assert_failed(store.search_visits(&ALL), VisibleError::PublicationsInvalid);
+    }
+    // No approvals file at all: nothing approved.
+    fs::remove_file(f.app.join(mcp_publication::FILE_NAME)).unwrap();
     assert_failed(
         store.search_visits(&ALL),
         VisibleError::VaultPublicationPending,
     );
-    let relative = r#"{"version":2,"activeVault":"relative","mode":"plain"}"#;
-    for text in ["{\"version\":2,", "", relative] {
-        fs::write(f.app.join("config.json"), text).unwrap();
-        assert_failed(store.search_visits(&ALL), VisibleError::ConfigInvalid);
-    }
-    fs::remove_file(f.app.join("config.json")).unwrap();
-    assert_failed(store.search_visits(&ALL), VisibleError::VaultNotConfigured);
-    // The published vault disappears: unavailable, and nothing is created in its place.
-    activate(&f.app, &f.vault, "plain", Some("confirmed"));
+    fs::write(f.app.join(mcp_publication::FILE_NAME), &good).unwrap();
+    assert_eq!(store.search_visits(&ALL).unwrap().total, 2);
+    // The approved vault disappears: unavailable, and nothing is created in its place.
     let moved = f.dir.join("moved.sqlite3");
     fs::rename(&f.vault, &moved).unwrap();
     assert_failed(store.search_visits(&ALL), VisibleError::VaultUnavailable);
     assert!(!f.vault.exists());
+    // The same file under its new name is not the approved target either.
+    assert_failed(
+        target_store(&f.app, &moved).search_visits(&ALL),
+        VisibleError::VaultPublicationPending,
+    );
     // A different file at the same path is another vault: its approval is not inherited.
     fs::copy(&moved, &f.vault).unwrap();
     assert_failed(
@@ -4283,26 +4436,27 @@ fn the_gate_refuses_before_the_policy_and_fails_closed_on_every_problem() {
 }
 
 #[test]
-fn a_switch_or_revocation_during_a_read_discards_the_read() {
+fn a_revocation_reapproval_or_retarget_during_a_read_discards_the_read() {
     for at in [
         Stage::Admitted,
         Stage::PolicyLoaded,
         Stage::SchemaChecked,
         Stage::VaultClosed,
     ] {
-        for revoke in [false, true] {
+        for change in ["revoke", "reapprove", "retarget"] {
             let f = Fixture::new();
             let b = two_vaults(&f);
-            activate(&f.app, &f.vault, "plain", Some("confirmed"));
-            let store = VisibleStore::follow_active(f.app.clone()).unwrap();
+            approve(&f.app, &f.vault, "plain", Some("confirmed"));
+            let store = target_store(&f.app, &f.vault);
             let mut done = false;
             let result = store.search_visits_staged(&ALL, &mut |stage| {
                 if stage == at && !done {
                     done = true;
-                    if revoke {
-                        activate(&f.app, &f.vault, "plain", Some("pending"));
-                    } else {
-                        activate(&f.app, &b, "plain", Some("confirmed"));
+                    match change {
+                        "revoke" => approve(&f.app, &f.vault, "plain", Some("pending")),
+                        // The same vault approved again: a new approval, not the one the read began under.
+                        "reapprove" => approve(&f.app, &f.vault, "plain", Some("confirmed")),
+                        _ => approve(&f.app, &b, "plain", Some("confirmed")),
                     }
                 }
             });
@@ -4310,21 +4464,30 @@ fn a_switch_or_revocation_during_a_read_discards_the_read() {
             assert_eq!(
                 result.err(),
                 Some(VisibleError::VaultSwitched),
-                "{at:?} revoke={revoke}"
+                "{at:?} {change}"
             );
-            // The next read follows the new state.
+            // The next read of this store: never under the new approval (F-03); a new store (a
+            // new server) of the re-approved vault reads.
             let next = store.search_visits(&ALL);
-            if revoke {
-                assert_failed(next, VisibleError::VaultPublicationPending);
-            } else {
-                assert_eq!(next.unwrap().items[0].url, "https://b.public.test/");
+            match change {
+                "revoke" => assert_failed(next, VisibleError::VaultPublicationPending),
+                _ => assert_failed(next, VisibleError::ApprovalSuperseded),
+            }
+            if change == "reapprove" {
+                assert_eq!(
+                    target_store(&f.app, &f.vault)
+                        .search_visits(&ALL)
+                        .unwrap()
+                        .total,
+                    2
+                );
             }
         }
     }
 }
 
-/// Issue #51, F-02. The host re-initializes a lost policy in this order: the publication is set
-/// back to pending, then the new (default, more permissive) policy is written. A reader sees
+/// Issue #51, F-02 (and #105, Slice 2A). The host re-initializes a lost policy in this order: every
+/// approval is withdrawn, then the new (default, more permissive) policy is written. A reader sees
 /// nothing at every point of it, including a read that passed the gate before the withdrawal.
 #[test]
 fn a_policy_reinitialized_after_a_loss_is_never_read_under_the_old_approval() {
@@ -4335,35 +4498,40 @@ fn a_policy_reinitialized_after_a_loss_is_never_read_under_the_old_approval() {
     };
     let f = Fixture::new();
     f.seed();
-    activate(&f.app, &f.vault, "plain", Some("confirmed"));
-    let store = VisibleStore::follow_active(f.app.clone()).unwrap();
+    approve(&f.app, &f.vault, "plain", Some("confirmed"));
+    let store = target_store(&f.app, &f.vault);
     assert_eq!(store.search_visits(&ALL).unwrap().total, 2);
 
-    // Lost policy: nothing, whatever the publication says.
+    // Lost policy: nothing, whatever the approval says.
     lose_policy(&f.app);
     assert_failed(store.search_visits(&ALL), VisibleError::PolicyUnavailable);
-    // Withdrawn, not yet initialized.
-    activate(&f.app, &f.vault, "plain", Some("pending"));
+    // Withdrawn (the Native Host's withdrawal: every approval), not yet initialized.
+    let withdraw_all = |app: &Path| rewrite(app, |approvals| approvals.clear());
+    withdraw_all(&f.app);
     assert_failed(
         store.search_visits(&ALL),
         VisibleError::VaultPublicationPending,
     );
-    // Initialized: still pending until the user confirms again.
+    // Initialized: still nothing until the instance is approved again, and then only for a server
+    // started under the new approval (F-03), never this one.
     f.policy_store().initialize().unwrap();
     assert_failed(
         store.search_visits(&ALL),
         VisibleError::VaultPublicationPending,
     );
+    approve(&f.app, &f.vault, "plain", Some("confirmed"));
+    assert_failed(store.search_visits(&ALL), VisibleError::ApprovalSuperseded);
 
     // A read admitted under the old approval (with no policy) while both steps happen: the new
     // policy loads, but the gate checked again after the read sees the withdrawal.
     lose_policy(&f.app);
-    activate(&f.app, &f.vault, "plain", Some("confirmed"));
+    approve(&f.app, &f.vault, "plain", Some("confirmed"));
+    let store = target_store(&f.app, &f.vault);
     let mut done = false;
     let result = store.search_visits_staged(&ALL, &mut |stage| {
         if stage == Stage::Admitted && !done {
             done = true;
-            activate(&f.app, &f.vault, "plain", Some("pending"));
+            withdraw_all(&f.app);
             f.policy_store().initialize().unwrap();
         }
     });
@@ -4372,8 +4540,8 @@ fn a_policy_reinitialized_after_a_loss_is_never_read_under_the_old_approval() {
 
     // What the withdrawal prevents: the same new policy under the old approval publishes a row
     // that only the lost policy hid (layer B).
-    activate(&f.app, &f.vault, "plain", Some("confirmed"));
-    let exposed = store.search_visits(&ALL).unwrap();
+    approve(&f.app, &f.vault, "plain", Some("confirmed"));
+    let exposed = target_store(&f.app, &f.vault).search_visits(&ALL).unwrap();
     assert!(exposed
         .items
         .iter()
@@ -4381,29 +4549,33 @@ fn a_policy_reinitialized_after_a_loss_is_never_read_under_the_old_approval() {
 }
 
 #[test]
-fn a_switch_away_and_back_during_a_read_still_reads_the_one_published_vault() {
+fn a_retarget_away_and_back_during_a_read_never_keeps_the_read() {
+    // A → B → A while a read runs: A's approval now is not the one the read began under (a new
+    // generation), so the read is discarded, never kept on the strength of the path.
     let f = Fixture::new();
     let b = two_vaults(&f);
-    activate(&f.app, &f.vault, "plain", Some("confirmed"));
-    let store = VisibleStore::follow_active(f.app.clone()).unwrap();
-    let page = store
-        .search_visits_staged(&ALL, &mut |stage| {
-            if stage == Stage::SchemaChecked {
-                activate(&f.app, &b, "plain", Some("confirmed"));
-                activate(&f.app, &f.vault, "plain", Some("confirmed"));
-            }
-        })
-        .unwrap();
+    approve(&f.app, &f.vault, "plain", Some("confirmed"));
+    let store = target_store(&f.app, &f.vault);
+    let result = store.search_visits_staged(&ALL, &mut |stage| {
+        if stage == Stage::SchemaChecked {
+            approve(&f.app, &b, "plain", Some("confirmed"));
+            approve(&f.app, &f.vault, "plain", Some("confirmed"));
+        }
+    });
+    assert_eq!(result.err(), Some(VisibleError::VaultSwitched));
+    // This store never reads under the new approval of A (F-03); a new one does.
+    assert_failed(store.search_visits(&ALL), VisibleError::ApprovalSuperseded);
+    let page = target_store(&f.app, &f.vault).search_visits(&ALL).unwrap();
     assert_clean(&page);
-    assert_eq!(page.total, 2);
+    assert_eq!(page.total, 2, "a new server, under the new approval");
 }
 
 #[test]
 fn a_file_replaced_between_the_gate_and_the_open_is_never_read() {
     let f = Fixture::new();
     let b = two_vaults(&f);
-    activate(&f.app, &f.vault, "plain", Some("confirmed"));
-    let store = VisibleStore::follow_active(f.app.clone()).unwrap();
+    approve(&f.app, &f.vault, "plain", Some("confirmed"));
+    let store = target_store(&f.app, &f.vault);
     let aside = f.dir.join("aside.sqlite3");
     let result = store.search_visits_staged(&ALL, &mut |stage| {
         if stage == Stage::Admitted {
@@ -4416,29 +4588,40 @@ fn a_file_replaced_between_the_gate_and_the_open_is_never_read() {
 }
 
 #[test]
-fn the_mode_comes_from_the_config_and_a_contradicting_file_is_never_misread() {
+fn the_mode_comes_from_the_approval_and_a_contradicting_file_is_never_misread() {
     let f = Fixture::new();
     f.seed();
-    let store = VisibleStore::follow_active(f.app.clone()).unwrap();
     let encrypted = f.dir.join("encrypted.sqlite3");
     let salt_first: Vec<u8> = (0..8192u32).map(|i| (i * 31 + 7) as u8).collect();
     fs::write(&encrypted, &salt_first).unwrap();
 
     // Slice B: an encrypted vault whose key this user's key store does not hold is locked; it is
     // never opened without a key.
-    activate(&f.app, &encrypted, "encrypted", Some("confirmed"));
-    assert_failed(store.search_visits(&ALL), VisibleError::VaultLocked);
-    assert_failed(store.check_vault(), VisibleError::VaultLocked);
+    approve(&f.app, &encrypted, "encrypted", Some("confirmed"));
+    let encrypted_store = target_store(&f.app, &encrypted);
+    assert_failed(
+        encrypted_store.search_visits(&ALL),
+        VisibleError::VaultLocked,
+    );
+    assert_failed(encrypted_store.check_vault(), VisibleError::VaultLocked);
     // A plain SQLite file recorded as encrypted, and a salt-first file recorded as plain.
-    activate(&f.app, &f.vault, "encrypted", Some("confirmed"));
-    assert_failed(store.search_visits(&ALL), VisibleError::VaultModeMismatch);
-    activate(&f.app, &encrypted, "plain", Some("confirmed"));
-    assert_failed(store.search_visits(&ALL), VisibleError::VaultModeMismatch);
-    // Unknown modes are not configs.
+    approve(&f.app, &f.vault, "encrypted", Some("confirmed"));
+    assert_failed(
+        target_store(&f.app, &f.vault).search_visits(&ALL),
+        VisibleError::VaultModeMismatch,
+    );
+    approve(&f.app, &encrypted, "plain", Some("confirmed"));
+    assert_failed(
+        target_store(&f.app, &encrypted).search_visits(&ALL),
+        VisibleError::VaultModeMismatch,
+    );
+    // Unknown modes are not approvals.
+    let store = target_store(&f.app, &f.vault);
     for mode in ["sqlcipher", "Plain", "", "auto"] {
-        activate(&f.app, &f.vault, mode, Some("confirmed"));
-        assert_failed(store.search_visits(&ALL), VisibleError::ConfigInvalid);
+        raw_approval(&f.app, &f.vault, mode);
+        assert_failed(store.search_visits(&ALL), VisibleError::PublicationsInvalid);
     }
+    fs::remove_file(f.app.join(mcp_publication::FILE_NAME)).unwrap();
     // An empty file cannot be an encrypted vault either.
     let empty = f.dir.join("empty.sqlite3");
     fs::write(&empty, b"").unwrap();
@@ -4446,8 +4629,14 @@ fn the_mode_comes_from_the_config_and_a_contradicting_file_is_never_misread() {
         VisibleStore::ungated_in(empty.clone(), f.app.clone(), VaultMode::Encrypted).unwrap();
     assert_failed(ungated.search_visits(&ALL), VisibleError::VaultModeMismatch);
     // Plain mode keeps every existing behaviour.
-    activate(&f.app, &f.vault, "plain", Some("confirmed"));
-    assert_eq!(store.search_visits(&ALL).unwrap().total, 2);
+    approve(&f.app, &f.vault, "plain", Some("confirmed"));
+    assert_eq!(
+        target_store(&f.app, &f.vault)
+            .search_visits(&ALL)
+            .unwrap()
+            .total,
+        2
+    );
     assert_eq!(
         fs::read(&encrypted).unwrap(),
         salt_first,
@@ -4462,9 +4651,12 @@ fn the_mode_comes_from_the_config_and_a_contradicting_file_is_never_misread() {
 }
 
 #[test]
-fn no_reader_can_write_the_config_or_a_publication_decision() {
-    // Issue #51: publication decisions are made only by the Native Host for the side panel. The
-    // read path for MCP reads `config.json` through `active_vault` and has no way to write it.
+fn no_reader_can_write_a_config_or_an_approval() {
+    // Issue #51 / #105 Slice 2A: approvals are made only by the Native Host. The read path for MCP
+    // reads `mcp-publications.json` through `mcp_publication::admit_pinned` and has no way to write
+    // it (the library it links has no writer at all: Round 1, F-05; these names are a second
+    // layer), nor any profile's `config.json`, nor to use the publication of a Chrome profile's
+    // config, nor to adopt another generation than the one it was made under (F-03).
     for (name, source) in source_files() {
         for banned in [
             "to_bytes",
@@ -4474,6 +4666,18 @@ fn no_reader_can_write_the_config_or_a_publication_decision() {
             "fs::rename",
             "remove_file",
             "CONFIG_FILE",
+            "mcp_publication::record",
+            "mcp_publication::revoke",
+            "mcp_publication::withdraw_all",
+            "mcp_publication::forget_instance",
+            "VerifiedTarget",
+            "WriteHold",
+            "mcp_publication::encode",
+            "mcp_publication::admit(",
+            "Generation::parse",
+            "active_vault::admit",
+            "active_vault::still_admitted",
+            "read_config",
         ] {
             assert!(!source.contains(banned), "{name}: {banned}");
         }
@@ -4506,12 +4710,13 @@ mod encrypted {
         (path, id, salt, key)
     }
 
+    /// Approves the encrypted `vault` of id `id` for the test instance ("confirmed"), or revokes.
     fn publish(app: &Path, vault: &Path, id: &VaultId, state: &str) {
-        let config = serde_json::json!({
-            "version": 2, "activeVault": vault, "mode": "encrypted", "vaultId": id.to_hex(),
-            "publication": {"vaultToken": active_vault::vault_token(vault).unwrap(), "state": state},
-        });
-        fs::write(app.join("config.json"), config.to_string()).unwrap();
+        if state == "confirmed" {
+            record(app, INSTANCE, vault, VaultMode::Encrypted, Some(*id));
+        } else {
+            revoke(app, INSTANCE);
+        }
     }
 
     #[test]
@@ -4519,13 +4724,13 @@ mod encrypted {
         let f = Fixture::new();
         f.seed();
         let (path, id, _, key) = encrypted_vault(&f, "enc.sqlite3");
-        let store = VisibleStore::follow_active(f.app.clone()).unwrap();
         publish(&f.app, &path, &id, "pending");
         assert_failed(
-            store.search_visits(&ALL),
+            target_store(&f.app, &path).search_visits(&ALL),
             VisibleError::VaultPublicationPending,
         );
         publish(&f.app, &path, &id, "confirmed");
+        let store = target_store(&f.app, &path);
         let page = store.search_visits(&ALL).unwrap();
         assert_clean(&page);
         assert_eq!(page.total, 2, "the policy hides the private rows");
@@ -4554,8 +4759,8 @@ mod encrypted {
         let f = Fixture::new();
         f.seed();
         let (path, id, salt, _) = encrypted_vault(&f, "enc.sqlite3");
-        let store = VisibleStore::follow_active(f.app.clone()).unwrap();
         publish(&f.app, &path, &id, "confirmed");
+        let store = target_store(&f.app, &path);
         assert_eq!(store.search_visits(&ALL).unwrap().total, 2);
         let entry = key_store::entry_path(&f.app, &id);
         let saved = fs::read(&entry).unwrap();
@@ -4579,6 +4784,8 @@ mod encrypted {
         fs::rename(&path, &aside).unwrap();
         fs::write(&path, &forged).unwrap();
         publish(&f.app, &path, &id, "confirmed");
+        assert_failed(store.search_visits(&ALL), VisibleError::ApprovalSuperseded);
+        let store = target_store(&f.app, &path);
         assert_failed(store.search_visits(&ALL), VisibleError::VaultDecryptFailed);
         // Damaged pages after the salt: refused, never reported as a schema problem.
         let mut damaged = bytes.clone();
@@ -4588,6 +4795,7 @@ mod encrypted {
         fs::remove_file(&path).unwrap();
         fs::write(&path, &damaged).unwrap();
         publish(&f.app, &path, &id, "confirmed");
+        let store = target_store(&f.app, &path);
         let error = store.search_visits(&ALL).unwrap_err();
         assert!(
             matches!(
@@ -4599,7 +4807,12 @@ mod encrypted {
         // The original file back under a new identity: pending until confirmed again.
         fs::remove_file(&path).unwrap();
         fs::copy(&aside, &path).unwrap();
+        assert_failed(
+            store.search_visits(&ALL),
+            VisibleError::VaultPublicationPending,
+        );
         publish(&f.app, &path, &id, "confirmed");
+        let store = target_store(&f.app, &path);
         assert_eq!(store.search_visits(&ALL).unwrap().total, 2);
         assert_eq!(
             fs::read(&aside).unwrap(),
@@ -4614,21 +4827,34 @@ mod encrypted {
             let f = Fixture::new();
             f.seed();
             let (path, id, _, _) = encrypted_vault(&f, "enc.sqlite3");
-            let store = VisibleStore::follow_active(f.app.clone()).unwrap();
             publish(&f.app, &path, &id, "confirmed");
+            let store = target_store(&f.app, &path);
             let mut done = false;
             let result = store.search_visits_staged(&ALL, &mut |stage| {
                 if stage == at && !done {
                     done = true;
-                    activate(&f.app, &f.vault, "plain", Some("confirmed"));
+                    // The instance approved for the plain vault instead.
+                    approve(&f.app, &f.vault, "plain", Some("confirmed"));
                 }
             });
             assert!(done);
             assert_eq!(result.err(), Some(VisibleError::VaultSwitched), "{at:?}");
-            // And back: the encrypted vault keeps its approval only for its own file.
-            assert_eq!(store.search_visits(&ALL).unwrap().total, 2);
+            // Its instance is now approved for another vault: never this store again; approved
+            // again, its vault is read by a new store.
+            assert_failed(store.search_visits(&ALL), VisibleError::ApprovalSuperseded);
+            assert_failed(
+                target_store(&f.app, &path).search_visits(&ALL),
+                VisibleError::VaultPublicationPending,
+            );
             publish(&f.app, &path, &id, "confirmed");
-            assert_eq!(store.search_visits(&ALL).unwrap().total, 2);
+            assert_failed(store.search_visits(&ALL), VisibleError::ApprovalSuperseded);
+            assert_eq!(
+                target_store(&f.app, &path)
+                    .search_visits(&ALL)
+                    .unwrap()
+                    .total,
+                2
+            );
         }
     }
 
@@ -4638,8 +4864,8 @@ mod encrypted {
         let (path, _, _, _) = encrypted_vault(&f, "enc.sqlite3");
         let ungated = VisibleStore::ungated_encrypted(path.clone(), f.app.clone(), None).unwrap();
         assert_failed(ungated.search_visits(&ALL), VisibleError::VaultLocked);
-        activate(&f.app, &path, "plain", Some("confirmed"));
-        let store = VisibleStore::follow_active(f.app.clone()).unwrap();
+        approve(&f.app, &path, "plain", Some("confirmed"));
+        let store = target_store(&f.app, &path);
         assert_failed(store.search_visits(&ALL), VisibleError::VaultModeMismatch);
     }
 }
@@ -5299,20 +5525,32 @@ mod thumbnails {
         assert!(!f.sidecars());
     }
 
-    // --- The publication gate and the active vault -----------------------------------------------
+    // --- The publication gate and the target vault -----------------------------------------------
 
     #[test]
-    fn an_unpublished_or_pending_vault_gives_no_thumbnail() {
+    fn an_unapproved_or_revoked_vault_gives_no_thumbnail() {
         let (f, _) = with_public_image();
-        let store = VisibleStore::follow_active(f.app.clone()).unwrap();
+        let store = target_store(&f.app, &f.vault);
         let id = id_in(&store, 1);
-        assert_failed(get(&store, &id), VisibleError::VaultNotConfigured);
-        activate(&f.app, &f.vault, "plain", Some("pending"));
         assert_failed(get(&store, &id), VisibleError::VaultPublicationPending);
-        activate(&f.app, &f.vault, "plain", None);
-        assert_failed(get(&store, &id), VisibleError::VaultPublicationPending);
-        activate(&f.app, &f.vault, "plain", Some("confirmed"));
-        assert_eq!(get(&store, &id).unwrap().data, public_png());
+        approve(&f.app, &f.vault, "plain", Some("confirmed"));
+        let approved = target_store(&f.app, &f.vault);
+        let approved_id = id_in(&approved, 1);
+        assert_eq!(get(&approved, &approved_id).unwrap().data, public_png());
+        approve(&f.app, &f.vault, "plain", Some("pending"));
+        assert_failed(
+            get(&approved, &approved_id),
+            VisibleError::VaultPublicationPending,
+        );
+        // Approved again: neither earlier store gives it (F-03); a new one does.
+        approve(&f.app, &f.vault, "plain", Some("confirmed"));
+        assert_failed(get(&store, &id), VisibleError::ApprovalSuperseded);
+        assert_failed(
+            get(&approved, &approved_id),
+            VisibleError::ApprovalSuperseded,
+        );
+        let again = target_store(&f.app, &f.vault);
+        assert_eq!(get(&again, &id_in(&again, 1)).unwrap().data, public_png());
     }
 
     /// A second vault with the same bytes as vault A's image under another thumbnail, and an image
@@ -5349,11 +5587,11 @@ mod thumbnails {
     }
 
     #[test]
-    fn after_a_switch_the_old_vaults_bytes_are_never_given() {
+    fn each_store_gives_only_its_own_vaults_bytes() {
         let (f, _) = with_public_image();
         let b = second_vault(&f);
-        activate(&f.app, &f.vault, "plain", Some("confirmed"));
-        let store = VisibleStore::follow_active(f.app.clone()).unwrap();
+        approve(&f.app, &f.vault, "plain", Some("confirmed"));
+        let store = target_store(&f.app, &f.vault);
         let id = id_in(&store, 1);
         assert_eq!(get(&store, &id).unwrap().data, public_png());
         // An image only vault A has (blob 3).
@@ -5378,16 +5616,25 @@ mod thumbnails {
             png(40, 30, b"vault-a-only")
         );
 
-        activate(&f.app, &b, "plain", Some("confirmed"));
-        // The same bytes in the new vault have the same ID, and give that vault's own thumbnail.
+        // Another instance reading B: the same bytes have their ID in B too, and give B's own
+        // thumbnail; an image only A has is not there.
+        approve_for(&f.app, OTHER_INSTANCE, &b, "plain", Some("confirmed"));
+        let store_b = store_for(&f.app, OTHER_INSTANCE, &b);
+        let id_b = id_in(&store_b, 1);
         assert_eq!(
-            get(&store, &id).unwrap().data,
+            get(&store_b, &id_b).unwrap().data,
             png(40, 30, b"vault-b-thumbnail")
         );
-        // An image only the old vault had is not there.
-        assert_failed(get(&store, &a_only), VisibleError::NotFound);
-        activate(&f.app, &f.vault, "plain", Some("confirmed"));
+        assert_failed(get(&store_b, &id_in(&store_b, 3)), VisibleError::NotFound);
+        // A's store still gives A's own.
         assert_eq!(get(&store, &id).unwrap().data, public_png());
+        // The instance of A approved for B instead: A's store gives nothing at all.
+        approve(&f.app, &b, "plain", Some("confirmed"));
+        assert_failed(get(&store, &id), VisibleError::ApprovalSuperseded);
+        assert_failed(
+            get(&target_store(&f.app, &f.vault), &id),
+            VisibleError::VaultPublicationPending,
+        );
     }
 
     #[test]
@@ -5401,17 +5648,17 @@ mod thumbnails {
             for revoke in [false, true] {
                 let (f, _) = with_public_image();
                 let b = second_vault(&f);
-                activate(&f.app, &f.vault, "plain", Some("confirmed"));
-                let store = VisibleStore::follow_active(f.app.clone()).unwrap();
+                approve(&f.app, &f.vault, "plain", Some("confirmed"));
+                let store = target_store(&f.app, &f.vault);
                 let id = id_in(&store, 1);
                 let mut done = false;
                 let result = get_staged(&store, &id, &mut |stage| {
                     if stage == at && !done {
                         done = true;
                         if revoke {
-                            activate(&f.app, &f.vault, "plain", Some("pending"));
+                            approve(&f.app, &f.vault, "plain", Some("pending"));
                         } else {
-                            activate(&f.app, &b, "plain", Some("confirmed"));
+                            approve(&f.app, &b, "plain", Some("confirmed"));
                         }
                     }
                 });
@@ -5429,8 +5676,8 @@ mod thumbnails {
     fn a_file_replaced_between_the_gate_and_the_open_gives_no_thumbnail() {
         let (f, _) = with_public_image();
         let b = second_vault(&f);
-        activate(&f.app, &f.vault, "plain", Some("confirmed"));
-        let store = VisibleStore::follow_active(f.app.clone()).unwrap();
+        approve(&f.app, &f.vault, "plain", Some("confirmed"));
+        let store = target_store(&f.app, &f.vault);
         let id = id_in(&store, 1);
         let aside = f.dir.join("aside.sqlite3");
         let result = get_staged(&store, &id, &mut |stage| {
@@ -5440,18 +5687,6 @@ mod thumbnails {
             }
         });
         assert_eq!(result.err(), Some(VisibleError::VaultSwitched));
-    }
-
-    #[test]
-    fn a_pinned_store_gives_thumbnails_only_while_its_file_is_the_active_vault() {
-        let (f, _) = with_public_image();
-        let b = second_vault(&f);
-        let pinned = VisibleStore::pinned(f.vault.clone(), f.app.clone()).unwrap();
-        let id = id_in(&pinned, 1);
-        activate(&f.app, &f.vault, "plain", Some("confirmed"));
-        assert_eq!(get(&pinned, &id).unwrap().data, public_png());
-        activate(&f.app, &b, "plain", Some("confirmed"));
-        assert_failed(get(&pinned, &id), VisibleError::VaultNotActive);
     }
 
     #[test]
