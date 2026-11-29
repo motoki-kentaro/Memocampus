@@ -13,6 +13,10 @@
 //!   job object (`KILL_ON_JOB_CLOSE`) as part of its creation. There is no moment in which the
 //!   child runs outside the job, so it needs no suspended start; if the tray dies, its handle to the
 //!   job closes and Windows ends the child. A normal stop goes over the management pipe first.
+//! - **Created suspended.** `CREATE_SUSPENDED` (Issue #105, Slice 2B), for another reason than the
+//!   job: the child exists, in its job and with its handles, but runs nothing until the supervisor
+//!   commits the start and calls `resume`. A start withdrawn in between (the instance was held,
+//!   removed or stopped, or the tray is quitting) is terminated before the server ran at all.
 //!
 //! The job is anonymous (no name any other process could open) and holds only this child.
 
@@ -41,8 +45,8 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
+    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
     EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
@@ -90,8 +94,10 @@ impl Launcher for WinLauncher {
 }
 
 struct WinChild {
-    // Field order is drop order: the process handle first, then the job. Closing the job's last
-    // handle ends the child if it is still running (the orphan guard).
+    // Field order is drop order: the thread and process handles first, then the job. Closing the
+    // job's last handle ends the child if it is still running (the orphan guard).
+    /// The primary thread, until it is resumed.
+    thread: Option<OwnedHandle>,
     process: OwnedHandle,
     _job: OwnedHandle,
     pid: u32,
@@ -101,6 +107,18 @@ struct WinChild {
 impl ManagedChild for WinChild {
     fn pid(&self) -> u32 {
         self.pid
+    }
+
+    fn resume(&mut self) -> io::Result<()> {
+        let thread = self
+            .thread
+            .take()
+            .ok_or_else(|| io::Error::other("already resumed"))?;
+        // SAFETY: the primary thread handle of the suspended child, owned by `self`.
+        if unsafe { ResumeThread(thread.as_raw_handle() as HANDLE) } == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn try_exit(&mut self) -> io::Result<Option<i32>> {
@@ -330,7 +348,8 @@ fn spawn_managed(
     startup.lpAttributeList = list;
     // SAFETY: as above.
     let mut created: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    let mut flags = EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS;
+    // Suspended: it runs only once the supervisor commits the start (`ManagedChild::resume`).
+    let mut flags = EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | CREATE_SUSPENDED;
     if environment.is_some() {
         flags |= CREATE_UNICODE_ENVIRONMENT;
     }
@@ -364,7 +383,12 @@ fn spawn_managed(
         );
     }
     let process = owned(created.hProcess).map_err(failed)?;
-    drop(owned(created.hThread));
+    let Ok(thread) = owned(created.hThread) else {
+        // Never resumed, so never run: ended here rather than left suspended.
+        // SAFETY: the process handle created and owned just above.
+        unsafe { TerminateProcess(process.as_raw_handle() as HANDLE, 1) };
+        return Err(LaunchError::Failed);
+    };
 
     // The child holds its ends now. Ours of them are closed so that the stderr pipe ends when the
     // child does, and so that no copy of the child's ends stays in the tray.
@@ -395,6 +419,7 @@ fn spawn_managed(
 
     Ok(Launched {
         child: Box::new(WinChild {
+            thread: Some(thread),
             process,
             _job: job,
             pid: created.dwProcessId,

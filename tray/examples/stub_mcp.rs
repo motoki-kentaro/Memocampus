@@ -2,15 +2,18 @@
 //! server prints, honours the same management channel, and misbehaves on request. It reads and
 //! serves nothing.
 //!
-//! The mode is the first `--stub <mode>` argument; the rest of the command line (the settings'
-//! arguments, `--management-pipe-handle <n>`) is read as the real server reads it.
+//! The mode is the first `--stub <mode>` argument, or, for the instance named by `--instance`, the
+//! mode of a `--stub-mode-for <instance id>=<mode>` argument; the rest of the command line (the
+//! settings' arguments, `--management-pipe-handle <n>`) is read as the real server reads it.
 //!
 //! Modes: `serve` (default), `refuse-vault`, `port-in-use`, `crash`, `hang` (serves, ignores a stop
 //! request), `silent` (never says it listens), `idle` (no management channel needed: sleeps).
 //!
 //! A line is appended to the file named by `--stub-pid-file <path>` at each start: this process's
-//! id (so a test finds the process it started without looking one up by name) and whether it has a
-//! console window or is attached to a console at all.
+//! id (so a test finds the process it started without looking one up by name), whether it has a
+//! console window or is attached to a console at all, the instance and the vault it was started
+//! for, and the whole command line (Issue #105, Slice 2B: what the tray passed, checked by the
+//! tests).
 
 #[cfg(windows)]
 fn main() {
@@ -35,20 +38,38 @@ fn main() {
                 GetConsoleProcessList(list.as_mut_ptr(), 4),
             )
         };
-        // One line per start, so a test sees every launch of a restarted server.
+        // One line per start, so a test sees every launch of a restarted server. The line is one
+        // write: several stand-ins (one per instance) start at the same moment and append to the
+        // same file, and a line written in pieces could be interleaved with another's.
+        let line = format!(
+            "pid={} console_window={window} console_processes={attached} instance={} vault={:?} args={:?}
+",
+            std::process::id(),
+            after("--instance").unwrap_or_default(),
+            after("--vault").unwrap_or_default(),
+            args
+        );
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
         {
-            let _ = writeln!(
-                file,
-                "pid={} console_window={window} console_processes={attached}",
-                std::process::id()
-            );
+            let _ = file.write_all(line.as_bytes());
         }
     }
-    let mode = after("--stub").unwrap_or_else(|| "serve".into());
+    let instance = after("--instance").unwrap_or_default();
+    let own_mode = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--stub-mode-for")
+        .find_map(|pair| {
+            pair[1]
+                .split_once('=')
+                .filter(|(id, _)| *id == instance)
+                .map(|(_, mode)| mode.to_owned())
+        });
+    let mode = own_mode
+        .or_else(|| after("--stub"))
+        .unwrap_or_else(|| "serve".into());
     let say = |text: &str| {
         let mut err = std::io::stderr();
         let _ = writeln!(err, "memocampus-mcp: {text}");

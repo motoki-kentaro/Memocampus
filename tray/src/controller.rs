@@ -1,20 +1,25 @@
-//! The tray's own operations — everything that is not "start/stop the server" — on a thread that is
-//! not the UI thread: the two check-mark settings, the logon auto-start registration, reloading the
-//! settings file and opening the settings file and the log folder. File and registry access happens
-//! here, never in the message loop.
+//! The tray's own operations — everything that is not "start/stop a server" — on a thread that is
+//! not the UI thread: the logon auto-start setting and its registration, reading the settings file
+//! (at start and on "reload"), and opening the settings file and the log folder. File and registry
+//! access happens here, never in the message loop.
 //!
 //! Rules: a settings file that cannot be used is never overwritten (not by a toggle, not by a
 //! reload); the registry is changed first and read back, and the settings are saved after, with the
 //! registry put back to its exact previous value (absent, or the same text) if the save fails, and
-//! the put-back is read back too: if it fails the state is reported as inconsistent, never as undone; nothing is restarted by
-//! a settings change.
+//! the put-back is read back too: if it fails the state is reported as inconsistent, never as
+//! undone; nothing is started or restarted by a settings change. The toggle changes only
+//! `autostart` in the file as it is on disk, so an edit of the instances that was not reloaded yet
+//! is neither lost nor taken into force by it.
+//!
+//! Each reading of the file is published with a new `revision`: the instances of a valid file are
+//! then taken by the instance manager (`manager`), and a file that cannot be used is reported there,
+//! changing no instance. Nothing else applies instances.
 
 use crate::autostart::{self, Autostart, RunRegistry};
-use crate::settings::{self, Settings, VaultMode, DEFAULT_PORT};
+use crate::settings::{self, Settings};
 use crate::view::Action;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 /// Opens a file or folder with its default application (Explorer, the user's editor).
 pub trait Opener: Send {
@@ -36,67 +41,31 @@ pub enum OpError {
     /// The settings file is invalid, so a toggle did not change it.
     SettingsInvalidNoChange,
     AutostartChangeFailed,
-    SettingsSaveFailed,
     AutostartRepairFailed,
     SettingsOpenFailed,
     LogsMissing,
     LogsOpenFailed,
+    /// A copy to the clipboard failed (reported by the UI thread, which does the copying).
+    CopyFailed,
 }
 
 /// What the UI needs from the controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControllerState {
-    pub listen_port: u16,
+    /// The last valid settings: the ones in force. `None` when there has never been a valid file
+    /// (a missing file counts as valid: no instance).
+    pub settings: Option<Settings>,
+    /// Bumped at every reading of the file (valid or not): the UI hands each new reading to the
+    /// instance manager once, and nothing else.
+    pub revision: u64,
     pub autostart_setting: bool,
-    pub server_autostart_setting: bool,
     pub autostart: Autostart,
     /// A fixed code when the settings file cannot be used (the last valid settings stay in force).
     pub settings_invalid: Option<String>,
-    /// The file is valid and differs, in a way that needs a restart, from what the server was
-    /// started with.
-    pub pending_restart: bool,
     /// A registry change could not be undone after its settings save failed: the logon entry and
     /// the setting disagree. Cleared by the next change that succeeds.
     pub registry_inconsistent: bool,
     pub last_error: Option<OpError>,
-}
-
-/// What the supervisor's settings source last did, shared with the controller and the UI (S2-04).
-///
-/// Every attempt to read the settings for a start bumps `generation`, whatever it found: the UI
-/// compares generations, not values, so a restart that reads the very same settings as before (or
-/// fails to read any) is still noticed. `settings` is what the server was started with; after an
-/// attempt that failed nothing was started on guessed values, so it is `None` and no "restart
-/// needed" is judged against an older start.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct Applied {
-    pub generation: u64,
-    pub settings: Option<Settings>,
-}
-
-impl Applied {
-    /// One attempt to read the settings for a start: `Some` if it succeeded.
-    pub fn record(&mut self, loaded: Option<&Settings>) {
-        self.generation += 1;
-        self.settings = loaded.cloned();
-    }
-}
-
-pub type SharedApplied = Arc<Mutex<Applied>>;
-
-/// Remembers the last generation seen. `news` is true once per attempt that happened since.
-#[derive(Debug, Default)]
-pub struct AppliedWatch {
-    seen: u64,
-}
-
-impl AppliedWatch {
-    pub fn news(&mut self, applied: &SharedApplied) -> bool {
-        let now = applied.lock().unwrap_or_else(|e| e.into_inner()).generation;
-        let changed = now != self.seen;
-        self.seen = now;
-        changed
-    }
 }
 
 pub struct Controller {
@@ -108,21 +77,10 @@ pub struct Controller {
     /// (a missing file counts as valid: the defaults).
     settings: Option<Settings>,
     invalid: Option<String>,
-    /// What the server was last started with, written by the supervisor's settings source.
-    applied: SharedApplied,
+    revision: u64,
     autostart: Autostart,
     registry_inconsistent: bool,
     last_error: Option<OpError>,
-}
-
-/// The fields the server only reads when it starts.
-fn server_fields(settings: &Settings) -> (u16, &[String], VaultMode, &Option<String>) {
-    (
-        settings.listen_port,
-        &settings.allow_hosts,
-        settings.vault_mode,
-        &settings.pinned_vault_path,
-    )
 }
 
 impl Controller {
@@ -131,7 +89,6 @@ impl Controller {
         exe: PathBuf,
         registry: Box<dyn RunRegistry + Send>,
         opener: Box<dyn Opener>,
-        applied: SharedApplied,
     ) -> Self {
         let mut controller = Self {
             app_dir,
@@ -140,7 +97,7 @@ impl Controller {
             opener,
             settings: None,
             invalid: None,
-            applied,
+            revision: 0,
             autostart: Autostart::Unreadable,
             registry_inconsistent: false,
             last_error: None,
@@ -151,6 +108,7 @@ impl Controller {
     }
 
     fn load(&mut self) {
+        self.revision += 1;
         match settings::load(&self.app_dir) {
             Ok(settings) => {
                 self.settings = Some(settings);
@@ -162,29 +120,15 @@ impl Controller {
     }
 
     pub fn state(&self) -> ControllerState {
-        let in_force = self.settings.clone().unwrap_or_default();
-        let pending_restart = match (
-            &self.settings,
-            &self
-                .applied
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .settings,
-        ) {
-            (Some(file), Some(applied)) => server_fields(file) != server_fields(applied),
-            _ => false,
-        };
         ControllerState {
-            listen_port: if self.settings.is_some() {
-                in_force.listen_port
-            } else {
-                DEFAULT_PORT
-            },
-            autostart_setting: in_force.autostart,
-            server_autostart_setting: in_force.server_autostart,
+            settings: self.settings.clone(),
+            revision: self.revision,
+            autostart_setting: self
+                .settings
+                .as_ref()
+                .map_or(Settings::default().autostart, |s| s.autostart),
             autostart: self.autostart,
             settings_invalid: self.invalid.clone(),
-            pending_restart,
             registry_inconsistent: self.registry_inconsistent,
             last_error: self.last_error,
         }
@@ -282,45 +226,47 @@ impl Controller {
         self.refresh_autostart();
     }
 
+    /// The file as it is on disk now, to change one field of it: `None` (and said so) when it, or
+    /// the last reading of it, cannot be used.
     fn settings_for_change(&mut self) -> Option<Settings> {
         if self.invalid.is_some() {
             self.fail(OpError::SettingsInvalidNoChange);
             return None;
         }
-        Some(self.settings.clone().unwrap_or_default())
+        match settings::load(&self.app_dir) {
+            Ok(on_disk) => Some(on_disk),
+            Err(_) => {
+                self.fail(OpError::SettingsInvalidNoChange);
+                None
+            }
+        }
     }
 
+    /// Turns the tray's own start at logon on or off: the registry, then `autostart` in the file.
+    /// Nothing else in the file changes, and the instances in force are not touched.
     pub fn toggle_autostart(&mut self) {
         let Some(mut next) = self.settings_for_change() else {
             return;
         };
-        next.autostart = !next.autostart;
-        let Ok(before) = self.change_registry(next.autostart, OpError::AutostartChangeFailed)
-        else {
+        let wanted = !self
+            .settings
+            .as_ref()
+            .map_or(Settings::default().autostart, |s| s.autostart);
+        next.autostart = wanted;
+        let Ok(before) = self.change_registry(wanted, OpError::AutostartChangeFailed) else {
             return;
         };
         if settings::save(&self.app_dir, &next).is_err() {
             self.undo_after_failed_save(&before);
             return;
         }
-        self.settings = Some(next);
+        match &mut self.settings {
+            Some(in_force) => in_force.autostart = wanted,
+            None => self.settings = Some(next),
+        }
         self.last_error = None;
         self.registry_inconsistent = false;
         self.refresh_autostart();
-    }
-
-    pub fn toggle_server_autostart(&mut self) {
-        let Some(mut next) = self.settings_for_change() else {
-            return;
-        };
-        next.server_autostart = !next.server_autostart;
-        match settings::save(&self.app_dir, &next) {
-            Ok(()) => {
-                self.settings = Some(next);
-                self.last_error = None;
-            }
-            Err(_) => self.fail(OpError::SettingsSaveFailed),
-        }
     }
 
     /// The user asked to point the Run value at this executable (it was moved). Only when the
@@ -340,24 +286,16 @@ impl Controller {
         self.refresh_autostart();
     }
 
-    /// Reads the settings file again without touching the last error: a server start happened, so
-    /// what "restart needed" is judged against changed. Nothing is written and nothing restarted.
-    pub fn resync(&mut self) {
-        self.load();
-        self.refresh_autostart();
-    }
-
     /// One operation from the menu. The write operations are finished (saved, or restored and
     /// verified) before this returns: nothing here is interrupted half way.
     pub fn perform(&mut self, action: Action) {
         match action {
             Action::ToggleAutostart => self.toggle_autostart(),
-            Action::ToggleServerAutostart => self.toggle_server_autostart(),
             Action::RepairAutostart => self.repair_autostart(),
             Action::OpenSettings => self.open_settings(),
             Action::Reload => self.reload(),
             Action::OpenLogs => self.open_logs(),
-            Action::Start | Action::Stop | Action::Restart | Action::Quit => {}
+            Action::StartAll | Action::StopAll | Action::Quit => {}
         }
     }
 
@@ -407,7 +345,7 @@ mod tests {
     use super::*;
     use crate::autostart::{Approval, RunRegistry};
     use std::fs;
-    use std::sync::Mutex as StdMutex;
+    use std::sync::{Arc, Mutex as StdMutex};
 
     /// `Controller` needs `Send`; a registry shared with the test is wrapped in a mutex. Faults can
     /// be injected per operation: the Nth write (set or delete) fails, the Nth read lies.
@@ -494,11 +432,11 @@ mod tests {
         dir: PathBuf,
         registry: Shared,
         opened: Opened,
-        applied: SharedApplied,
         controller: Controller,
     }
     impl Drop for Rig {
         fn drop(&mut self) {
+            mend_the_settings_file(self);
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
@@ -519,19 +457,16 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let registry = Shared::default();
         let opened = Opened::default();
-        let applied: SharedApplied = Arc::default();
         let controller = Controller::new(
             dir.clone(),
             exe(),
             Box::new(registry.clone()),
             Box::new(opened.clone()),
-            Arc::clone(&applied),
         );
         Rig {
             dir,
             registry,
             opened,
-            applied,
             controller,
         }
     }
@@ -548,8 +483,9 @@ mod tests {
     fn without_a_file_the_defaults_are_shown_and_nothing_is_written_or_registered() {
         let rig = rig("fresh");
         let state = rig.controller.state();
-        assert_eq!(state.listen_port, 8765);
-        assert!(state.autostart_setting && state.server_autostart_setting);
+        let in_force = state.settings.clone().unwrap();
+        assert!(in_force.instances.is_empty(), "no instance is made up");
+        assert!(state.autostart_setting);
         assert_eq!(state.autostart, Autostart::NotRegistered);
         assert!(
             !settings::path(&rig.dir).exists(),
@@ -656,7 +592,6 @@ mod tests {
             Some("settings_invalid_json")
         );
         rig.controller.toggle_autostart();
-        rig.controller.toggle_server_autostart();
         assert_eq!(
             fs::read_to_string(settings::path(&rig.dir)).unwrap(),
             "{ not json"
@@ -671,64 +606,21 @@ mod tests {
     #[test]
     fn a_reload_keeps_the_previous_valid_settings_when_the_file_turns_invalid() {
         let mut rig = rig("reload");
-        write_settings(
-            &rig,
-            &Settings {
-                listen_port: 9100,
-                ..Settings::default()
-            },
-        );
+        let port =
+            |state: &ControllerState| state.settings.as_ref().unwrap().instances[0].listen_port;
+        write_settings(&rig, &one_instance(9100));
         rig.controller.reload();
-        assert_eq!(rig.controller.state().listen_port, 9100);
+        assert_eq!(port(&rig.controller.state()), 9100);
         fs::write(settings::path(&rig.dir), "garbage").unwrap();
         rig.controller.reload();
         let state = rig.controller.state();
-        assert_eq!(
-            state.listen_port, 9100,
-            "the last valid settings stay in force"
-        );
+        assert_eq!(port(&state), 9100, "the last valid settings stay in force");
         assert!(state.settings_invalid.is_some());
-        write_settings(
-            &rig,
-            &Settings {
-                listen_port: 9200,
-                ..Settings::default()
-            },
-        );
+        write_settings(&rig, &one_instance(9200));
         rig.controller.reload();
         let state = rig.controller.state();
-        assert_eq!(state.listen_port, 9200);
+        assert_eq!(port(&state), 9200);
         assert_eq!(state.settings_invalid, None);
-    }
-
-    #[test]
-    fn a_change_that_needs_a_restart_is_flagged_and_nothing_is_restarted() {
-        let mut rig = rig("pending");
-        write_settings(&rig, &Settings::default());
-        rig.controller.reload();
-        rig.applied
-            .lock()
-            .unwrap()
-            .record(Some(&Settings::default()));
-        assert!(!rig.controller.state().pending_restart);
-        write_settings(
-            &rig,
-            &Settings {
-                listen_port: 8080,
-                ..Settings::default()
-            },
-        );
-        rig.controller.reload();
-        assert!(
-            rig.controller.state().pending_restart,
-            "the running server still uses 8765"
-        );
-        // The two toggles are not read by the server, so they never ask for a restart.
-        write_settings(&rig, &Settings::default());
-        rig.controller.reload();
-        rig.controller.toggle_server_autostart();
-        assert!(!rig.controller.state().pending_restart);
-        assert!(!rig.controller.state().server_autostart_setting);
     }
 
     #[test]
@@ -828,9 +720,23 @@ mod tests {
         rig
     }
 
-    /// Makes the next save fail: the file turns into one the tray will not overwrite.
+    /// Makes the next save fail after the registry was changed: the file is still a valid one (the
+    /// change reads it first), but it is read-only, so it cannot be replaced.
     fn break_the_settings_file(rig: &Rig) {
-        fs::write(settings::path(&rig.dir), "{\"version\":2}").unwrap();
+        let file = settings::path(&rig.dir);
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+    }
+
+    fn mend_the_settings_file(rig: &Rig) {
+        let file = settings::path(&rig.dir);
+        if let Ok(metadata) = fs::metadata(&file) {
+            let mut permissions = metadata.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(&file, permissions);
+        }
     }
 
     fn untouched_other(rig: &Rig) {
@@ -997,6 +903,7 @@ mod tests {
         rig.controller.toggle_autostart();
         assert!(rig.controller.state().registry_inconsistent);
         // The user fixes the file and the registry value is still ours: toggling on now agrees.
+        mend_the_settings_file(&rig);
         write_settings(
             &rig,
             &Settings {
@@ -1011,133 +918,89 @@ mod tests {
         assert_eq!(state.last_error, None);
     }
 
-    #[test]
-    fn the_restart_flag_follows_what_the_server_was_started_with() {
-        // S2-04: the file differs while the server runs with the old values: flagged. After a
-        // restart the server was started with the file's values, so the flag is recomputed away.
-        let mut rig = rig("afterrestart");
-        write_settings(&rig, &Settings::default());
-        rig.controller.reload();
-        rig.applied
-            .lock()
-            .unwrap()
-            .record(Some(&Settings::default()));
-        let edited = Settings {
-            listen_port: 8123,
-            allow_hosts: vec!["muse.example.ts.net".into()],
-            ..Settings::default()
-        };
-        write_settings(&rig, &edited);
-        rig.controller.reload();
-        assert!(
-            rig.controller.state().pending_restart,
-            "right after the reload"
-        );
-        // The restart: the supervisor's settings source recorded what it started with.
-        rig.applied.lock().unwrap().record(Some(&edited));
-        rig.controller.reload();
-        assert!(
-            !rig.controller.state().pending_restart,
-            "after the restart completed"
-        );
-    }
-
-    fn with_port(port: u16) -> Settings {
+    fn one_instance(port: u16) -> Settings {
         Settings {
-            listen_port: port,
+            instances: vec![settings::Instance {
+                id: "0f8fad5b-d9cb-469f-a165-70867728950e".into(),
+                name: "Personal".into(),
+                description: None,
+                vault_path: r"C:\Vaults\p.sqlite3".into(),
+                listen_port: port,
+                allow_hosts: Vec::new(),
+                server_autostart: true,
+            }],
             ..Settings::default()
         }
     }
 
-    /// What the UI does on a snapshot: look at the generation and, if a start happened, resync.
-    fn ui_step(rig: &mut Rig, watch: &mut AppliedWatch) {
-        if watch.news(&rig.applied) {
-            rig.controller.resync();
-        }
-    }
-
     #[test]
-    fn a_to_b_to_a_without_a_reload_clears_the_stale_notice_after_a_restart() {
-        // S2-04 (second review): started with A, the file becomes B and is reloaded (notice), the
-        // file goes back to A and is NOT reloaded, then a restart. The applied value is A both
-        // before and after, so comparing values sees nothing; the generation does.
-        let mut rig = rig("aba");
-        let mut watch = AppliedWatch::default();
-        write_settings(&rig, &with_port(8000)); // A
+    fn every_reading_of_the_file_is_a_new_revision_and_a_toggle_is_not() {
+        let mut rig = rig("revision");
+        let first = rig.controller.state().revision;
+        write_settings(&rig, &one_instance(9100));
         rig.controller.reload();
-        rig.applied.lock().unwrap().record(Some(&with_port(8000)));
-        ui_step(&mut rig, &mut watch);
-        write_settings(&rig, &with_port(9000)); // B
-        rig.controller.reload();
-        assert!(rig.controller.state().pending_restart);
-        assert_eq!(rig.controller.state().listen_port, 9000);
-        write_settings(&rig, &with_port(8000)); // back to A, not reloaded
-        assert!(rig.controller.state().pending_restart, "stale, still B");
-        // The restart reads A again.
-        rig.applied.lock().unwrap().record(Some(&with_port(8000)));
-        ui_step(&mut rig, &mut watch);
-        let state = rig.controller.state();
-        assert!(!state.pending_restart, "no notice: the server runs with A");
-        assert_eq!(state.listen_port, 8000, "and the tray shows A");
-    }
-
-    #[test]
-    fn a_restart_that_read_the_same_settings_is_still_noticed() {
-        let mut watch = AppliedWatch::default();
-        let applied: SharedApplied = Arc::default();
-        assert!(!watch.news(&applied), "nothing has happened yet");
-        applied.lock().unwrap().record(Some(&Settings::default()));
-        assert!(watch.news(&applied));
-        assert!(!watch.news(&applied), "once per attempt");
-        applied.lock().unwrap().record(Some(&Settings::default()));
-        assert!(watch.news(&applied), "same value, new attempt");
-    }
-
-    #[test]
-    fn a_failed_read_at_start_is_not_shown_as_applied() {
-        // The server was started with 8000; the file is then broken and a restart refuses to start
-        // (fail closed): nothing runs with the old values on the tray's say-so, no notice is
-        // judged against them, and the invalid file is reported.
-        let mut rig = rig("readfail");
-        let mut watch = AppliedWatch::default();
-        write_settings(&rig, &with_port(8000));
-        rig.controller.reload();
-        rig.applied.lock().unwrap().record(Some(&with_port(8000)));
-        ui_step(&mut rig, &mut watch);
+        let valid = rig.controller.state();
+        assert!(valid.revision > first);
+        assert_eq!(valid.settings, Some(one_instance(9100)));
         fs::write(settings::path(&rig.dir), "garbage").unwrap();
-        rig.applied.lock().unwrap().record(None); // the attempt that failed
-        ui_step(&mut rig, &mut watch);
-        let state = rig.controller.state();
-        assert!(state.settings_invalid.is_some(), "the file is reported");
-        assert!(!state.pending_restart, "no start is claimed to be applied");
-        assert_eq!(
-            fs::read_to_string(settings::path(&rig.dir)).unwrap(),
-            "garbage",
-            "the file is not touched"
+        rig.controller.reload();
+        let invalid = rig.controller.state();
+        assert!(
+            invalid.revision > valid.revision,
+            "an invalid reading is one too"
         );
-        // Fixed and started again: applied, nothing pending.
-        write_settings(&rig, &with_port(8100));
-        rig.applied.lock().unwrap().record(Some(&with_port(8100)));
-        ui_step(&mut rig, &mut watch);
-        let state = rig.controller.state();
-        assert_eq!(state.settings_invalid, None);
-        assert!(!state.pending_restart);
-        assert_eq!(state.listen_port, 8100);
+        assert_eq!(
+            invalid.settings,
+            Some(one_instance(9100)),
+            "the last valid settings stay in force"
+        );
+        write_settings(&rig, &one_instance(9100));
+        rig.controller.reload();
+        let revision = rig.controller.state().revision;
+        rig.controller.toggle_autostart();
+        assert_eq!(rig.controller.state().revision, revision);
     }
 
     #[test]
-    fn a_resync_does_not_clear_an_error_and_writes_nothing() {
-        let mut rig = rig("resync");
-        write_settings(&rig, &Settings::default());
+    fn the_toggle_keeps_an_unreloaded_edit_of_the_instances_and_takes_none_into_force() {
+        let mut rig = rig("keepedit");
+        write_settings(&rig, &one_instance(9100));
         rig.controller.reload();
-        let before = fs::read_to_string(settings::path(&rig.dir)).unwrap();
-        rig.controller.open_logs(); // no log folder: an error is shown
-        assert!(rig.controller.state().last_error.is_some());
-        rig.controller.resync();
-        assert!(rig.controller.state().last_error.is_some());
+        // The user edits the instances and has not reloaded yet.
+        write_settings(&rig, &one_instance(9200));
+        rig.controller.toggle_autostart();
+        let on_disk = settings::load(&rig.dir).unwrap();
         assert_eq!(
-            fs::read_to_string(settings::path(&rig.dir)).unwrap(),
-            before
+            on_disk.instances,
+            one_instance(9200).instances,
+            "the edit is kept"
         );
+        assert!(!on_disk.autostart, "and only autostart changed");
+        let state = rig.controller.state();
+        assert_eq!(
+            state.settings.unwrap().instances,
+            one_instance(9100).instances,
+            "the instances in force change only by a reload"
+        );
+        assert!(!state.autostart_setting);
+    }
+
+    #[test]
+    fn a_version_1_file_is_reported_and_never_rewritten_by_any_operation() {
+        let mut rig = rig("legacy");
+        let v1 = r#"{"version":1,"autostart":true,"server_autostart":true,"listen_port":8765,"allow_hosts":[],"vault_mode":"follow_active","pinned_vault_path":null}"#;
+        fs::write(settings::path(&rig.dir), v1).unwrap();
+        rig.controller.reload();
+        let state = rig.controller.state();
+        assert_eq!(
+            state.settings_invalid.as_deref(),
+            Some("settings_v1_needs_update")
+        );
+        rig.controller.first_run();
+        rig.controller.toggle_autostart();
+        rig.controller.open_settings();
+        rig.controller.reload();
+        assert_eq!(fs::read_to_string(settings::path(&rig.dir)).unwrap(), v1);
+        assert!(rig.registry.value.lock().unwrap().is_none());
     }
 }

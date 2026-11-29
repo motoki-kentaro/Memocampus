@@ -7,21 +7,28 @@
 //! per-user Run key (`autostart`) and the operations behind the menu (`controller`). Issue #78 puts
 //! every text a person reads into a Japanese / English catalog (`i18n`).
 //!
-//! What this crate never does: read a vault, write `config.json` or `policy.json`, choose which
-//! vault is active, publish anything, change the transport or the listen address beyond a loopback
-//! port, or stop a process it did not start.
+//! Issue #105, Slice 2B makes it manage several MCP server instances: `tray-settings.json` version 2
+//! lists them (`settings`), one supervisor per instance id (`manager`), a submenu per instance and
+//! one icon for all of them (`view`, `ui`).
+//!
+//! What this crate never does: read a vault, write `config.json`, `policy.json` or
+//! `mcp-publications.json`, approve a vault, make or change a token, choose which vault is active,
+//! publish anything, change the transport or the listen address beyond a loopback port, or stop a
+//! process it did not start.
 
 pub mod autostart;
 pub mod classify;
 pub mod controller;
 pub mod i18n;
 pub mod instance;
+pub mod manager;
 pub mod mode;
 pub mod quit;
 pub mod render;
 pub mod settings;
 pub mod state;
 pub mod supervisor;
+pub mod uiflow;
 pub mod view;
 pub mod wake;
 
@@ -31,3 +38,81 @@ pub mod cmdline;
 pub mod ui;
 #[cfg(windows)]
 pub mod winproc;
+
+#[cfg(test)]
+mod boundary {
+    /// The code of a source file: without its tests and its comments.
+    fn code(source: &str) -> String {
+        let source = source
+            .find("mod tests {")
+            .map_or(source, |at| &source[..at]);
+        source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    const SOURCES: [(&str, &str); 19] = [
+        ("autostart.rs", include_str!("autostart.rs")),
+        ("classify.rs", include_str!("classify.rs")),
+        ("cmdline.rs", include_str!("cmdline.rs")),
+        ("controller.rs", include_str!("controller.rs")),
+        ("i18n.rs", include_str!("i18n.rs")),
+        ("instance.rs", include_str!("instance.rs")),
+        ("main.rs", include_str!("main.rs")),
+        ("manager.rs", include_str!("manager.rs")),
+        ("mode.rs", include_str!("mode.rs")),
+        ("quit.rs", include_str!("quit.rs")),
+        ("render.rs", include_str!("render.rs")),
+        ("settings.rs", include_str!("settings.rs")),
+        ("state.rs", include_str!("state.rs")),
+        ("supervisor.rs", include_str!("supervisor.rs")),
+        ("ui.rs", include_str!("ui.rs")),
+        ("uiflow.rs", include_str!("uiflow.rs")),
+        ("view.rs", include_str!("view.rs")),
+        ("wake.rs", include_str!("wake.rs")),
+        ("winproc.rs", include_str!("winproc.rs")),
+    ];
+
+    /// Issue #105, Slice 2B: an approval is the Native Host's (Slice 2A), a token the server's own.
+    /// The tray writes neither, reads neither, makes up no instance id, deletes no directory and
+    /// passes no token on a command line. (It links none of the code that could: no Native Host,
+    /// no server; these names are a second layer.)
+    #[test]
+    fn the_tray_never_touches_an_approval_a_token_or_a_profiles_settings() {
+        for (name, source) in SOURCES {
+            let code = code(source);
+            for banned in [
+                "mcp-publications",
+                "mcp_publication",
+                "memocampus_native_host",
+                "WriteHold",
+                "ReadHold",
+                "forget_instance",
+                "withdraw_all",
+                "revoke(",
+                "grant(",
+                "mcp-http-token",
+                "--token",
+                "config.json",
+                "policy.json",
+                "remove_dir_all",
+                "new_v4",
+                "Uuid",
+            ] {
+                assert!(!code.contains(banned), "{name}: {banned}");
+            }
+            // The token file is named only where its location is shown (never opened).
+            if name != "view.rs" {
+                assert!(!code.contains("http-token"), "{name}");
+            }
+        }
+        // The view and the manager decide; they open no file.
+        for name in ["view.rs", "manager.rs"] {
+            let (_, source) = SOURCES.iter().find(|(n, _)| *n == name).unwrap();
+            let code = code(source);
+            assert!(!code.contains("fs::") && !code.contains("File::"), "{name}");
+        }
+    }
+}

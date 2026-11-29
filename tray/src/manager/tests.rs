@@ -1,0 +1,1643 @@
+//! The instance manager against scripted children (no process is started): several supervisors at
+//! once, each instance on its own, the settings changes and the quit.
+
+use super::*;
+use crate::settings::{Instance, Settings};
+use crate::state::{ErrorKind, LastExit, RestartPolicy, ServerState, Snapshot};
+use crate::supervisor::{LaunchError, LaunchSpec, Launched, Launcher, ManagedChild, Timings};
+use std::collections::HashMap;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const B: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+const C: &str = "16fd2706-8baf-433b-82eb-8c7fada847da";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Says it listens; leaves when asked.
+    Serve,
+    /// Says it listens, then ends with 101.
+    Crash,
+    /// Refuses the vault and ends with 2.
+    Refuse,
+    /// Says it listens; ignores a stop request (terminated after the stop timeout).
+    Hang,
+    /// Like `Serve`, but its launch stops after the process was created (suspended) and before the
+    /// supervisor reaches the commit, until the test releases it (`Rig::release`).
+    Paused,
+    /// Like `Hang`, and a termination does not end it either: its exit is never seen.
+    Unkillable,
+    /// Panics in the supervisor's thread when it is polled while it runs.
+    Panic,
+    /// Leaves when asked, but only once every `Meet` child has been asked (or after 3 s, which is
+    /// then recorded as a failure): asked one at a time, the first would wait for the others in
+    /// vain. Parallelism without a clock.
+    Meet,
+}
+
+/// Where `Mode::Meet` children wait for each other.
+#[derive(Default)]
+struct Meeting {
+    /// (asked so far, how many are expected)
+    count: Mutex<(usize, usize)>,
+    all_here: Condvar,
+    /// A child gave up waiting: the stops were not asked side by side.
+    missed: AtomicBool,
+}
+
+/// Every supervisor made: its instance, incarnation and tracker.
+type Trackers = Arc<Mutex<Vec<(String, Incarnation, Arc<crate::supervisor::Tracker>)>>>;
+/// Every child that was let run (resumed), by instance.
+type Resumed = Arc<Mutex<Vec<String>>>;
+
+type Modes = Arc<Mutex<HashMap<String, Mode>>>;
+/// Every launch: the instance it was for and its arguments.
+type Launches = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
+struct FakeChild {
+    id: String,
+    meeting: Arc<Meeting>,
+    /// When it was resumed: it runs only from then on.
+    running: Arc<Mutex<Option<Instant>>>,
+    mode: Mode,
+    stopped: bool,
+    terminated: bool,
+    resumed: Resumed,
+    /// Its line is in the channel: only then can it exit by itself (a refusal is read before the
+    /// exit, by order, not by timing).
+    said: Arc<AtomicBool>,
+}
+
+impl ManagedChild for FakeChild {
+    fn pid(&self) -> u32 {
+        4242
+    }
+    fn resume(&mut self) -> io::Result<()> {
+        self.resumed.lock().unwrap().push(self.id.clone());
+        *self.running.lock().unwrap() = Some(Instant::now());
+        Ok(())
+    }
+    fn try_exit(&mut self) -> io::Result<Option<i32>> {
+        if self.terminated {
+            return Ok(Some(1));
+        }
+        let Some(born) = *self.running.lock().unwrap() else {
+            return Ok(None); // suspended
+        };
+        if self.mode == Mode::Panic {
+            panic!("a scripted panic in the supervisor's thread");
+        }
+        let said = self.said.load(Ordering::SeqCst);
+        let after = |ms| born.elapsed() >= Duration::from_millis(ms);
+        Ok(
+            if self.stopped && !matches!(self.mode, Mode::Hang | Mode::Unkillable) {
+                Some(0)
+            } else if self.mode == Mode::Crash && said && after(80) {
+                Some(101)
+            } else if self.mode == Mode::Refuse && said {
+                Some(2)
+            } else {
+                None
+            },
+        )
+    }
+    fn request_stop(&mut self) -> io::Result<()> {
+        if self.mode == Mode::Meet {
+            let meeting = &self.meeting;
+            let mut count = meeting.count.lock().unwrap();
+            count.0 += 1;
+            meeting.all_here.notify_all();
+            let (count, waited) = meeting
+                .all_here
+                .wait_timeout_while(count, Duration::from_secs(3), |(here, of)| here < of)
+                .unwrap();
+            if waited.timed_out() {
+                meeting.missed.store(true, Ordering::SeqCst);
+            }
+            drop(count);
+        }
+        self.stopped = true;
+        Ok(())
+    }
+    fn terminate(&mut self) -> io::Result<()> {
+        self.terminated = self.mode != Mode::Unkillable;
+        Ok(())
+    }
+}
+
+struct FakeLauncher {
+    id: String,
+    modes: Modes,
+    launches: Launches,
+    resumed: Resumed,
+    pause: Arc<PauseGate>,
+    meeting: Arc<Meeting>,
+}
+
+/// Where a `Mode::Paused` launch waits: it says it is inside, then waits to be released.
+struct PauseGate {
+    entered: Mutex<Sender<String>>,
+    release: Mutex<Receiver<()>>,
+}
+
+impl Launcher for FakeLauncher {
+    fn launch(&mut self, spec: &LaunchSpec) -> Result<Launched, LaunchError> {
+        let args: Vec<String> = spec
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        self.launches
+            .lock()
+            .unwrap()
+            .push((self.id.clone(), args.clone()));
+        let mode = *self
+            .modes
+            .lock()
+            .unwrap()
+            .get(&self.id)
+            .unwrap_or(&Mode::Serve);
+        let port = args
+            .iter()
+            .position(|a| a == "--listen")
+            .and_then(|at| args.get(at + 1))
+            .and_then(|listen| listen.rsplit(':').next())
+            .unwrap_or("0")
+            .to_owned();
+        let running = Arc::new(Mutex::new(None::<Instant>));
+        let ran = Arc::clone(&running);
+        let said = Arc::new(AtomicBool::new(false));
+        let says = Arc::clone(&said);
+        let (send, lines) = mpsc::channel();
+        thread::spawn(move || {
+            // Says nothing before it runs.
+            let until = Instant::now() + Duration::from_secs(30);
+            while ran.lock().unwrap().is_none() {
+                if Instant::now() >= until {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            let line = match mode {
+                Mode::Refuse => "memocampus-mcp: vault refused: vault_publication_pending".into(),
+                _ => format!("memocampus-mcp: listening on http://127.0.0.1:{port}/mcp"),
+            };
+            let _ = send.send(line);
+            says.store(true, Ordering::SeqCst);
+        });
+        if mode == Mode::Paused {
+            let _ = self.pause.entered.lock().unwrap().send(self.id.clone());
+            let _ = self
+                .pause
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }
+        Ok(Launched {
+            child: Box::new(FakeChild {
+                id: self.id.clone(),
+                meeting: Arc::clone(&self.meeting),
+                running,
+                mode,
+                stopped: false,
+                terminated: false,
+                resumed: Arc::clone(&self.resumed),
+                said,
+            }),
+            lines,
+        })
+    }
+}
+
+type Report = (String, Incarnation, Snapshot);
+
+struct TestSpawner {
+    modes: Modes,
+    launches: Launches,
+    resumed: Resumed,
+    pause: Arc<PauseGate>,
+    reports: Sender<Report>,
+    timings: Timings,
+    /// The wait before a restart after a crash.
+    backoff: Arc<Mutex<Duration>>,
+    meeting: Arc<Meeting>,
+    /// Every supervisor made, by instance and incarnation (to reach one past the manager).
+    trackers: Trackers,
+}
+
+impl Spawner for TestSpawner {
+    fn spawn(&mut self, id: &str, incarnation: Incarnation, source: SpecSource) -> Supervisor {
+        let reports = self.reports.clone();
+        let owner = id.to_owned();
+        let supervisor = Supervisor::spawn(
+            Box::new(FakeLauncher {
+                id: id.to_owned(),
+                modes: Arc::clone(&self.modes),
+                launches: Arc::clone(&self.launches),
+                resumed: Arc::clone(&self.resumed),
+                pause: Arc::clone(&self.pause),
+                meeting: Arc::clone(&self.meeting),
+            }),
+            source,
+            self.timings,
+            RestartPolicy::new(
+                2,
+                Duration::from_secs(60),
+                vec![*self.backoff.lock().unwrap()],
+            ),
+            Box::new(move |snapshot| {
+                let _ = reports.send((owner.clone(), incarnation, snapshot.clone()));
+            }),
+        );
+        self.trackers
+            .lock()
+            .unwrap()
+            .push((id.to_owned(), incarnation, supervisor.tracker()));
+        supervisor
+    }
+}
+
+fn fast() -> Timings {
+    Timings {
+        start_timeout: Duration::from_secs(5),
+        stop_timeout: Duration::from_millis(300),
+        kill_wait: Duration::from_millis(200),
+        poll: Duration::from_millis(5),
+    }
+}
+
+struct Rig {
+    manager: InstanceManager,
+    reports: Receiver<Report>,
+    modes: Modes,
+    launches: Launches,
+    resumed: Resumed,
+    /// Told the instance id when a paused launch is inside; and its release.
+    entered: Receiver<String>,
+    release: Sender<()>,
+    trackers: Trackers,
+    backoff: Arc<Mutex<Duration>>,
+    meeting: Arc<Meeting>,
+}
+
+fn rig() -> Rig {
+    let (tx, reports) = mpsc::channel();
+    let modes: Modes = Arc::default();
+    let launches: Launches = Arc::default();
+    let resumed: Resumed = Arc::default();
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let trackers = Arc::default();
+    let backoff = Arc::new(Mutex::new(Duration::from_millis(10)));
+    let meeting: Arc<Meeting> = Arc::default();
+    let manager = InstanceManager::new(Box::new(TestSpawner {
+        modes: Arc::clone(&modes),
+        launches: Arc::clone(&launches),
+        resumed: Arc::clone(&resumed),
+        pause: Arc::new(PauseGate {
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        }),
+        reports: tx,
+        timings: fast(),
+        backoff: Arc::clone(&backoff),
+        meeting: Arc::clone(&meeting),
+        trackers: Arc::clone(&trackers),
+    }));
+    Rig {
+        manager,
+        reports,
+        modes,
+        launches,
+        resumed,
+        entered,
+        release,
+        trackers,
+        backoff,
+        meeting,
+    }
+}
+
+impl Rig {
+    fn mode(&self, id: &str, mode: Mode) {
+        self.modes.lock().unwrap().insert(id.into(), mode);
+    }
+
+    /// Delivers the supervisors' reports, as the UI thread does, until `condition` holds.
+    fn until(&mut self, what: &str, condition: impl Fn(&InstanceManager) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition(&self.manager) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {:#?}",
+                self.states()
+            );
+            if let Ok((id, incarnation, snapshot)) =
+                self.reports.recv_timeout(Duration::from_millis(20))
+            {
+                self.manager.on_snapshot(&id, incarnation, snapshot);
+            }
+        }
+    }
+
+    /// Delivers whatever arrives during `ms` (to see that nothing more happens).
+    fn settle(&mut self, ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < deadline {
+            if let Ok((id, incarnation, snapshot)) =
+                self.reports.recv_timeout(Duration::from_millis(10))
+            {
+                self.manager.on_snapshot(&id, incarnation, snapshot);
+            }
+        }
+    }
+
+    fn states(&self) -> Vec<(String, ServerState)> {
+        self.manager
+            .statuses()
+            .into_iter()
+            .map(|s| (s.id, s.snapshot.state))
+            .collect()
+    }
+
+    /// Waits until a paused launch of `id` is inside (the process exists, not yet committed).
+    fn wait_entered(&self, id: &str) {
+        let got = self
+            .entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a paused launch was reached");
+        assert_eq!(got, id);
+    }
+
+    fn release(&self) {
+        self.release.send(()).unwrap();
+    }
+
+    fn resumed_of(&self, id: &str) -> usize {
+        self.resumed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|owner| *owner == id)
+            .count()
+    }
+
+    fn launches_of(&self, id: &str) -> Vec<Vec<String>> {
+        self.launches
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(owner, _)| owner == id)
+            .map(|(_, args)| args.clone())
+            .collect()
+    }
+}
+
+fn state_of(manager: &InstanceManager, id: &str) -> ServerState {
+    manager
+        .statuses()
+        .into_iter()
+        .find(|s| s.id == id)
+        .map(|s| s.snapshot.state)
+        .unwrap_or(ServerState::Stopped)
+}
+
+fn status_of(manager: &InstanceManager, id: &str) -> Status {
+    manager.statuses().into_iter().find(|s| s.id == id).unwrap()
+}
+
+fn is(manager: &InstanceManager, id: &str, state: ServerState) -> bool {
+    state_of(manager, id) == state
+}
+
+fn instance(id: &str, name: &str, port: u16) -> Instance {
+    Instance {
+        id: id.into(),
+        name: name.into(),
+        description: None,
+        vault_path: format!(r"C:\Vaults\{name}.sqlite3"),
+        listen_port: port,
+        allow_hosts: Vec::new(),
+        server_autostart: true,
+    }
+}
+
+fn settings(instances: Vec<Instance>) -> Settings {
+    Settings {
+        instances,
+        ..Settings::default()
+    }
+}
+
+fn two() -> Settings {
+    settings(vec![
+        instance(A, "Personal", 8765),
+        instance(B, "Work", 8766),
+    ])
+}
+
+#[test]
+fn each_instance_has_its_own_supervisor_and_its_own_arguments() {
+    let mut rig = rig();
+    let changes = rig.manager.apply(&two());
+    assert_eq!(changes, [Change::Added(A.into()), Change::Added(B.into())]);
+    // Nothing starts by being configured.
+    rig.settle(100);
+    assert!(rig.launches.lock().unwrap().is_empty());
+    assert_eq!(rig.manager.autostart(), [A.to_owned(), B.to_owned()]);
+    rig.until("both running", |m| {
+        is(m, A, ServerState::Running) && is(m, B, ServerState::Running)
+    });
+    let (a, b) = (rig.launches_of(A), rig.launches_of(B));
+    assert_eq!(a.len(), 1);
+    assert_eq!(b.len(), 1);
+    assert_eq!(&a[0][..2], ["--instance", A]);
+    assert_eq!(&b[0][..2], ["--instance", B]);
+    assert!(a[0].contains(&"127.0.0.1:8765".to_owned()));
+    assert!(b[0].contains(&"127.0.0.1:8766".to_owned()));
+    assert_eq!(status_of(&rig.manager, A).snapshot.port, Some(8765));
+    assert_eq!(status_of(&rig.manager, B).snapshot.port, Some(8766));
+}
+
+#[test]
+fn stopping_starting_or_restarting_one_instance_leaves_the_other_alone() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    rig.manager.autostart();
+    rig.until("both running", |m| {
+        is(m, A, ServerState::Running) && is(m, B, ServerState::Running)
+    });
+    let b_before = status_of(&rig.manager, B).snapshot.seq;
+    rig.manager.stop(A).unwrap();
+    rig.until("A stopped", |m| is(m, A, ServerState::Stopped));
+    assert!(is(&rig.manager, B, ServerState::Running));
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    rig.manager.restart(A).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rig.launches_of(A).len() < 3 {
+        assert!(Instant::now() < deadline, "the restart launched again");
+        rig.settle(10);
+    }
+    rig.until("A running again", |m| is(m, A, ServerState::Running));
+    // B was launched once and reported nothing new.
+    assert_eq!(rig.launches_of(B).len(), 1);
+    assert_eq!(status_of(&rig.manager, B).snapshot.seq, b_before);
+}
+
+#[test]
+fn a_crash_loop_or_a_refusal_of_one_instance_stops_no_other() {
+    let mut rig = rig();
+    rig.mode(A, Mode::Crash);
+    rig.mode(C, Mode::Refuse);
+    rig.manager.apply(&settings(vec![
+        instance(A, "Crashing", 9001),
+        instance(B, "Fine", 9002),
+        instance(C, "Refused", 9003),
+    ]));
+    rig.manager.autostart();
+    rig.until("A gives up, C refused, B runs", |m| {
+        is(m, A, ServerState::Error(ErrorKind::CrashLoop))
+            && is(
+                m,
+                C,
+                ServerState::Error(ErrorKind::VaultRefused("vault_publication_pending".into())),
+            )
+            && is(m, B, ServerState::Running)
+    });
+    // A: the first start and two restarts (its own policy), then no more. C: never retried.
+    rig.settle(200);
+    assert_eq!(rig.launches_of(A).len(), 3);
+    assert_eq!(rig.launches_of(C).len(), 1);
+    assert_eq!(rig.launches_of(B).len(), 1);
+    assert!(is(&rig.manager, B, ServerState::Running));
+}
+
+#[test]
+fn the_order_of_the_settings_never_changes_which_supervisor_is_whose() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    rig.manager.autostart();
+    rig.until("both running", |m| {
+        is(m, A, ServerState::Running) && is(m, B, ServerState::Running)
+    });
+    let before: Vec<(String, Incarnation)> = rig
+        .manager
+        .statuses()
+        .into_iter()
+        .map(|s| (s.id, s.incarnation))
+        .collect();
+    let layout = rig.manager.layout();
+    // Reordered (and B renamed): the same supervisors, in the new order.
+    let mut reordered = two();
+    reordered.instances.reverse();
+    reordered.instances[0].name = "Work renamed".into();
+    rig.manager.apply(&reordered);
+    let after: Vec<(String, Incarnation)> = rig
+        .manager
+        .statuses()
+        .into_iter()
+        .map(|s| (s.id, s.incarnation))
+        .collect();
+    assert_eq!(after, [before[1].clone(), before[0].clone()]);
+    assert_ne!(rig.manager.layout(), layout, "the menu is rebuilt");
+    rig.manager.stop(B).unwrap();
+    rig.until("B stopped", |m| is(m, B, ServerState::Stopped));
+    assert!(is(&rig.manager, A, ServerState::Running));
+    // Nothing was restarted by the reload.
+    assert_eq!(rig.launches_of(A).len(), 1);
+    assert_eq!(rig.launches_of(B).len(), 1);
+}
+
+#[test]
+fn an_unknown_instance_is_refused_and_changes_nothing() {
+    let rig = rig();
+    let mut rig = rig;
+    rig.manager.apply(&two());
+    for id in [C, "", "Personal", "8765", "0"] {
+        assert_eq!(rig.manager.start(id), Err(Refusal::UnknownInstance), "{id}");
+        assert_eq!(rig.manager.stop(id), Err(Refusal::UnknownInstance), "{id}");
+        assert_eq!(
+            rig.manager.restart(id),
+            Err(Refusal::UnknownInstance),
+            "{id}"
+        );
+    }
+    rig.settle(50);
+    assert!(rig.launches.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_late_report_from_a_replaced_supervisor_never_overwrites_the_new_one() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    let old = status_of(&rig.manager, A).incarnation;
+    // A is removed (its supervisor retires), then named again: a new supervisor.
+    rig.manager
+        .apply(&settings(vec![instance(B, "Work", 8766)]));
+    rig.until("A's server stopped", |m| is(m, A, ServerState::Stopped));
+    rig.manager.apply(&two());
+    let new = status_of(&rig.manager, A).incarnation;
+    assert_ne!(old, new);
+    assert_eq!(status_of(&rig.manager, A).hold, None);
+    // A report of the old supervisor, however new it claims to be, is dropped.
+    let mut stale = Snapshot::initial();
+    stale.state = ServerState::Running;
+    stale.port = Some(8765);
+    stale.seq = u64::MAX;
+    assert!(!rig.manager.on_snapshot(A, old, stale));
+    assert!(is(&rig.manager, A, ServerState::Stopped));
+    // An older report of the current one is dropped too.
+    rig.manager.start(A).unwrap();
+    rig.until("A running again", |m| is(m, A, ServerState::Running));
+    let mut older = Snapshot::initial();
+    older.state = ServerState::Stopped;
+    assert!(!rig.manager.on_snapshot(A, new, older));
+    assert!(is(&rig.manager, A, ServerState::Running));
+    // And a report for an id nobody has.
+    assert!(!rig.manager.on_snapshot(C, new, Snapshot::initial()));
+}
+
+#[test]
+fn start_all_starts_what_is_stopped_and_stop_all_stops_everything_without_restarting() {
+    let mut rig = rig();
+    let mut three = two();
+    three.instances.push(instance(C, "Third", 8767));
+    rig.manager.apply(&three);
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    assert!(rig.manager.can_start_all());
+    // A runs: not restarted. B and C start.
+    let started = rig.manager.start_all();
+    assert_eq!(started, [B.to_owned(), C.to_owned()]);
+    rig.until("all running", |m| {
+        [A, B, C].iter().all(|id| is(m, id, ServerState::Running))
+    });
+    assert_eq!(
+        rig.launches_of(A).len(),
+        1,
+        "a running instance is not restarted"
+    );
+    assert!(!rig.manager.can_start_all());
+    assert!(rig.manager.can_stop_all());
+    rig.manager.stop_all();
+    rig.until("all stopped", |m| {
+        [A, B, C].iter().all(|id| is(m, id, ServerState::Stopped))
+    });
+    for id in [A, B, C] {
+        assert_eq!(
+            status_of(&rig.manager, id).snapshot.last_exit,
+            Some(LastExit::Graceful)
+        );
+    }
+    assert!(!rig.manager.can_stop_all());
+}
+
+#[test]
+fn stop_all_does_not_wait_for_one_stop_before_the_next() {
+    // Each child leaves only once both have been asked to stop: asked one after the other, the
+    // first would wait for the second in vain (recorded as missed after 3 s). No clock decides.
+    let mut rig = rig();
+    rig.mode(A, Mode::Meet);
+    rig.mode(B, Mode::Meet);
+    rig.meeting.count.lock().unwrap().1 = 2;
+    rig.manager.apply(&two());
+    rig.manager.autostart();
+    rig.until("both running", |m| {
+        is(m, A, ServerState::Running) && is(m, B, ServerState::Running)
+    });
+    let began = Instant::now();
+    rig.manager.stop_all();
+    // The call itself only sends: it returns long before any stop could have been waited for.
+    assert!(began.elapsed() < Duration::from_secs(1));
+    rig.until("both stopped", |m| {
+        is(m, A, ServerState::Stopped) && is(m, B, ServerState::Stopped)
+    });
+    assert!(
+        !rig.meeting.missed.load(Ordering::SeqCst),
+        "the stops were asked side by side"
+    );
+    for id in [A, B] {
+        assert_eq!(
+            status_of(&rig.manager, id).snapshot.last_exit,
+            Some(LastExit::Graceful)
+        );
+    }
+}
+
+#[test]
+fn the_quit_stops_every_supervisor_in_parallel_within_one_bound() {
+    // Three children that each leave only once all three have been asked: the quit asks them side
+    // by side, or one of them waits in vain (and that is recorded).
+    let mut rig = rig();
+    for id in [A, B, C] {
+        rig.mode(id, Mode::Meet);
+    }
+    rig.meeting.count.lock().unwrap().1 = 3;
+    let mut three = two();
+    three.instances.push(instance(C, "Third", 8767));
+    rig.manager.apply(&three);
+    rig.manager.autostart();
+    rig.until("all running", |m| {
+        [A, B, C].iter().all(|id| is(m, id, ServerState::Running))
+    });
+    let supervisors = rig.manager.begin_quit();
+    assert_eq!(supervisors.len(), 3);
+    // No operation is accepted once the quit began.
+    assert_eq!(rig.manager.start(A), Err(Refusal::Quitting));
+    assert_eq!(rig.manager.stop(A), Err(Refusal::Quitting));
+    assert!(rig.manager.start_all().is_empty() && rig.manager.stop_all().is_empty());
+    assert!(rig.manager.apply(&two()).is_empty());
+    assert!(finish_all(
+        supervisors,
+        Instant::now() + Duration::from_secs(10)
+    ));
+    assert!(
+        !rig.meeting.missed.load(Ordering::SeqCst),
+        "side by side, not in turn"
+    );
+    rig.settle(50);
+    for id in [A, B, C] {
+        assert!(is(&rig.manager, id, ServerState::Stopped), "{id}");
+    }
+}
+
+#[test]
+fn a_quit_that_runs_out_of_time_says_so_and_does_not_wait_longer() {
+    let mut rig = rig();
+    rig.mode(A, Mode::Hang);
+    rig.manager
+        .apply(&settings(vec![instance(A, "Hanging", 9001)]));
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    let began = Instant::now();
+    let supervisors = rig.manager.begin_quit();
+    // A deadline shorter than its stop timeout: reported as not done, and returned on time.
+    assert!(!finish_all(supervisors, began + Duration::from_millis(100)));
+    assert!(began.elapsed() < Duration::from_millis(250));
+}
+
+#[test]
+fn a_changed_name_port_or_host_list_needs_a_restart_and_restarts_nothing() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    rig.manager.autostart();
+    rig.until("both running", |m| {
+        is(m, A, ServerState::Running) && is(m, B, ServerState::Running)
+    });
+    for change in 0..4 {
+        let mut edited = two();
+        match change {
+            0 => edited.instances[0].name = "Personal 2".into(),
+            1 => edited.instances[0].listen_port = 9100,
+            2 => edited.instances[0].allow_hosts = vec!["a.example:443".into()],
+            _ => edited.instances[0].description = Some("described".into()),
+        }
+        let changes = rig.manager.apply(&edited);
+        assert_eq!(
+            changes,
+            [Change::Updated(A.into()), Change::Updated(B.into())]
+        );
+        let a = status_of(&rig.manager, A);
+        assert!(a.restart_needed, "{change}");
+        assert_eq!(a.saved, edited.instances[0], "the saved settings are shown");
+        assert_eq!(
+            a.snapshot.port,
+            Some(8765),
+            "the running one keeps what it started with"
+        );
+        assert!(!status_of(&rig.manager, B).restart_needed);
+        rig.manager.apply(&two());
+        assert!(
+            !status_of(&rig.manager, A).restart_needed,
+            "back as it runs"
+        );
+    }
+    // A restart by the user applies the saved settings.
+    let mut edited = two();
+    edited.instances[0].listen_port = 9100;
+    rig.manager.apply(&edited);
+    rig.manager.restart(A).unwrap();
+    rig.until("A on the new port", |m| {
+        status_of(m, A).snapshot.port == Some(9100) && is(m, A, ServerState::Running)
+    });
+    assert!(!status_of(&rig.manager, A).restart_needed);
+    assert_eq!(rig.launches_of(B).len(), 1);
+    // The auto-start flag is never a reason to restart, start or stop.
+    let mut flag = edited.clone();
+    flag.instances[1].server_autostart = false;
+    rig.manager.apply(&flag);
+    assert!(!status_of(&rig.manager, B).restart_needed);
+    rig.settle(100);
+    assert!(is(&rig.manager, B, ServerState::Running));
+    assert_eq!(rig.launches_of(B).len(), 1);
+}
+
+#[test]
+fn a_changed_target_stops_the_old_server_and_starts_nothing_until_it_is_settled() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    rig.manager.autostart();
+    rig.until("both running", |m| {
+        is(m, A, ServerState::Running) && is(m, B, ServerState::Running)
+    });
+    let mut moved = two();
+    moved.instances[0].vault_path = r"D:\Elsewhere\other.sqlite3".into();
+    let changes = rig.manager.apply(&moved);
+    assert_eq!(
+        changes,
+        [Change::TargetHeld(A.into()), Change::Updated(B.into())]
+    );
+    rig.until("A's server stopped", |m| is(m, A, ServerState::Stopped));
+    assert_eq!(status_of(&rig.manager, A).hold, Some(Hold::TargetChanged));
+    // No way to start it: a click, a restart, Start All. B is not affected.
+    assert_eq!(
+        rig.manager.start(A),
+        Err(Refusal::Held(Hold::TargetChanged))
+    );
+    assert_eq!(
+        rig.manager.restart(A),
+        Err(Refusal::Held(Hold::TargetChanged))
+    );
+    assert!(!rig.manager.start_all().contains(&A.to_owned()));
+    assert!(rig.manager.autostart().iter().all(|id| id != A));
+    rig.settle(150);
+    assert_eq!(
+        rig.launches_of(A).len(),
+        1,
+        "never launched on the new target"
+    );
+    assert!(rig
+        .launches_of(A)
+        .iter()
+        .flatten()
+        .all(|arg| !arg.contains("Elsewhere")));
+    assert!(is(&rig.manager, B, ServerState::Running));
+    // Edited again to yet another target: still held. Stopping is still allowed.
+    moved.instances[0].vault_path = r"E:\Third\v.sqlite3".into();
+    rig.manager.apply(&moved);
+    assert_eq!(status_of(&rig.manager, A).hold, Some(Hold::TargetChanged));
+    assert!(rig.manager.stop(A).is_ok());
+    // Back to the target it was known by (even written differently): released, not started.
+    let mut back = two();
+    back.instances[0].vault_path = back.instances[0].vault_path.to_uppercase();
+    let changes = rig.manager.apply(&back);
+    assert_eq!(changes[0], Change::TargetRestored(A.into()));
+    assert_eq!(status_of(&rig.manager, A).hold, None);
+    rig.settle(50);
+    assert!(is(&rig.manager, A, ServerState::Stopped));
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+}
+
+#[test]
+fn a_start_that_reaches_a_held_instances_supervisor_anyway_launches_nothing() {
+    // The manager refuses to send it; this is the second layer: a command that reaches the
+    // supervisor all the same (queued before the hold, or sent by anything but the manager) asks
+    // the source, and the source refuses a held instance.
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    let mut moved = two();
+    moved.instances[0].vault_path = r"D:\Elsewhere\v.sqlite3".into();
+    rig.manager.apply(&moved);
+    assert_eq!(status_of(&rig.manager, A).hold, Some(Hold::TargetChanged));
+    let entry = rig
+        .manager
+        .entries
+        .iter()
+        .find(|e| e.saved.id == A)
+        .unwrap();
+    let supervisor = entry.supervisor.as_ref().unwrap();
+    supervisor.send(Command::Start);
+    supervisor.send(Command::Restart);
+    rig.until("A refused as held", |m| {
+        is(
+            m,
+            A,
+            ServerState::Error(ErrorKind::Held("instance_target_changed".into())),
+        )
+    });
+    rig.settle(150);
+    assert!(rig.launches_of(A).is_empty(), "nothing was launched");
+}
+
+#[test]
+fn a_restart_that_was_on_its_way_when_the_target_changed_starts_nothing() {
+    // The source a supervisor asks at every start (a click, a restart, a crash restart) refuses a
+    // held instance itself: the hold does not depend on the menu being up to date.
+    let mut rig = rig();
+    rig.mode(A, Mode::Crash);
+    rig.manager
+        .apply(&settings(vec![instance(A, "Crashing", 9001)]));
+    rig.manager.start(A).unwrap();
+    rig.until("A crashed once", |m| {
+        matches!(
+            state_of(m, A),
+            ServerState::Error(ErrorKind::Crashed { .. })
+        ) || matches!(state_of(m, A), ServerState::Error(ErrorKind::CrashLoop))
+    });
+    let mut moved = settings(vec![instance(A, "Crashing", 9001)]);
+    moved.instances[0].vault_path = r"D:\Elsewhere\v.sqlite3".into();
+    rig.manager.apply(&moved);
+    rig.settle(300);
+    assert!(rig
+        .launches_of(A)
+        .iter()
+        .flatten()
+        .all(|arg| !arg.contains("Elsewhere")));
+}
+
+#[test]
+fn a_removed_instance_is_stopped_kept_listed_and_never_started_again_in_its_old_form() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    rig.manager.autostart();
+    rig.until("both running", |m| {
+        is(m, A, ServerState::Running) && is(m, B, ServerState::Running)
+    });
+    let changes = rig
+        .manager
+        .apply(&settings(vec![instance(B, "Work", 8766)]));
+    assert_eq!(
+        changes,
+        [Change::Updated(B.into()), Change::Removed(A.into())]
+    );
+    rig.until("A's server stopped by its retiring supervisor", |m| {
+        is(m, A, ServerState::Stopped)
+    });
+    let a = status_of(&rig.manager, A);
+    assert_eq!(
+        a.hold,
+        Some(Hold::Removed),
+        "listed as removed, not forgotten"
+    );
+    assert_eq!(a.snapshot.last_exit, Some(LastExit::Graceful));
+    assert_eq!(rig.manager.start(A), Err(Refusal::Held(Hold::Removed)));
+    assert_eq!(rig.manager.stop(A), Err(Refusal::Held(Hold::Removed)));
+    assert_eq!(rig.manager.start_all(), Vec::<String>::new());
+    assert!(is(&rig.manager, B, ServerState::Running));
+    // Removed instances come after the configured ones.
+    let order: Vec<String> = rig.manager.statuses().into_iter().map(|s| s.id).collect();
+    assert_eq!(order, [B.to_owned(), A.to_owned()]);
+    // Named again with another target: a new supervisor, and held.
+    let mut moved = two();
+    moved.instances[0].vault_path = r"D:\Other\v.sqlite3".into();
+    assert_eq!(rig.manager.apply(&moved)[0], Change::Readded(A.into()));
+    assert_eq!(status_of(&rig.manager, A).hold, Some(Hold::TargetChanged));
+    assert_eq!(
+        rig.manager.start(A),
+        Err(Refusal::Held(Hold::TargetChanged))
+    );
+}
+
+#[test]
+fn a_new_instance_is_managed_but_not_started_by_a_reload() {
+    let mut rig = rig();
+    rig.manager
+        .apply(&settings(vec![instance(A, "Personal", 8765)]));
+    rig.manager.autostart();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    let changes = rig.manager.apply(&two());
+    assert_eq!(
+        changes,
+        [Change::Updated(A.into()), Change::Added(B.into())]
+    );
+    rig.settle(100);
+    assert!(
+        rig.launches_of(B).is_empty(),
+        "not even with server_autostart on"
+    );
+    assert!(is(&rig.manager, B, ServerState::Stopped));
+    // Started by the user, it is the server that decides on the approval.
+    rig.mode(B, Mode::Refuse);
+    rig.manager.start(B).unwrap();
+    rig.until("B refused", |m| {
+        matches!(
+            state_of(m, B),
+            ServerState::Error(ErrorKind::VaultRefused(_))
+        )
+    });
+    assert!(is(&rig.manager, A, ServerState::Running));
+}
+
+#[test]
+fn an_unusable_file_changes_no_instance_and_starts_nothing_until_a_valid_one() {
+    let mut rig = rig();
+    rig.mode(A, Mode::Crash);
+    rig.manager.apply(&two());
+    rig.manager.start(B).unwrap();
+    rig.until("B running", |m| is(m, B, ServerState::Running));
+    let layout = rig.manager.layout();
+    rig.manager.load_failed("settings_invalid_duplicate_port");
+    assert_eq!(
+        rig.manager.settings_error().as_deref(),
+        Some("settings_invalid_duplicate_port")
+    );
+    // Nothing applied, nothing stopped: B keeps running; the instances are the same.
+    assert_eq!(rig.manager.layout(), layout);
+    assert!(is(&rig.manager, B, ServerState::Running));
+    assert_eq!(rig.manager.start(A), Err(Refusal::SettingsUnusable));
+    assert_eq!(rig.manager.restart(B), Err(Refusal::SettingsUnusable));
+    assert!(rig.manager.start_all().is_empty());
+    assert!(rig.manager.autostart().is_empty());
+    assert!(rig.manager.stop(B).is_ok(), "stopping is always allowed");
+    rig.until("B stopped", |m| is(m, B, ServerState::Stopped));
+    // A valid file again: usable.
+    rig.manager.apply(&two());
+    assert_eq!(rig.manager.settings_error(), None);
+    rig.manager.start(B).unwrap();
+    rig.until("B running", |m| is(m, B, ServerState::Running));
+}
+
+#[test]
+fn a_crash_while_the_file_is_unusable_is_not_restarted_on_old_values() {
+    let mut rig = rig();
+    rig.mode(A, Mode::Crash);
+    rig.manager
+        .apply(&settings(vec![instance(A, "Crashing", 9001)]));
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    rig.manager.load_failed("settings_invalid_json");
+    rig.until("A refused to restart", |m| {
+        is(
+            m,
+            A,
+            ServerState::Error(ErrorKind::SettingsInvalid("settings_invalid_json".into())),
+        )
+    });
+    assert_eq!(rig.launches_of(A).len(), 1);
+}
+
+#[test]
+fn a_file_that_was_never_valid_starts_nothing() {
+    let mut rig = rig();
+    rig.manager.load_failed("settings_v1_needs_update");
+    assert!(!rig.manager.has_loaded());
+    assert!(rig.manager.statuses().is_empty());
+    assert!(rig.manager.autostart().is_empty());
+    rig.settle(50);
+    assert!(rig.launches.lock().unwrap().is_empty());
+}
+
+#[test]
+fn autostart_starts_only_the_instances_that_ask_for_it() {
+    let mut rig = rig();
+    let mut mixed = two();
+    mixed.instances[1].server_autostart = false;
+    rig.manager.apply(&mixed);
+    assert_eq!(rig.manager.autostart(), [A.to_owned()]);
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    rig.settle(100);
+    assert!(is(&rig.manager, B, ServerState::Stopped));
+    assert!(rig.launches_of(B).is_empty());
+    // No instance: nothing at all.
+    let mut empty = super::tests::rig();
+    empty.manager.apply(&Settings::default());
+    assert!(empty.manager.autostart().is_empty());
+}
+
+#[test]
+fn no_supervisor_launches_anything_but_its_own_instance() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    rig.manager.autostart();
+    rig.until("both running", |m| {
+        is(m, A, ServerState::Running) && is(m, B, ServerState::Running)
+    });
+    for (owner, args) in rig.launches.lock().unwrap().iter() {
+        let at = args.iter().position(|a| a == "--instance").unwrap();
+        assert_eq!(&args[at + 1], owner);
+        assert!(!args.iter().any(|a| a.to_lowercase().contains("token")));
+    }
+}
+
+/// Terminating a child that ignores the stop ends that child only.
+#[test]
+fn a_terminated_child_is_only_ever_the_supervisors_own() {
+    let mut rig = rig();
+    rig.mode(A, Mode::Hang);
+    rig.manager.apply(&two());
+    rig.manager.autostart();
+    rig.until("both running", |m| {
+        is(m, A, ServerState::Running) && is(m, B, ServerState::Running)
+    });
+    rig.manager.stop(A).unwrap();
+    rig.until("A stopped", |m| is(m, A, ServerState::Stopped));
+    assert_eq!(
+        status_of(&rig.manager, A).snapshot.last_exit,
+        Some(LastExit::Forced)
+    );
+    assert!(
+        is(&rig.manager, B, ServerState::Running),
+        "B's child was not touched"
+    );
+}
+
+// ---- Review round 1: the board, the commit boundary, retirement (F-01 to F-03) ----
+
+/// Records the board at the end of every critical section the manager writes in.
+fn record_boards(rig: &mut Rig) -> Arc<Mutex<Vec<Board>>> {
+    let boards: Arc<Mutex<Vec<Board>>> = Arc::default();
+    let into = Arc::clone(&boards);
+    rig.manager.hook = Some(Box::new(move |board: &Board| {
+        into.lock().unwrap().push(board.clone())
+    }));
+    boards
+}
+
+fn supervisor_of<'a>(rig: &'a Rig, id: &str) -> &'a Supervisor {
+    rig.manager
+        .entries
+        .iter()
+        .find(|e| e.saved.id == id)
+        .and_then(|e| e.supervisor.as_ref())
+        .expect("a supervisor")
+}
+
+fn moved(mut settings: Settings, at: usize, target: &str) -> Settings {
+    settings.instances[at].vault_path = target.into();
+    settings
+}
+
+fn never_on(rig: &Rig, id: &str, word: &str) -> bool {
+    rig.launches_of(id)
+        .iter()
+        .flatten()
+        .all(|arg| !arg.contains(word))
+}
+
+#[test]
+fn no_board_state_ever_has_a_new_target_without_its_hold() {
+    // F-01: every state a supervisor could see (the board after each write), through A -> B -> A
+    // and another target, with A running.
+    let mut rig = rig();
+    let boards = record_boards(&mut rig);
+    let baseline = two().instances[0].vault_path.clone();
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    rig.manager
+        .apply(&moved(two(), 0, r"D:\Elsewhere\b.sqlite3"));
+    rig.manager.apply(&two());
+    rig.manager.apply(&moved(two(), 0, r"E:\Third\c.sqlite3"));
+    rig.manager.load_failed("settings_invalid_json");
+    rig.manager.apply(&moved(two(), 0, r"F:\Fourth\d.sqlite3"));
+    let boards = boards.lock().unwrap();
+    assert!(boards.len() >= 6, "{}", boards.len());
+    for (n, board) in boards.iter().enumerate() {
+        for slot in board.slots.values() {
+            if slot.instance.id == A && !slot.retired && slot.hold.is_none() {
+                assert!(
+                    same_target(&slot.instance.vault_path, &baseline),
+                    "board {n}: a new target with no hold: {slot:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_start_prepared_before_a_target_change_is_never_let_run_after_it() {
+    // F-01: the supervisor has its launch spec and its process (suspended); the target change is
+    // accepted in that moment; the start must not go on.
+    let mut rig = rig();
+    rig.mode(A, Mode::Paused);
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.wait_entered(A);
+    rig.manager
+        .apply(&moved(two(), 0, r"D:\Elsewhere\b.sqlite3"));
+    rig.release();
+    rig.until("A not started", |m| {
+        matches!(state_of(m, A), ServerState::Stopped | ServerState::Error(_))
+    });
+    rig.settle(200);
+    assert_eq!(rig.resumed_of(A), 0, "the child never ran");
+    assert_eq!(rig.launches_of(A).len(), 1);
+    assert!(never_on(&rig, A, "Elsewhere"));
+    assert_eq!(status_of(&rig.manager, A).hold, Some(Hold::TargetChanged));
+    assert!(status_of(&rig.manager, A).snapshot.pid.is_none());
+}
+
+#[test]
+fn a_start_prepared_before_a_change_and_its_undoing_is_still_not_let_run() {
+    // A -> B -> A while a start is between its creation and its commit: the right to start was
+    // withdrawn in between, so that start does not go on (a new one may).
+    let mut rig = rig();
+    rig.mode(A, Mode::Paused);
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.wait_entered(A);
+    rig.manager
+        .apply(&moved(two(), 0, r"D:\Elsewhere\b.sqlite3"));
+    rig.manager.apply(&two());
+    rig.release();
+    rig.until("A stopped", |m| is(m, A, ServerState::Stopped));
+    rig.settle(150);
+    assert_eq!(rig.resumed_of(A), 0);
+    assert_eq!(status_of(&rig.manager, A).hold, None);
+    rig.mode(A, Mode::Serve);
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    assert_eq!(rig.resumed_of(A), 1);
+    assert!(never_on(&rig, A, "Elsewhere"));
+}
+
+#[test]
+fn a_target_change_while_a_restart_stops_the_old_server_starts_nothing() {
+    let mut rig = rig();
+    rig.mode(A, Mode::Hang);
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    rig.manager.restart(A).unwrap();
+    rig.until("the restart's stop", |m| is(m, A, ServerState::Stopping));
+    rig.manager
+        .apply(&moved(two(), 0, r"D:\Elsewhere\b.sqlite3"));
+    rig.until("A stopped", |m| is(m, A, ServerState::Stopped));
+    rig.settle(300);
+    assert_eq!(rig.launches_of(A).len(), 1, "the restart started nothing");
+    assert!(never_on(&rig, A, "Elsewhere"));
+}
+
+#[test]
+fn a_target_change_during_the_back_off_after_a_crash_starts_nothing() {
+    let mut rig = rig();
+    *rig.backoff.lock().unwrap() = Duration::from_millis(400);
+    rig.mode(A, Mode::Crash);
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A waits to be restarted", |m| {
+        matches!(
+            state_of(m, A),
+            ServerState::Error(ErrorKind::Crashed {
+                will_restart: true,
+                ..
+            })
+        )
+    });
+    rig.manager
+        .apply(&moved(two(), 0, r"D:\Elsewhere\b.sqlite3"));
+    rig.settle(700);
+    assert_eq!(rig.launches_of(A).len(), 1, "no restart after the change");
+    assert!(never_on(&rig, A, "Elsewhere"));
+}
+
+#[test]
+fn a_recovered_file_is_usable_only_together_with_every_change_it_brings() {
+    // F-02: from an unusable file to a valid one that moves A's target and removes B. The first
+    // board on which the file is usable again already has A held and B retired.
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    rig.manager.load_failed("settings_invalid_json");
+    let boards = record_boards(&mut rig);
+    let mut next = moved(two(), 0, r"D:\Elsewhere\b.sqlite3");
+    next.instances.truncate(1);
+    rig.manager.apply(&next);
+    let boards = boards.lock().unwrap();
+    let first_usable = boards
+        .iter()
+        .find(|b| b.unusable.is_none())
+        .expect("usable again");
+    let slot = |id: &str| {
+        first_usable
+            .slots
+            .values()
+            .find(|s| s.instance.id == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(slot(A).hold, Some(Hold::TargetChanged));
+    assert!(slot(A).instance.vault_path.contains("Elsewhere"));
+    assert!(slot(B).retired);
+    // Every board written while it was not yet usable still refused every start.
+    for board in boards.iter().take_while(|b| b.unusable.is_some()) {
+        assert!(board.slots.keys().all(|i| board.verdict(*i).is_err()));
+    }
+}
+
+#[test]
+fn a_start_prepared_while_the_file_was_valid_is_not_let_run_after_it_became_unusable() {
+    let mut rig = rig();
+    rig.mode(A, Mode::Paused);
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.wait_entered(A);
+    rig.manager.load_failed("settings_invalid_json");
+    // ...and recovered with a moved target, still before the commit.
+    rig.manager
+        .apply(&moved(two(), 0, r"D:\Elsewhere\b.sqlite3"));
+    rig.release();
+    rig.until("A not started", |m| {
+        matches!(state_of(m, A), ServerState::Stopped | ServerState::Error(_))
+    });
+    rig.settle(150);
+    assert_eq!(rig.resumed_of(A), 0);
+}
+
+#[test]
+fn a_retired_supervisors_slot_is_never_shared_with_the_new_one() {
+    // F-03: removed while it stops slowly, named again at once with the same target.
+    let mut rig = rig();
+    rig.mode(A, Mode::Hang);
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    let old = status_of(&rig.manager, A).incarnation;
+    rig.manager
+        .apply(&settings(vec![instance(B, "Work", 8766)]));
+    rig.manager.apply(&two());
+    let new = status_of(&rig.manager, A).incarnation;
+    assert_ne!(old, new);
+    // The old supervisor's source refuses for good, whatever the new one's slot says.
+    let mut old_source = BoardSource {
+        board: Arc::clone(&rig.manager.board),
+        incarnation: old,
+        prepared: None,
+    };
+    assert!(matches!(
+        old_source.prepare(),
+        Err(Discard::Refused(ErrorKind::Held(code))) if code == "instance_removed"
+    ));
+    let board = lock(&rig.manager.board);
+    assert!(board.slots[&old].retired);
+    let fresh = &board.slots[&new];
+    assert!(!fresh.retired);
+    assert!(fresh.applied.is_none(), "nothing carried over");
+    assert_eq!(fresh.predecessors.len(), 1);
+}
+
+#[test]
+fn an_instance_named_again_starts_nothing_until_its_old_supervisor_has_ended() {
+    let mut rig = rig();
+    rig.mode(A, Mode::Hang); // its stop takes the stop timeout and a termination
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    rig.manager
+        .apply(&settings(vec![instance(B, "Work", 8766)]));
+    let mut again = two();
+    again.instances[0].listen_port = 9100; // named again with another port
+    rig.manager.apply(&again);
+    rig.mode(A, Mode::Serve);
+    assert_eq!(status_of(&rig.manager, A).previous, Previous::Stopping);
+    assert_eq!(rig.manager.start(A), Err(Refusal::PreviousNotEnded));
+    assert!(!rig.manager.start_all().contains(&A.to_owned()));
+    // A Start that reaches the new supervisor anyway is refused by its source.
+    supervisor_of(&rig, A).send(Command::Start);
+    rig.until("refused", |m| {
+        is(m, A, ServerState::Error(ErrorKind::PreviousNotEnded))
+    });
+    assert_eq!(rig.launches_of(A).len(), 1, "only the old one's");
+    // Once the old one has ended with its child, the new one starts normally.
+    rig.until("the old one ended", |m| {
+        status_of(m, A).previous == Previous::Ended
+    });
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    assert_eq!(status_of(&rig.manager, A).snapshot.port, Some(9100));
+    assert_eq!(rig.resumed_of(A), 2);
+}
+
+#[test]
+fn an_instance_named_again_during_its_restart_never_runs_twice() {
+    let mut rig = rig();
+    rig.mode(A, Mode::Hang);
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    rig.manager.restart(A).unwrap();
+    rig.until("the restart's stop", |m| is(m, A, ServerState::Stopping));
+    rig.manager
+        .apply(&settings(vec![instance(B, "Work", 8766)]));
+    rig.manager.apply(&two());
+    rig.mode(A, Mode::Serve);
+    rig.until("the old one ended", |m| {
+        status_of(m, A).previous == Previous::Ended
+    });
+    rig.settle(100);
+    assert_eq!(
+        rig.launches_of(A).len(),
+        1,
+        "the old restart started nothing"
+    );
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    assert_eq!(rig.resumed_of(A), 2);
+}
+
+#[test]
+fn removing_and_naming_again_repeatedly_leaves_one_supervisor_that_may_start() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    let only_b = settings(vec![instance(B, "Work", 8766)]);
+    for _ in 0..3 {
+        rig.manager.apply(&only_b);
+        rig.manager.apply(&two());
+    }
+    rig.until("every old one ended", |m| {
+        status_of(m, A).previous == Previous::Ended
+    });
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    rig.settle(100);
+    assert_eq!(rig.resumed_of(A), 2, "the first and the last only");
+    let supervisors = rig
+        .trackers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(id, ..)| id == A)
+        .count();
+    assert_eq!(supervisors, 4, "one per form of the instance");
+}
+
+#[test]
+fn an_old_server_whose_end_is_not_confirmed_keeps_the_new_one_from_starting() {
+    let mut rig = rig();
+    rig.mode(A, Mode::Unkillable);
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    rig.manager
+        .apply(&settings(vec![instance(B, "Work", 8766)]));
+    rig.manager.apply(&two());
+    rig.until("the old one gave up", |m| {
+        status_of(m, A).previous == Previous::Unconfirmed
+    });
+    assert_eq!(rig.manager.start(A), Err(Refusal::PreviousNotEnded));
+    rig.settle(100);
+    assert_eq!(rig.launches_of(A).len(), 1);
+}
+
+#[test]
+fn the_quit_also_ends_the_supervisors_of_removed_instances() {
+    let mut rig = rig();
+    rig.mode(A, Mode::Hang);
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    rig.manager
+        .apply(&settings(vec![instance(B, "Work", 8766)]));
+    let old = rig
+        .trackers
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, ..)| id == A)
+        .map(|(.., tracker)| Arc::clone(tracker))
+        .unwrap();
+    assert!(!old.settled(), "still stopping");
+    let supervisors = rig.manager.begin_quit();
+    assert_eq!(supervisors.len(), 2, "B's and the retiring one of A");
+    assert!(finish_all(
+        supervisors,
+        Instant::now() + Duration::from_secs(5)
+    ));
+    assert!(old.settled());
+}
+
+// ---- F-06, F-09: hosts, restarts, stops, reports ----
+
+#[test]
+fn changed_host_names_are_told_apart_and_only_while_the_old_ones_are_in_effect() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    // A name only: a restart is needed, but no Host warning.
+    let mut renamed = two();
+    renamed.instances[0].name = "Personal 2".into();
+    rig.manager.apply(&renamed);
+    let a = status_of(&rig.manager, A);
+    assert!(a.restart_needed && !a.hosts_changed);
+    // Another Host name: the warning.
+    let mut hosts = two();
+    hosts.instances[0].allow_hosts = vec!["a.example:443".into()];
+    rig.manager.apply(&hosts);
+    let a = status_of(&rig.manager, A);
+    assert!(a.restart_needed && a.hosts_changed);
+    // A restart that fails is not taken as applied: refused by the server, nothing runs and
+    // nothing claims the old permissions are in effect.
+    rig.mode(A, Mode::Refuse);
+    rig.manager.restart(A).unwrap();
+    rig.until("A refused", |m| {
+        matches!(
+            state_of(m, A),
+            ServerState::Error(ErrorKind::VaultRefused(_))
+        )
+    });
+    let a = status_of(&rig.manager, A);
+    assert!(!a.hosts_changed && !a.restart_needed, "not running: {a:?}");
+    // A restart that succeeds applies them: no warning.
+    rig.mode(A, Mode::Serve);
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    assert!(!status_of(&rig.manager, A).hosts_changed);
+    // Stopped: nothing is in effect, no warning.
+    rig.manager.apply(&two());
+    assert!(status_of(&rig.manager, A).hosts_changed);
+    rig.manager.stop(A).unwrap();
+    rig.until("A stopped", |m| is(m, A, ServerState::Stopped));
+    assert!(!status_of(&rig.manager, A).hosts_changed);
+}
+
+#[test]
+fn a_restart_of_an_instance_that_does_not_run_is_refused_when_it_arrives() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    assert_eq!(rig.manager.restart(A), Err(Refusal::NotRunning));
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    rig.manager.stop(A).unwrap();
+    rig.until("A stopped", |m| is(m, A, ServerState::Stopped));
+    assert_eq!(rig.manager.restart(A), Err(Refusal::NotRunning));
+    rig.settle(100);
+    assert_eq!(rig.launches_of(A).len(), 1);
+}
+
+#[test]
+fn stop_cancels_a_pending_restart_and_stop_all_keeps_errors_shown() {
+    let mut rig = rig();
+    *rig.backoff.lock().unwrap() = Duration::from_millis(400);
+    rig.mode(A, Mode::Crash);
+    rig.mode(C, Mode::Refuse);
+    let mut three = two();
+    three.instances.push(instance(C, "Third", 8767));
+    rig.manager.apply(&three);
+    rig.manager.start(A).unwrap();
+    rig.manager.start(C).unwrap();
+    rig.until("A pending, C refused", |m| {
+        matches!(
+            state_of(m, A),
+            ServerState::Error(ErrorKind::Crashed {
+                will_restart: true,
+                ..
+            })
+        ) && matches!(
+            state_of(m, C),
+            ServerState::Error(ErrorKind::VaultRefused(_))
+        )
+    });
+    assert!(rig.manager.can_stop_all());
+    rig.manager.stop_all();
+    rig.until("A no longer pending", |m| {
+        state_of(m, A)
+            == ServerState::Error(ErrorKind::Crashed {
+                exit: Some(101),
+                will_restart: false,
+            })
+    });
+    rig.settle(600);
+    assert_eq!(rig.launches_of(A).len(), 1, "the restart was cancelled");
+    assert!(
+        matches!(
+            state_of(&rig.manager, C),
+            ServerState::Error(ErrorKind::VaultRefused(_))
+        ),
+        "Stop All did not wipe the refusal"
+    );
+    // The instance's own Stop acknowledges.
+    rig.manager.stop(C).unwrap();
+    rig.until("C acknowledged", |m| is(m, C, ServerState::Stopped));
+}
+
+#[test]
+fn a_repeated_report_is_taken_once() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    let incarnation = status_of(&rig.manager, A).incarnation;
+    let mut report = Snapshot::initial();
+    report.seq = 5;
+    report.state = ServerState::Starting;
+    assert!(rig.manager.on_snapshot(A, incarnation, report.clone()));
+    assert!(!rig.manager.on_snapshot(A, incarnation, report.clone()));
+    report.seq = 4;
+    assert!(!rig.manager.on_snapshot(A, incarnation, report));
+}
+
+#[test]
+fn host_names_are_compared_as_a_set_without_regard_to_case_or_order() {
+    let mut a = instance(A, "Personal", 8765);
+    let mut b = a.clone();
+    a.allow_hosts = vec!["A.example:443".into(), "b.example:443".into()];
+    b.allow_hosts = vec!["b.example:443".into(), "a.EXAMPLE:443".into()];
+    assert!(!hosts_differ(&a, &b));
+    assert!(!server_fields_differ(&a, &b));
+    b.allow_hosts.pop();
+    assert!(hosts_differ(&a, &b));
+}
+
+// ---- Review round 2 ----
+
+#[test]
+fn a_restart_is_offered_for_a_running_server_only_not_one_still_starting() {
+    let mut rig = rig();
+    rig.mode(A, Mode::Paused);
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.wait_entered(A);
+    rig.until("A starting", |m| is(m, A, ServerState::Starting));
+    assert_eq!(rig.manager.restart(A), Err(Refusal::NotRunning));
+    rig.release();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    rig.manager.restart(A).unwrap();
+}
+
+#[test]
+fn a_supervisor_that_panicked_owning_its_server_is_shown_unconfirmed_and_blocks_its_successor() {
+    // NEW-3: its thread dies while its child runs: the child's end is not confirmed, for good.
+    let mut rig = rig();
+    rig.mode(A, Mode::Panic);
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    let tracker = rig
+        .trackers
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, ..)| id == A)
+        .map(|(.., tracker)| Arc::clone(tracker))
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !tracker.lost_a_child() {
+        assert!(Instant::now() < until, "the panic was recorded");
+        thread::sleep(Duration::from_millis(5));
+    }
+    rig.manager
+        .apply(&settings(vec![instance(B, "Work", 8766)]));
+    rig.manager.apply(&two());
+    rig.mode(A, Mode::Serve);
+    assert_eq!(status_of(&rig.manager, A).previous, Previous::Unconfirmed);
+    assert_eq!(rig.manager.start(A), Err(Refusal::PreviousNotEnded));
+    // And the quit is not clean.
+    let supervisors = rig.manager.begin_quit();
+    assert!(!finish_all(
+        supervisors,
+        Instant::now() + Duration::from_secs(5)
+    ));
+}
+
+#[test]
+fn a_quit_whose_server_end_is_not_confirmed_is_not_clean() {
+    // NEW-2: the thread ends, the child's exit is never seen.
+    let mut rig = rig();
+    rig.mode(A, Mode::Unkillable);
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    let supervisors = rig.manager.begin_quit();
+    let ends = finish_each(supervisors, Instant::now() + Duration::from_secs(5));
+    assert!(ends.contains(&Finish::ChildUnconfirmed), "{ends:?}");
+    assert!(ends.contains(&Finish::Clean), "B's: {ends:?}");
+}

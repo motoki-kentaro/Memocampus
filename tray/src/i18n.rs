@@ -70,15 +70,12 @@ macro_rules! catalog {
 }
 
 catalog! {
-    // The menu: its title, the operations and the items that only inform.
+    // The menu: its title, the tray's own operations and the items that only inform.
     Title { ja: "Memocampus MCP Server", en: "Memocampus MCP Server" }
-    StartServer { ja: "サーバ起動", en: "Start server" }
-    StartServerRetry { ja: "サーバ起動（再試行）", en: "Start server (retry)" }
-    StopServer { ja: "サーバ停止", en: "Stop server" }
-    RestartServer { ja: "サーバ再起動", en: "Restart server" }
+    StartAll { ja: "すべて起動", en: "Start all" }
+    StopAll { ja: "すべて停止", en: "Stop all" }
     StartWithWindows { ja: "Windowsログオン時に起動", en: "Start with Windows" }
     RepairAutostart { ja: "自動起動の登録を現在の場所へ更新", en: "Update startup entry to this location" }
-    StartServerAutomatically { ja: "MCPサーバを自動起動", en: "Start MCP server automatically" }
     OpenSettings { ja: "設定ファイルを開く", en: "Open configuration file" }
     ReloadSettings { ja: "設定を再読み込み", en: "Reload configuration" }
     OpenLogs { ja: "ログフォルダを開く", en: "Open log folder" }
@@ -86,19 +83,74 @@ catalog! {
 
     // Before the first state is known (replaced at once by the first view).
     StatusChecking { ja: "状態: 確認中…", en: "Status: Checking…" }
-    AddressChecking { ja: "待受予定: 127.0.0.1", en: "Will listen on 127.0.0.1" }
-    VaultChecking { ja: "Vault公開: 未確認", en: "Vault access: Not confirmed" }
     AutostartChecking { ja: "自動起動: 確認中…", en: "Startup: Checking…" }
     SettingsChecking { ja: "設定: 確認中…", en: "Configuration: Checking…" }
 
-    // The server's state: `StatusLine` carries one of the words below.
+    // All instances together (Issue #105, Slice 2B).
+    NoInstances {
+        ja: "MCPインスタンス: 未設定（設定ファイルで追加します）",
+        en: "MCP instances: none (add them in the configuration file)",
+    }
+    Summary { ja: "稼働中 {running} / 設定済み {configured}", en: "{running} running / {configured} configured" }
+    SummaryWithErrors {
+        ja: "稼働中 {running} / 設定済み {configured}（要確認 {errors}）",
+        en: "{running} running / {configured} configured ({errors} need attention)",
+    }
+
+    // One instance's submenu. `{name}` is the instance's name from the settings, shown as it is.
+    InstanceLabel { ja: "{name} — {state}", en: "{name} — {state}" }
+    InstanceIdLine { ja: "インスタンスID: {id}", en: "Instance ID: {id}" }
+    InstanceStart { ja: "サーバ起動", en: "Start server" }
+    InstanceStartRetry { ja: "サーバ起動（再試行）", en: "Start server (retry)" }
+    InstanceStop { ja: "サーバ停止", en: "Stop server" }
+    InstanceRestart { ja: "サーバ再起動", en: "Restart server" }
+    // The instance's `server_autostart`, shown as a check mark (changed in the settings file).
+    StartServerAutomatically { ja: "MCPサーバを自動起動", en: "Start MCP server automatically" }
+    CopyEndpointRunning {
+        ja: "エンドポイントをコピー（実行中: {endpoint}）",
+        en: "Copy endpoint (running: {endpoint})",
+    }
+    CopyEndpointSaved {
+        ja: "エンドポイントをコピー（設定: {endpoint}）",
+        en: "Copy endpoint (configured: {endpoint})",
+    }
+    CopyInstanceId { ja: "インスタンスIDをコピー", en: "Copy instance ID" }
+    CopyTokenFile { ja: "トークンファイルの場所をコピー", en: "Copy token file location" }
+    NoteInForce { ja: "設定: 反映済み", en: "Configuration: applied" }
+    NoteRestartNeeded {
+        ja: "設定: 変更あり（再起動で反映）",
+        en: "Configuration: changed (restart to apply)",
+    }
+    NoteTargetChanged {
+        ja: "Target変更: 承認管理での確定が必要です（旧Targetの公開承認は失効していません）",
+        en: "Target changed: confirm it in approval management (the previous target's approval is not revoked)",
+    }
+    NoteRemoved {
+        ja: "設定から削除: 公開承認とトークンは撤回されていません",
+        en: "Removed from the configuration: its approval and token are not revoked",
+    }
+    NoteHostsChanged {
+        ja: "許可Hostに変更があります。再起動するまで以前の許可設定が有効です。",
+        en: "Allowed hosts have changed. Previous permissions remain effective until restart.",
+    }
+    NotePreviousStopping {
+        ja: "削除前のサーバを停止中です（停止を確認するまで起動しません）",
+        en: "The server of its earlier entry is still stopping (nothing starts until it has)",
+    }
+    NotePreviousUnconfirmed {
+        ja: "削除前のサーバの終了を確認できません（トレイを再起動するまで起動しません）",
+        en: "The end of its earlier entry's server could not be confirmed (nothing starts until the tray restarts)",
+    }
+
+    // A server's state: `StatusLine` carries one of the words below.
     StatusLine { ja: "状態: {state}", en: "Status: {state}" }
     StateStopped { ja: "停止中", en: "Stopped" }
     StateStarting { ja: "起動中…", en: "Starting…" }
     StateRunning { ja: "稼働中", en: "Running" }
     StateStopping { ja: "停止処理中…", en: "Stopping…" }
     StateError { ja: "エラー（{error}）", en: "Error ({error})" }
-    StateQuitting { ja: "終了処理中…", en: "Quitting…" }
+    StateHeld { ja: "要確認（Target変更）", en: "Needs attention (target changed)" }
+    StateRemoved { ja: "削除済み", en: "Removed" }
 
     // Why the server is in error.
     ErrorSettingsInvalid { ja: "設定ファイルが不正です", en: "configuration file is invalid" }
@@ -112,12 +164,18 @@ catalog! {
     ErrorCrashedRestarting { ja: "異常終了しました（再起動を試みます）", en: "stopped unexpectedly (restarting)" }
     ErrorCrashed { ja: "異常終了しました", en: "stopped unexpectedly" }
     ErrorCrashLoop { ja: "異常終了を繰り返したため停止しました", en: "stopped after repeated crashes" }
+    ErrorHeld { ja: "承認管理での確定が必要です", en: "needs confirmation in approval management" }
+    ErrorPreviousNotEnded {
+        ja: "削除前のサーバの終了を確認できていません",
+        en: "the server of its earlier entry has not been seen to end",
+    }
 
     // The address line: the reported address while running, the configured port otherwise.
     AddressRunning { ja: "127.0.0.1:{port}", en: "127.0.0.1:{port}" }
     AddressPlanned { ja: "待受予定: 127.0.0.1:{port}", en: "Will listen on 127.0.0.1:{port}" }
 
     // The vault line. `{code}` is the server's refusal code, shown as it is.
+    VaultNotChecked { ja: "Vault公開: 未確認", en: "Vault access: Not confirmed" }
     VaultUnknown {
         ja: "Vault公開: 未確認（稼働中でも公開可否は示しません）",
         en: "Vault access: Not confirmed (Running does not mean the vault is available)",
@@ -144,12 +202,19 @@ catalog! {
     AutostartUnreadable { ja: "自動起動: レジストリを読めません", en: "Startup: Cannot read the registry" }
 
     // The settings line, or the last operation that failed.
-    SettingsInForce { ja: "設定: 反映済み", en: "Configuration: Applied" }
-    SettingsRestartNeeded {
-        ja: "設定: 変更あり（サーバ再起動で反映）",
-        en: "Configuration: Changed (restart the server to apply)",
+    SettingsInForce { ja: "設定ファイル: 読み込み済み", en: "Configuration file: Loaded" }
+    SettingsInvalid {
+        ja: "設定ファイル: 不正（以前の設定を表示中。起動・再起動はできません）",
+        en: "Configuration file: Invalid (showing the previous settings; nothing can be started)",
     }
-    SettingsInvalid { ja: "設定: 不正（以前の設定を使用中）", en: "Configuration: Invalid (previous settings in use)" }
+    SettingsInvalidNothing {
+        ja: "設定ファイル: 不正（MCPは起動しません）",
+        en: "Configuration file: Invalid (no MCP server is started)",
+    }
+    SettingsLegacy {
+        ja: "設定ファイル: 旧形式（version 1）です。version 2への更新が必要です（MCPは起動しません）",
+        en: "Configuration file: old format (version 1); update it to version 2 (no MCP server is started)",
+    }
     LastOperationFailed { ja: "直前の操作に失敗: {error}", en: "Last action failed: {error}" }
 
     // What the last operation failed with (`controller::OpError`).
@@ -175,15 +240,14 @@ catalog! {
         ja: "ログオン時の自動起動を変更できませんでした（レジストリ）",
         en: "could not change startup (registry)",
     }
-    OpSettingsSaveFailed { ja: "設定ファイルを保存できませんでした", en: "could not save the configuration file" }
     OpAutostartRepairFailed { ja: "自動起動の登録を更新できませんでした", en: "could not update the startup entry" }
     OpSettingsOpenFailed { ja: "設定ファイルを開けませんでした", en: "could not open the configuration file" }
     OpLogsMissing { ja: "ログフォルダがまだありません", en: "the log folder does not exist yet" }
     OpLogsOpenFailed { ja: "ログフォルダを開けませんでした", en: "could not open the log folder" }
+    OpCopyFailed { ja: "クリップボードにコピーできませんでした", en: "could not copy to the clipboard" }
 
-    // The tooltip. `{state}` is one of the state words above.
+    // The tooltip. `{state}` is the summary of all instances, or why nothing can run.
     Tooltip { ja: "Memocampus MCP: {state}", en: "Memocampus MCP: {state}" }
-    TooltipRunning { ja: "Memocampus MCP: {state} {address}", en: "Memocampus MCP: {state} {address}" }
     TooltipQuitting { ja: "Memocampus MCP: 終了処理中", en: "Memocampus MCP: Quitting" }
 }
 
@@ -251,12 +315,12 @@ mod tests {
     }
 
     /// The texts that are the same in both languages on purpose: a product name, an address, and
-    /// the tooltip frames whose words are filled in from translated keys.
+    /// the frames whose words are filled in from translated keys or from the user's own settings.
     const SAME_IN_BOTH: [Key; 4] = [
         Key::Title,
         Key::AddressRunning,
         Key::Tooltip,
-        Key::TooltipRunning,
+        Key::InstanceLabel,
     ];
 
     #[test]
@@ -344,14 +408,15 @@ mod tests {
             ),
             "Vault公開: 拒否（vault_publication_pending）"
         );
-        // A value that looks like a placeholder is not filled again.
+        // A value that looks like a placeholder is not filled again (an instance's name is the
+        // user's text).
         assert_eq!(
             fill(
                 Lang::En,
-                Key::TooltipRunning,
-                &[("state", "{address}"), ("address", "127.0.0.1:1")]
+                Key::InstanceLabel,
+                &[("name", "{state}"), ("state", "Running")]
             ),
-            "Memocampus MCP: {address} 127.0.0.1:1"
+            "{state} — Running"
         );
     }
 

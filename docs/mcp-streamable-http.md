@@ -25,6 +25,17 @@ Markers: **[verified]** by an automated test or a measured run, **[code]** read 
 > that is not a direct re-approval of the instance's current vault; a direct re-approval keeps it. `--vault` must be a
 > drive path (`C:\…` or `\\?\C:\…`): a network, device or volume path is refused (`vault_not_local`) before any file
 > system call.
+>
+> **Slice 2B (the tray).** `tray-settings.json` version 2 lists the instances the tray manages, each with its permanent
+> `id` (UUID v4), `name`, optional `description`, `vault_path` (a local drive path), `listen_port` (one per instance),
+> `allow_hosts` and `server_autostart`; the top level holds `version` (2), the tray's own logon start `autostart`, and
+> `instances` (at most 32). It holds no approval and no token. A version 1 file is refused (`settings_v1_needs_update`)
+> and never rewritten; nothing starts until it is replaced by a version 2 file. The tray starts each instance with
+> `--instance --vault --name [--description] --transport streamable-http --listen 127.0.0.1:<port> [--allow-host …]` and
+> one supervisor per instance; it approves nothing: an instance without an approval for its target is refused by the
+> server. Editing an instance's target in the file stops the tray's server of that instance and holds it (no start) for
+> the rest of the tray session; removing an instance stops its server and lists it as removed. Neither revokes the
+> approval or the token: that is the Native Host's (Slice 2C). Approving a new target still needs the Native Host.
 
 ## 1. Architecture
 

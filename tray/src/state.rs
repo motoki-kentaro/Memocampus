@@ -32,6 +32,13 @@ pub enum ErrorKind {
     },
     /// Too many crashes in a short time; the tray stopped trying.
     CrashLoop,
+    /// The instance may not be started until its change is settled (Issue #105, Slice 2B): its
+    /// target changed in the settings, or it was removed from them. A fixed code.
+    Held(String),
+    /// The instance was removed and named again while the supervisor of its earlier form was still
+    /// stopping its server (or could not confirm that its server ended): nothing is started until
+    /// it has, so the two never run side by side (Issue #105, Slice 2B).
+    PreviousNotEnded,
 }
 
 impl ErrorKind {
@@ -49,6 +56,8 @@ impl ErrorKind {
             Self::StartTimeout => "start_timeout".into(),
             Self::Crashed { .. } => "crashed".into(),
             Self::CrashLoop => "crash_loop".into(),
+            Self::Held(code) => code.clone(),
+            Self::PreviousNotEnded => "instance_previous_not_ended".into(),
         }
     }
 }

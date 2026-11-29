@@ -24,10 +24,9 @@ use std::time::{Duration, Instant};
 /// operations are a registry value and a small file. Passing it is reported as not clean.
 pub const CONTROLLER_WAIT: Duration = Duration::from_secs(30);
 
-/// An operation for the operations thread: a click, or the UI's own request to read the file again.
+/// An operation for the operations thread: a click on one of the tray's own items.
 pub enum Op {
     Act(Action),
-    Resync,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +53,6 @@ pub fn serve(
         for op in ops {
             match op {
                 Op::Act(action) => controller.perform(action),
-                Op::Resync => controller.resync(),
             }
             publish(controller.state());
         }
@@ -105,16 +103,17 @@ impl QuitReport {
     }
 }
 
-/// Stops the supervisor and waits (at most `wait`, counted from the start) for the operations
-/// thread to report. The two proceed independently: the supervisor's stop never waits for the
-/// controller and the controller never waits for the supervisor, so they cannot deadlock.
+/// Stops the supervisors (`stop_supervisors` says whether every one ended in time) and waits (at
+/// most `wait`, counted from the start) for the operations thread to report. The two proceed
+/// independently: the supervisors' stop never waits for the controller and the controller never
+/// waits for the supervisors, so they cannot deadlock.
 pub fn await_quit(
-    stop_supervisor: impl FnOnce(),
+    stop_supervisors: impl FnOnce() -> bool,
     done: &Receiver<ControllerExit>,
     wait: Duration,
 ) -> QuitReport {
     let deadline = Instant::now() + wait;
-    let supervisor_stopped = catch_unwind(AssertUnwindSafe(stop_supervisor)).is_ok();
+    let supervisor_stopped = catch_unwind(AssertUnwindSafe(stop_supervisors)).unwrap_or(false);
     let left = deadline.saturating_duration_since(Instant::now());
     let controller = match done.recv_timeout(left) {
         Ok(ControllerExit::Completed) => ControllerEnd::Completed,
@@ -132,7 +131,7 @@ pub fn await_quit(
 mod tests {
     use super::*;
     use crate::autostart::RunRegistry;
-    use crate::controller::{OpError, Opener, SharedApplied};
+    use crate::controller::{OpError, Opener};
     use crate::settings::{self, Settings};
     use std::fs;
     use std::io;
@@ -251,13 +250,11 @@ mod tests {
             },
         )
         .unwrap();
-        let applied: SharedApplied = Arc::default();
         let controller = Controller::new(
             dir.clone(),
             exe(),
             Box::new(registry.clone()),
             Box::new(NoOpen),
-            applied,
         );
         (Dir(dir), controller)
     }
@@ -302,7 +299,7 @@ mod tests {
     /// Runs `await_quit` the way the quit thread does and gives back a handle for the result.
     fn quit_in_background(
         done: Receiver<ControllerExit>,
-        stop: impl FnOnce() + Send + 'static,
+        stop: impl FnOnce() -> bool + Send + 'static,
         wait: Duration,
     ) -> std::thread::JoinHandle<QuitReport> {
         std::thread::spawn(move || await_quit(stop, &done, wait))
@@ -335,7 +332,7 @@ mod tests {
         );
         // Quit: the queue is closed, no new operation can be sent.
         drop(run.tx.take());
-        let quit = quit_in_background(run.done, || {}, Duration::from_secs(20));
+        let quit = quit_in_background(run.done, || true, Duration::from_secs(20));
         assert!(
             pending(&quit, 300),
             "QuitDone must not happen while the change is half done"
@@ -370,7 +367,7 @@ mod tests {
         registry.reached.wait();
         fs::write(settings::path(&dir.0), "{\"version\":2}").unwrap();
         drop(run.tx.take());
-        let quit = quit_in_background(run.done, || {}, Duration::from_secs(20));
+        let quit = quit_in_background(run.done, || true, Duration::from_secs(20));
         assert!(
             pending(&quit, 300),
             "not done while the rollback is pending"
@@ -405,7 +402,7 @@ mod tests {
         registry.reached.wait();
         fs::write(settings::path(&dir.0), "{\"version\":2}").unwrap();
         drop(run.tx.take());
-        let quit = quit_in_background(run.done, || {}, Duration::from_secs(20));
+        let quit = quit_in_background(run.done, || true, Duration::from_secs(20));
         latch.open();
         let report = quit.join().unwrap();
         assert!(report.is_clean(), "the thread ended normally: {report:?}");
@@ -425,19 +422,20 @@ mod tests {
         let (dir, controller) = rig("closed", &registry);
         let mut run = start(controller, None);
         let tx = run.tx.take().unwrap();
-        tx.send(Op::Act(Action::ToggleServerAutostart)).unwrap();
-        tx.send(Op::Act(Action::ToggleServerAutostart)).unwrap();
+        tx.send(Op::Act(Action::ToggleAutostart)).unwrap();
+        tx.send(Op::Act(Action::ToggleAutostart)).unwrap();
         drop(tx); // the quit began
-        let report = await_quit(|| {}, &run.done, Duration::from_secs(20));
+        let report = await_quit(|| true, &run.done, Duration::from_secs(20));
         assert!(report.is_clean());
         run.thread.join().unwrap();
         // Both toggles ran (back to where it started), in order, to their end.
-        assert!(settings::load(&dir.0).unwrap().server_autostart);
+        assert!(!settings::load(&dir.0).unwrap().autostart);
+        assert!(registry.value.lock().unwrap().is_none());
         assert!(run.published.lock().unwrap().len() >= 3);
         // A sender that outlived the quit finds nobody listening: nothing new is accepted.
         let (late, gone) = mpsc::channel::<Op>();
         drop(gone);
-        assert!(late.send(Op::Resync).is_err());
+        assert!(late.send(Op::Act(Action::Reload)).is_err());
     }
 
     #[test]
@@ -446,7 +444,7 @@ mod tests {
         let (_dir, controller) = rig("panic", &registry);
         let mut run = start(controller, Some(1)); // the first publish panics
         drop(run.tx.take());
-        let report = await_quit(|| {}, &run.done, Duration::from_secs(20));
+        let report = await_quit(|| true, &run.done, Duration::from_secs(20));
         assert_eq!(report.controller, ControllerEnd::Panicked);
         assert!(!report.is_clean());
         assert!(report.describe().contains("controller=panicked"));
@@ -467,7 +465,7 @@ mod tests {
             .unwrap();
         registry.reached.wait();
         drop(run.tx.take());
-        let report = await_quit(|| {}, &run.done, Duration::from_millis(100));
+        let report = await_quit(|| true, &run.done, Duration::from_millis(100));
         assert_eq!(report.controller, ControllerEnd::TimedOut);
         assert!(!report.is_clean());
         latch.open(); // let the thread end
@@ -478,7 +476,7 @@ mod tests {
     fn a_controller_thread_that_never_reported_is_lost_not_done() {
         let (done_tx, done) = mpsc::channel::<ControllerExit>();
         drop(done_tx);
-        let report = await_quit(|| {}, &done, Duration::from_secs(1));
+        let report = await_quit(|| true, &done, Duration::from_secs(1));
         assert_eq!(report.controller, ControllerEnd::Lost);
         assert!(!report.is_clean());
     }
@@ -489,6 +487,11 @@ mod tests {
         done_tx.send(ControllerExit::Completed).unwrap();
         let report = await_quit(|| panic!("supervisor"), &done, Duration::from_secs(1));
         assert!(!report.supervisor_stopped);
+        // And one that ran out of time is not stopped either.
+        let (done_tx, done) = mpsc::channel();
+        done_tx.send(ControllerExit::Completed).unwrap();
+        let report = await_quit(|| false, &done, Duration::from_secs(1));
+        assert!(!report.supervisor_stopped && !report.is_clean());
         assert_eq!(report.controller, ControllerEnd::Completed);
         assert!(!report.is_clean());
     }
@@ -504,7 +507,10 @@ mod tests {
             });
             let started = Instant::now();
             let report = await_quit(
-                move || std::thread::sleep(Duration::from_millis(stop_ms)),
+                move || {
+                    std::thread::sleep(Duration::from_millis(stop_ms));
+                    true
+                },
                 &done,
                 Duration::from_secs(10),
             );

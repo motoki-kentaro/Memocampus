@@ -1,33 +1,65 @@
-//! The tray icon, its menu and the Win32 message loop (Issue #67, Slice 2).
+//! The tray icon, its menu and the Win32 message loop (Issue #67, Slice 2; Issue #105, Slice 2B).
 //!
-//! Threads (the supervisor of Slice 1 is reused as it is):
-//! - the UI thread (this one) owns the hidden window, the `TrayIcon`, the menu and the message loop,
-//!   and does nothing that can block: it applies a `View` and forwards clicks;
-//! - the supervisor thread starts, stops and watches the server (Slice 1);
+//! Threads:
+//! - the UI thread (this one) owns the hidden window, the `TrayIcon`, the menu, the message loop and
+//!   the instance manager (`manager`). It does nothing that can block: it applies a `View`, sends a
+//!   command to a supervisor (a channel message) and copies a line of text to the clipboard;
+//! - one supervisor thread per MCP instance starts, stops and watches that instance's server
+//!   (Slice 1, reused as it is); a slow stop or a back-off holds up only its own instance;
 //! - an operations thread does the file and registry work (`controller`);
-//! - a short-lived thread performs the quit's waiting (`quit`): the supervisor's blocking shutdown
-//!   and the end of whatever the operations thread had already accepted. The UI thread never joins
-//!   or waits for either.
+//! - a short-lived thread performs the quit's waiting (`quit`): every supervisor's stop, side by
+//!   side and bounded, and the end of whatever the operations thread had already accepted. The UI
+//!   thread never joins or waits for either.
 //!
 //! Everything reaches the UI thread as a `Msg` through a channel plus one `PostMessageW` to the
 //! hidden window. The window (not the thread) is the target on purpose: a thread message posted
 //! while a menu is open is lost in the menu's modal loop, a window message is not. A menu click
-//! changes nothing on screen by itself: the new state is drawn when the supervisor reports it.
+//! changes nothing on screen by itself: the new state is drawn when a supervisor reports it.
 //!
-//! No console appears at any point: this is a GUI-subsystem program, the server is started with
+//! The menu is rebuilt only when the instances change (added, removed, renamed, reordered); its
+//! items are otherwise updated in place. Each build has a number carried by its instance items' ids,
+//! so a click on an item of an earlier build is ignored, as is one for an instance that is gone.
+//!
+//! The menu's lifetime (review round 1, F-08). `tray-icon` shows the menu with `TrackPopupMenu`
+//! owned by the icon's own window, on this thread: a modal loop that keeps dispatching this
+//! thread's messages, ours included, while the menu is open. Windows sends that owner
+//! `WM_ENTERMENULOOP` and `WM_EXITMENULOOP` around the loop; the tray subclasses the icon's window
+//! (`SetWindowSubclass`, beside `muda`'s own subclass) to see them. While a menu is open:
+//! - the menu is never rebuilt (that would destroy the handles the loop uses): a rebuild that is
+//!   due is deferred, and done once after the loop ended, for the latest state only. The items of
+//!   the open menu are still updated in place, and every click is checked against the manager's
+//!   state when it arrives, never against what the menu showed;
+//! - the quit closes the menu (`EndMenu`) before the icon goes.
+//!
+//! The deferred work runs two posted messages after the loop ended, behind the click command the
+//! loop may have posted, so a click on the menu that is being replaced still finds it. The menu it
+//! replaces is kept until the next rebuild (never one at a time when a menu is open), then
+//! dropped: one at most.
+//!
+//! Quitting, in order: no operation is accepted (the wake gate refuses clicks; the operations queue
+//! is closed); every supervisor is asked to stop its server and end, all at once; a helper thread
+//! waits for them together (until `SUPERVISORS_WAIT` at most) and for the operations thread; their
+//! reports keep arriving and are shown meanwhile; then the gate closes (nothing can post any more),
+//! the icon goes and the window is destroyed. Whatever might still run when the process ends is
+//! ended by its job object.
+//!
+//! No console appears at any point: this is a GUI-subsystem program, the servers are started with
 //! `DETACHED_PROCESS` (Slice 1), and files and folders are opened through `ShellExecuteW`, never
 //! through a shell.
 
 use crate::autostart::WinRegistry;
-use crate::controller::{AppliedWatch, Controller, ControllerState, Opener, SharedApplied};
+use crate::controller::{Controller, ControllerState, Opener};
 use crate::i18n::{t, Key, Lang};
+use crate::manager::{finish_all, Incarnation, InstanceManager, Spawner, Status};
 use crate::quit::{await_quit, serve, ControllerEnd, ControllerExit, Op, QuitReport};
 use crate::render::{Drawing, Renderer, Timer, TrayPort};
 use crate::settings::{self, Settings};
-use crate::state::{ServerState, Snapshot};
-use crate::supervisor::{Command, Supervisor, Timings};
+use crate::state::{RestartPolicy, ServerState, Snapshot};
+use crate::supervisor::{SpecSource, Supervisor, Timings};
+use crate::uiflow::{controller_step, MenuStage, QuitGate, QuitStep};
 use crate::view::{
-    action_for_id, icon_rgba, view, Action, IconKind, Inputs, SettingsNote, View, ICON_SIZE,
+    click, icon_rgba, instance_item_id, menu_label, view, Action, Click, IconKind, Inputs,
+    InstanceOp, InstanceView, SettingsNote, View, ICON_SIZE,
 };
 use crate::wake::{Gate, Kind, Poster};
 use crate::winproc::WinLauncher;
@@ -37,26 +69,65 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{
+    CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
+};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW,
+    DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW, Shell_NotifyIconW,
+    NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
-    SetTimer, TranslateMessage, MSG, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION,
-    WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EndMenu, GetCursorPos,
+    GetMessageW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SendMessageW, SetTimer, TrackPopupMenu, TranslateMessage, MSG,
+    SW_SHOWNORMAL, TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_ENTERMENULOOP,
+    WM_EXITMENULOOP, WM_NCDESTROY, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 const WM_WAKE: u32 = WM_APP + 1;
+/// Posted after a menu's modal loop ended; `wparam` counts the hops (see the module notes).
+const WM_MENU_CLOSED: u32 = WM_APP + 2;
+/// Self-test: open the current menu through `TrackPopupMenu`, as a click on the icon does.
+const WM_PROBE_MENU: u32 = WM_APP + 3;
+/// The id of the tray's subclass of the icon's window (muda's own ids are 200 and 202).
+const MENU_LOOP_SUBCLASS_ID: usize = 0x4D43;
+/// Where the menu's modal loop is (`uiflow::MenuStage` as a number): set by the icon window's
+/// subclass, read by the UI and the self-test.
+static MENU_STAGE: AtomicU8 = AtomicU8::new(MenuStage::Closed as u8);
+/// Our subclass is on the icon's window: removed exactly once, by `Ui::finish` or at the window's
+/// `WM_NCDESTROY`, whichever comes first.
+static SUBCLASSED: AtomicBool = AtomicBool::new(false);
+/// How long the quit waits for an open menu to close before it ends the process as it is.
+const MENU_CLOSE_TIMER: usize = 3;
+const MENU_CLOSE_WAIT_MS: u32 = 3000;
+
+fn menu_stage() -> MenuStage {
+    MenuStage::from_u8(MENU_STAGE.load(Ordering::SeqCst))
+}
+
+fn set_menu_stage(stage: MenuStage) {
+    MENU_STAGE.store(stage as u8, Ordering::SeqCst);
+}
+
+/// Whether a menu loop runs now (the self-test's view of it).
+fn menu_open() -> bool {
+    menu_stage() == MenuStage::Open
+}
+/// How many menu loops began and ended (the self-test reads them).
+static MENU_LOOPS_ENTERED: AtomicU64 = AtomicU64::new(0);
+static MENU_LOOPS_EXITED: AtomicU64 = AtomicU64::new(0);
 /// After a failed draw: try again at this interval. `RETRY_MAX` counts the retries after the first
 /// attempt (so `RETRY_MAX + 1` draws at most), then it waits for a new state or a new taskbar.
 const RETRY_TIMER: usize = 1;
@@ -69,21 +140,33 @@ const SETTLE_DELAY_MS: u32 = 600;
 /// The window message the shell broadcasts when the taskbar is created (again).
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// Windows gives a GUI program a few seconds at logoff; the wait for a graceful stop is bounded
-/// well inside that. Whatever is left is ended by the job object when the process exits.
+/// well inside that. Whatever is left is ended by the job objects when the process exits.
 const SESSION_END_WAIT: Duration = Duration::from_millis(2500);
-/// The exit code of a quit that did not finish cleanly (the supervisor or the operations thread did
-/// not end normally). 0 stays "everything ended in order".
-const EXIT_QUIT_INCOMPLETE: i32 = 7;
+/// How long a normal quit waits for all supervisors together: longer than one supervisor's own
+/// bound (a graceful stop, then at most the forced end: 8 s + 3 s), and the same whatever the number
+/// of instances, since they stop side by side.
+const SUPERVISORS_WAIT: Duration = Duration::from_secs(15);
+/// The exit code of a quit that did not finish cleanly (a supervisor or the operations thread did
+/// not end normally), in the tray and in the headless host alike. 0 stays "everything ended in
+/// order".
+pub const EXIT_QUIT_INCOMPLETE: i32 = 7;
 
 /// A message for the UI thread.
 pub enum Msg {
-    Snapshot(Snapshot),
+    /// A supervisor's state report.
+    Instance {
+        id: String,
+        incarnation: Incarnation,
+        snapshot: Snapshot,
+    },
     Controller(ControllerState),
     Menu(String),
     Act(Action),
+    /// For the self-test: an instance's operation, as a click on its current menu item sends it.
+    InstanceAct(String, InstanceOp),
     /// Ask to quit (from the menu, a timer, or the session ending).
     Quit,
-    /// The quit thread is finished: how the supervisor and the operations thread ended.
+    /// The quit thread is finished: how the supervisors and the operations thread ended.
     QuitDone(QuitReport),
     /// For the self-test: report whether the icon is in the notification area, then simulate the
     /// shell restarting and report again.
@@ -95,6 +178,10 @@ pub enum Msg {
     SimulateTaskbarCreated,
     /// For the self-test: report whether the icon is in the notification area now.
     ProbeRect,
+    /// For the self-test: open the current menu as a click on the icon does.
+    OpenMenuProbe,
+    /// For the self-test: close the open menu.
+    CloseMenuProbe,
 }
 
 impl Kind for Msg {
@@ -104,10 +191,13 @@ impl Kind for Msg {
             self,
             Msg::Menu(_)
                 | Msg::Act(_)
+                | Msg::InstanceAct(..)
                 | Msg::Probe
                 | Msg::InjectIconLoss
                 | Msg::SimulateTaskbarCreated
                 | Msg::ProbeRect
+                | Msg::OpenMenuProbe
+                | Msg::CloseMenuProbe
         )
     }
 }
@@ -138,19 +228,33 @@ pub struct UiConfig {
     pub selftest: bool,
 }
 
-/// The menu items a view changes. Public, with `build_menu`, only for the isolated menu preview
-/// (`examples/menu_preview.rs`), which draws this same menu without a tray.
-pub struct Items {
+/// One instance's items in its submenu.
+pub struct InstanceItems {
+    submenu: Submenu,
     status: MenuItem,
     address: MenuItem,
     vault: MenuItem,
+    note: MenuItem,
+    id_line: MenuItem,
     start: MenuItem,
     stop: MenuItem,
     restart: MenuItem,
+    server_autostart: CheckMenuItem,
+    copy_endpoint: MenuItem,
+    copy_id: MenuItem,
+    copy_token_file: MenuItem,
+}
+
+/// The menu items a view changes. Public, with `build_menu`, only for the isolated menu preview
+/// (`examples/menu_preview.rs`), which draws this same menu without a tray.
+pub struct Items {
+    summary: MenuItem,
+    instances: Vec<(String, InstanceItems)>,
+    start_all: MenuItem,
+    stop_all: MenuItem,
     autostart: CheckMenuItem,
     autostart_note: MenuItem,
     repair: MenuItem,
-    server_autostart: CheckMenuItem,
     settings_note: MenuItem,
     open_settings: MenuItem,
     reload: MenuItem,
@@ -159,24 +263,23 @@ pub struct Items {
 }
 
 impl Items {
-    /// Puts a view's texts, enabled states and check marks on the items.
+    /// Puts a view's texts, enabled states and check marks on the items. An instance is found by its
+    /// id, never by its position.
     pub fn apply(&self, view: &View) {
-        self.status.set_text(&view.status);
-        self.address.set_text(&view.address);
-        self.vault.set_text(&view.vault);
-        self.start.set_text(&view.start_label);
-        self.start.set_enabled(view.start);
-        self.stop.set_enabled(view.stop);
-        self.restart.set_enabled(view.restart);
+        self.summary.set_text(menu_label(&view.summary));
+        for (id, items) in &self.instances {
+            if let Some(instance) = view.instances.iter().find(|i| &i.id == id) {
+                items.apply(instance);
+            }
+        }
+        self.start_all.set_enabled(view.start_all);
+        self.stop_all.set_enabled(view.stop_all);
         self.autostart.set_checked(view.autostart_checked);
         self.autostart.set_enabled(view.autostart_enabled);
-        self.autostart_note.set_text(&view.autostart_note);
+        self.autostart_note
+            .set_text(menu_label(&view.autostart_note));
         self.repair.set_enabled(view.repair_enabled);
-        self.server_autostart
-            .set_checked(view.server_autostart_checked);
-        self.server_autostart
-            .set_enabled(view.server_autostart_enabled);
-        self.settings_note.set_text(&view.settings_note);
+        self.settings_note.set_text(menu_label(&view.settings_note));
         self.open_settings.set_enabled(view.open_settings);
         self.reload.set_enabled(view.reload);
         self.open_logs.set_enabled(view.open_logs);
@@ -184,41 +287,125 @@ impl Items {
     }
 }
 
+impl InstanceItems {
+    /// Every text here may carry what the user wrote (the name above all): each goes through
+    /// `menu_label`.
+    fn apply(&self, view: &InstanceView) {
+        self.submenu.set_text(menu_label(&view.label));
+        self.status.set_text(menu_label(&view.status));
+        self.address.set_text(menu_label(&view.address));
+        self.vault.set_text(menu_label(&view.vault));
+        self.note.set_text(menu_label(&view.note));
+        self.id_line.set_text(menu_label(&view.instance_id));
+        self.start.set_text(menu_label(&view.start_label));
+        self.start.set_enabled(view.start);
+        self.stop.set_enabled(view.stop);
+        self.restart.set_enabled(view.restart);
+        self.server_autostart.set_checked(view.server_autostart);
+        self.copy_endpoint
+            .set_text(menu_label(&view.copy_endpoint_label));
+        self.copy_endpoint.set_enabled(view.copy);
+        self.copy_id.set_enabled(view.copy);
+        self.copy_token_file.set_enabled(view.copy);
+    }
+}
+
+/// Makes each instance's supervisor: the real launcher, and an observer that hands the reports to
+/// the UI thread with the instance id and the supervisor's incarnation.
+struct UiSpawner {
+    exe: PathBuf,
+    extra_args: Vec<OsString>,
+    wake: Wake,
+    log: Option<PathBuf>,
+}
+
+impl Spawner for UiSpawner {
+    fn spawn(&mut self, id: &str, incarnation: Incarnation, source: SpecSource) -> Supervisor {
+        let mut launcher = WinLauncher::new(self.exe.clone());
+        launcher.extra_args = self.extra_args.clone();
+        let (wake, log, owner) = (self.wake.clone(), self.log.clone(), id.to_owned());
+        Supervisor::spawn(
+            Box::new(launcher),
+            source,
+            Timings::standard(),
+            RestartPolicy::standard(),
+            Box::new(move |snapshot| {
+                append_log(&log, &snapshot_line(&owner, snapshot));
+                wake.send(Msg::Instance {
+                    id: owner.clone(),
+                    incarnation,
+                    snapshot: snapshot.clone(),
+                });
+            }),
+        )
+    }
+}
+
+/// One state report in the log: fixed words and codes only (never a path or a token).
+pub fn snapshot_line(id: &str, snapshot: &Snapshot) -> String {
+    format!(
+        "state={:?} instance={id} pid={:?} port={:?} vault={:?} restarts={} last_exit={:?}",
+        snapshot.state,
+        snapshot.pid,
+        snapshot.port,
+        snapshot.vault,
+        snapshot.restarts,
+        snapshot.last_exit
+    )
+}
+
+/// What the self-test reads from the UI thread.
+#[derive(Default)]
+struct Probes {
+    statuses: Mutex<Vec<Status>>,
+    controller: Mutex<Option<ControllerState>>,
+    render_ok: AtomicBool,
+    render_gave_up: AtomicBool,
+    /// The outcome of the last icon-loss injection (`ICON_LOSS_*`).
+    icon_loss: AtomicU8,
+    /// The number of the menu now shown, and how many rebuilds were deferred for an open menu.
+    build: AtomicU64,
+    deferred: AtomicU64,
+}
+
 struct Ui {
     hwnd: HWND,
     /// The language of every text, decided once at start from the Windows UI language.
     lang: Lang,
+    app_dir: PathBuf,
     rx: Receiver<Msg>,
     wake: Wake,
     tray: Option<TrayIcon>,
+    menu: Menu,
     items: Items,
+    /// The number of the menu now shown, and the manager's layout it was built for.
+    build: u64,
+    built_layout: u64,
+    /// The menu the last rebuild replaced: kept until the next rebuild (see the module notes).
+    retired_menu: Option<Menu>,
+    /// A rebuild is due and waits for the open menu to close.
+    rebuild_deferred: bool,
+    /// The quit's last step: the icon goes only once no menu loop can use its handles.
+    quit_gate: QuitGate<QuitReport>,
     /// What was successfully drawn on the icon, apart from what the latest view asks for, and the
     /// bounded retries after a refused draw.
     drawing: Drawing,
-    /// Whether everything asked for is drawn, and whether the retries are used up (read by the
-    /// self-test).
-    render_ok: Arc<AtomicBool>,
-    render_gave_up: Arc<AtomicBool>,
-    /// Self-test: the outcome of the last icon-loss injection (`ICON_LOSS_*`).
-    icon_loss: Arc<AtomicU8>,
-    /// Every attempt of the supervisor's settings source to read the settings for a start, and
-    /// what the last one found; `watch` notices a new attempt (S2-04).
-    applied: SharedApplied,
-    watch: AppliedWatch,
-    supervisor: Option<Supervisor>,
+    manager: InstanceManager,
     /// To the operations thread. Dropped when the quit begins: nothing new is accepted, and the
     /// thread ends after what it already has.
     ops: Option<Sender<Op>>,
     /// The operations thread reports here how it ended; handed to the quit thread.
     controller_done: Option<Receiver<ControllerExit>>,
     quit_report: Option<QuitReport>,
-    snapshot: Snapshot,
     controller: Option<ControllerState>,
+    /// The settings revision last handed to the manager (0: none yet; the controller's start at 1).
+    seen_revision: u64,
     started_automatically: bool,
+    /// The last copy failed: shown until the next operation, controller report or copy.
+    copy_failed: bool,
     quitting: bool,
     log: Option<PathBuf>,
-    shared_snapshot: Arc<Mutex<Snapshot>>,
-    shared_controller: Arc<Mutex<Option<ControllerState>>>,
+    probes: Arc<Probes>,
     last_view: Option<View>,
 }
 
@@ -236,10 +423,12 @@ fn wide(text: &str) -> Vec<u16> {
         .collect()
 }
 
+/// Appends one line to the verification log. The line and its end are one write, so the lines of
+/// several threads (the UI and every supervisor's observer) never run into each other.
 pub fn append_log(path: &Option<PathBuf>, text: &str) {
     if let Some(path) = path {
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "{text}");
+            let _ = file.write_all(format!("{text}\n").as_bytes());
         }
     }
 }
@@ -257,36 +446,27 @@ impl Ui {
 
     fn handle(&mut self, msg: Msg) {
         match msg {
-            Msg::Snapshot(snapshot) => {
-                *self.shared_snapshot.lock().expect("snapshot") = snapshot.clone();
-                self.snapshot = snapshot;
-                self.resync_if_a_start_happened();
-                self.refresh();
-            }
-            Msg::Controller(state) => {
-                *self.shared_controller.lock().expect("controller") = Some(state.clone());
-                self.controller = Some(state);
-                if !self.started_automatically {
-                    self.started_automatically = true;
-                    // `server_autostart` off is the only reason not to start. A settings file that
-                    // cannot be read still starts the supervisor, which then reports the error:
-                    // nothing is started on guessed values (Slice 1).
-                    let wanted = self
-                        .controller
-                        .as_ref()
-                        .map(|c| c.server_autostart_setting || c.settings_invalid.is_some())
-                        .unwrap_or(true);
-                    if wanted {
-                        self.send_supervisor(Command::Start);
-                    }
+            Msg::Instance {
+                id,
+                incarnation,
+                snapshot,
+            } => {
+                if !self.manager.on_snapshot(&id, incarnation, snapshot) {
+                    self.log(&format!(
+                        "report ignored instance={id} incarnation={incarnation}"
+                    ));
                 }
                 self.refresh();
             }
-            Msg::Menu(id) => match action_for_id(&id) {
-                Some(action) => self.act(action),
-                None => self.log("menu ignored id_unknown"),
+            Msg::Controller(state) => self.on_controller(state),
+            Msg::Menu(id) => match click(&id, self.build) {
+                Click::Tray(action) => self.act(action),
+                Click::Instance(id, op) => self.instance_act(&id, op),
+                Click::Stale => self.log("menu ignored stale_build"),
+                Click::Unknown => self.log("menu ignored id_unknown"),
             },
             Msg::Act(action) => self.act(action),
+            Msg::InstanceAct(id, op) => self.instance_act(&id, op),
             Msg::Quit => self.begin_quit(),
             Msg::QuitDone(report) => self.finish(report),
             Msg::Probe => self.probe(),
@@ -296,38 +476,143 @@ impl Ui {
                 let present = self.tray.as_ref().is_some_and(|tray| tray.rect().is_some());
                 self.log(&format!("probe icon_rect_now={present}"));
             }
-        }
-    }
-
-    /// Every start reads the settings file, and each attempt is counted in `applied` (a number,
-    /// not a comparison of values: a restart that read the same settings again, or none at all,
-    /// is an attempt too). After a new attempt the operations thread reads the file again so that
-    /// "restart needed" is judged against what the server was started with now.
-    fn resync_if_a_start_happened(&mut self) {
-        if self.watch.news(&self.applied) {
-            if let Some(ops) = &self.ops {
-                let _ = ops.send(Op::Resync);
+            Msg::OpenMenuProbe => {
+                // Opened from the window procedure, outside this borrow, so that the messages the
+                // modal loop dispatches (ours included) are handled while it is open.
+                // SAFETY: a message to our own window.
+                unsafe { PostMessageW(self.hwnd, WM_PROBE_MENU, 0, 0) };
+            }
+            Msg::CloseMenuProbe => {
+                self.log(&format!("probe menu_close menu_open={}", menu_open()));
+                // SAFETY: closes the menu shown by this thread, if any.
+                unsafe { EndMenu() };
             }
         }
     }
 
-    fn send_supervisor(&self, command: Command) {
-        if let Some(supervisor) = &self.supervisor {
-            supervisor.send(command);
+    /// A menu's modal loop ended (two hops ago): the deferred rebuild for the latest state, and a
+    /// quit that waited for it.
+    ///
+    /// In this order (NEW-4): first whatever the loop's click sent is handled, while the menu it
+    /// names is still the one shown (the stage is still `Closing`, so nothing is rebuilt meanwhile);
+    /// then the loop counts as ended; then a quit that waited for it finishes, or the rebuild that
+    /// waited is done. A loop that began again meanwhile keeps everything waiting.
+    fn on_menu_closed(&mut self) {
+        self.log("menu_closed");
+        self.drain();
+        if self.tray.is_none() {
+            return; // finished meanwhile
+        }
+        let stage = menu_stage().settled();
+        set_menu_stage(stage);
+        if !stage.may_rebuild() {
+            return;
+        }
+        if let QuitStep::Finish(report) = self.quit_gate.menu_closed() {
+            self.stop_timer(MENU_CLOSE_TIMER);
+            self.finish_now(report);
+            return;
+        }
+        if self.rebuild_deferred {
+            self.refresh();
         }
     }
 
-    /// A click. Nothing is drawn for it here: the result arrives as a state report. After a check
-    /// item the mark is put back to what the settings say (the control flips itself on click).
+    /// The wait for an open menu ran out (NEW-1).
+    fn on_menu_close_deadline(&mut self) {
+        self.stop_timer(MENU_CLOSE_TIMER);
+        if let QuitStep::Abandon(report) = self.quit_gate.deadline() {
+            self.abandon(report, "menu_close_timeout");
+        }
+    }
+
+    /// The quit cannot remove the icon safely: a menu loop may still use the menu's handles. They
+    /// are not destroyed; the process ends as it is. The system frees its windows and menus, and
+    /// the job objects end any server still running (the supervisors were waited for already, up
+    /// to their own bound). Always an incomplete quit.
+    fn abandon(&mut self, report: QuitReport, why: &str) {
+        self.log(&format!("quit_done {}", report.describe()));
+        self.log(&format!("quit_incomplete reason={why}"));
+        self.log("exit=incomplete");
+        self.wake.gate().close();
+        std::process::exit(EXIT_QUIT_INCOMPLETE);
+    }
+
+    /// The popup menu the icon shows now (for the self-test's probe).
+    fn popup_handle(&self) -> isize {
+        self.menu.hpopupmenu()
+    }
+
+    /// The operations thread read the file (at start, after a reload, after creating it) or did an
+    /// operation. A new reading is handed to the manager once: a valid file's instances are taken,
+    /// a file that cannot be used changes none. The first state also starts the instances that ask
+    /// for it (once per tray start).
+    fn on_controller(&mut self, state: ControllerState) {
+        let step = controller_step(
+            state.revision,
+            self.seen_revision,
+            self.controller.as_ref() == Some(&state),
+            self.started_automatically,
+            self.copy_failed,
+        );
+        if step.forget_copy_failure {
+            self.copy_failed = false;
+        }
+        if !step.take {
+            if step.refresh {
+                self.refresh(); // only the forgotten copy failure changed (NEW-5)
+            } else if state.revision < self.seen_revision {
+                // An older reading than one already taken: never rolls the state back.
+                self.log(&format!(
+                    "controller ignored stale_revision={} seen={}",
+                    state.revision, self.seen_revision
+                ));
+            }
+            return;
+        }
+        if step.apply && !self.quitting {
+            self.seen_revision = state.revision;
+            match (&state.settings_invalid, &state.settings) {
+                (Some(code), _) => {
+                    self.manager.load_failed(code);
+                    self.log(&format!("settings_error={code}"));
+                }
+                (None, Some(settings)) => {
+                    for change in self.manager.apply(settings) {
+                        self.log(&format!("settings_change={change:?}"));
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        *self.probes.controller.lock().expect("controller") = Some(state.clone());
+        self.controller = Some(state);
+        if !self.started_automatically {
+            self.started_automatically = true;
+            let started = self.manager.autostart();
+            self.log(&format!("autostart instances={}", started.len()));
+        }
+        self.refresh();
+    }
+
+    /// A click on one of the tray's own items. Nothing is drawn for it here: the result arrives as a
+    /// state report. After the check item the mark is put back to what the settings say (the control
+    /// flips itself on click).
     fn act(&mut self, action: Action) {
-        if self.quitting {
+        if self.quitting || !self.quit_gate.accepts_operations() {
             return; // no operation is accepted while quitting
         }
         self.log(&format!("action={action:?}"));
+        self.copy_failed = false;
         match action {
-            Action::Start => self.send_supervisor(Command::Start),
-            Action::Stop => self.send_supervisor(Command::Stop),
-            Action::Restart => self.send_supervisor(Command::Restart),
+            Action::StartAll => {
+                let started = self.manager.start_all();
+                self.log(&format!("start_all instances={}", started.len()));
+            }
+            Action::StopAll => {
+                let stopped = self.manager.stop_all();
+                self.log(&format!("stop_all instances={}", stopped.len()));
+            }
             Action::Quit => self.begin_quit(),
             other => {
                 if let Some(ops) = &self.ops {
@@ -338,56 +623,149 @@ impl Ui {
         self.refresh();
     }
 
-    fn inputs(&self) -> Inputs {
-        let controller = self.controller.clone().unwrap_or(ControllerState {
-            listen_port: settings::DEFAULT_PORT,
-            autostart_setting: Settings::default().autostart,
-            server_autostart_setting: Settings::default().server_autostart,
-            autostart: crate::autostart::Autostart::Unreadable,
-            settings_invalid: None,
-            pending_restart: false,
-            registry_inconsistent: false,
-            last_error: None,
-        });
-        let live = matches!(
-            self.snapshot.state,
-            ServerState::Running | ServerState::Starting
-        );
-        let settings_note = match (
-            &controller.settings_invalid,
-            controller.pending_restart && live,
+    /// A click on one of an instance's items (already known to be of the menu now shown).
+    fn instance_act(&mut self, id: &str, op: InstanceOp) {
+        if self.quitting || !self.quit_gate.accepts_operations() {
+            return;
+        }
+        self.log(&format!("action={op:?} instance={id}"));
+        if !matches!(
+            op,
+            InstanceOp::CopyEndpoint | InstanceOp::CopyId | InstanceOp::CopyTokenFile
         ) {
-            (Some(code), _) => SettingsNote::Invalid(code.clone()),
-            (None, true) => SettingsNote::RestartNeeded,
-            (None, false) => SettingsNote::InForce,
+            self.copy_failed = false;
+        }
+        let refused = match op {
+            InstanceOp::Start => self.manager.start(id).err(),
+            InstanceOp::Stop => self.manager.stop(id).err(),
+            InstanceOp::Restart => self.manager.restart(id).err(),
+            InstanceOp::CopyEndpoint | InstanceOp::CopyId | InstanceOp::CopyTokenFile => {
+                self.copy(id, op);
+                None
+            }
+        };
+        if let Some(refusal) = refused {
+            self.log(&format!("refused={refusal:?} instance={id}"));
+        }
+        self.refresh();
+    }
+
+    /// Copies an endpoint, an id or the token file's location (its path, never its content).
+    fn copy(&mut self, id: &str, op: InstanceOp) {
+        let Some(instance) = self
+            .last_view
+            .as_ref()
+            .and_then(|view| view.instances.iter().find(|i| i.id == id))
+        else {
+            self.log("copy ignored instance_unknown");
+            return;
+        };
+        let text = match op {
+            InstanceOp::CopyEndpoint => instance.endpoint.clone(),
+            InstanceOp::CopyId => instance.id.clone(),
+            _ => instance.token_file.clone(),
+        };
+        self.copy_failed = copy_text(self.hwnd, &text).is_err();
+        self.log(&format!("copy {op:?} ok={}", !self.copy_failed));
+    }
+
+    fn inputs(&self) -> Inputs {
+        let controller = self.controller.as_ref();
+        let settings_note = match self.manager.settings_error() {
+            Some(code) => SettingsNote::Invalid {
+                code,
+                kept: self.manager.has_loaded(),
+            },
+            None => SettingsNote::InForce,
         };
         Inputs {
-            snapshot: self.snapshot.clone(),
-            listen_port: controller.listen_port,
-            autostart_setting: controller.autostart_setting,
-            server_autostart_setting: controller.server_autostart_setting,
-            autostart: controller.autostart,
+            instances: self.manager.statuses(),
             settings_note,
-            last_error: controller.last_error,
+            autostart_setting: controller
+                .map_or(Settings::default().autostart, |c| c.autostart_setting),
+            autostart: controller.map_or(crate::autostart::Autostart::Unreadable, |c| c.autostart),
+            last_error: controller.and_then(|c| c.last_error),
+            copy_failed: self.copy_failed,
             quitting: self.quitting,
+            app_dir: self.app_dir.clone(),
         }
+    }
+
+    /// Builds the menu again when the instances changed, and shows it from the next popup on. The
+    /// menu it replaces is kept for a while: a popup still open on it keeps valid handles, and its
+    /// clicks carry an older build number and are ignored.
+    fn rebuild_if_needed(&mut self, view: &View) {
+        if self.manager.layout() == self.built_layout {
+            return;
+        }
+        let stage = menu_stage();
+        if !stage.may_rebuild() {
+            // Its handles are in use by the menu's modal loop, or a click it posted is not handled
+            // yet: rebuilt once that is done.
+            if !self.rebuild_deferred {
+                self.rebuild_deferred = true;
+                self.probes.deferred.fetch_add(1, Ordering::SeqCst);
+                self.log(&format!(
+                    "menu_rebuild_deferred menu_open={} stage={stage:?}",
+                    stage == MenuStage::Open
+                ));
+            }
+            return;
+        }
+        self.rebuild_deferred = false;
+        let build = self.build + 1;
+        let Ok((menu, items)) = build_menu(self.lang, &view.instances, build) else {
+            self.log("menu_rebuild_failed");
+            return;
+        };
+        if let Some(tray) = &self.tray {
+            tray.set_menu(Some(Box::new(menu.clone())));
+        }
+        // No menu is open (checked above): the one replaced last time is in nobody's hands and
+        // goes now; the one replaced now stays until the next rebuild.
+        let old = std::mem::replace(&mut self.menu, menu);
+        self.retired_menu = Some(old);
+        self.items = items;
+        self.build = build;
+        self.probes.build.store(build, Ordering::SeqCst);
+        self.built_layout = self.manager.layout();
+        self.last_view = None; // every item is new: apply the whole view
+        self.log(&format!(
+            "menu_built build={build} instances={}",
+            view.instances.len()
+        ));
     }
 
     fn refresh(&mut self) {
         let view = view(&self.inputs(), self.lang);
+        *self.probes.statuses.lock().expect("statuses") = self.manager.statuses();
+        self.rebuild_if_needed(&view);
         if self.last_view.as_ref() == Some(&view) {
-            // Still re-assert the check marks: a click flipped one without changing the view.
+            // Still re-assert the check mark: a click flipped it without changing the view.
             self.items.autostart.set_checked(view.autostart_checked);
-            self.items
-                .server_autostart
-                .set_checked(view.server_autostart_checked);
         } else {
             self.items.apply(&view);
             self.log(&format!(
-                "view icon={:?} tooltip={:?} start={} stop={} restart={} autostart_checked={} server_autostart_checked={} note={:?}",
-                view.icon, view.tooltip, view.start, view.stop, view.restart,
-                view.autostart_checked, view.server_autostart_checked, view.autostart_note
+                "view icon={:?} tooltip={:?} start_all={} stop_all={} autostart_checked={} note={:?}",
+                view.icon,
+                view.tooltip,
+                view.start_all,
+                view.stop_all,
+                view.autostart_checked,
+                view.autostart_note
             ));
+            for instance in &view.instances {
+                let before = self
+                    .last_view
+                    .as_ref()
+                    .and_then(|last| last.instances.iter().find(|i| i.id == instance.id));
+                if before != Some(instance) {
+                    self.log(&format!(
+                        "view_instance instance={} start={} stop={} restart={} note={:?}",
+                        instance.id, instance.start, instance.stop, instance.restart, instance.note
+                    ));
+                }
+            }
             // A new state to draw: the retries start over.
             self.drawing.new_state();
             self.last_view = Some(view);
@@ -414,8 +792,9 @@ impl Ui {
         let drawn = self
             .drawing
             .draw(&mut RealPort(tray), icon, &tooltip, from_timer);
-        self.render_ok.store(drawn.current, Ordering::SeqCst);
-        self.render_gave_up
+        self.probes.render_ok.store(drawn.current, Ordering::SeqCst);
+        self.probes
+            .render_gave_up
             .store(self.drawing.has_given_up(), Ordering::SeqCst);
         if drawn.outcome.icon_error {
             self.log("icon_update_failed");
@@ -427,15 +806,22 @@ impl Ui {
             self.log("render_gave_up");
         }
         match drawn.timer {
-            Timer::Arm => self.start_timer(RETRY_TIMER, RETRY_INTERVAL_MS),
+            Timer::Arm => {
+                // Not set: no retry follows; a new state or a new taskbar draws again.
+                if !self.start_timer(RETRY_TIMER, RETRY_INTERVAL_MS) {
+                    self.log("render_retry_timer_failed");
+                }
+            }
             Timer::Cancel => self.stop_timer(RETRY_TIMER),
             Timer::Leave => {}
         }
     }
 
-    fn start_timer(&self, id: usize, interval_ms: u32) {
+    /// Sets (or replaces) a timer on our window. `false` when Windows refused it (`SetTimer`
+    /// returned 0): then it never fires.
+    fn start_timer(&self, id: usize, interval_ms: u32) -> bool {
         // SAFETY: a timer on our own window; setting it again with the same id replaces it.
-        unsafe { SetTimer(self.hwnd, id, interval_ms, None) };
+        unsafe { SetTimer(self.hwnd, id, interval_ms, None) != 0 }
     }
 
     fn stop_timer(&self, id: usize) {
@@ -464,7 +850,10 @@ impl Ui {
         self.log("taskbar_created");
         self.drawing.new_taskbar();
         self.draw(false);
-        self.start_timer(SETTLE_TIMER, SETTLE_DELAY_MS);
+        // Not set: the draw just done stands; only the later re-draw is missed.
+        if !self.start_timer(SETTLE_TIMER, SETTLE_DELAY_MS) {
+            self.log("settle_timer_failed");
+        }
     }
 
     fn on_settle_timer(&mut self) {
@@ -476,11 +865,12 @@ impl Ui {
         self.draw(false);
     }
 
-    /// Quit: stop accepting operations, and hand the waiting to a helper thread: the supervisor
-    /// stops its server (as long as the graceful stop and then, at most, the forced end) and the
-    /// operations thread finishes what it had already accepted (each write saved, or restored and
-    /// verified). Only when the helper reports does the icon go. The UI thread itself waits for
-    /// nothing, so the message loop keeps running meanwhile.
+    /// Quit: stop accepting operations, ask every supervisor to stop its server and end (all at
+    /// once), and hand the waiting to a helper thread: the supervisors' stops, side by side and
+    /// bounded by `SUPERVISORS_WAIT`, and the operations thread finishing what it had already
+    /// accepted (each write saved, or restored and verified). Only when the helper reports does the
+    /// icon go. The UI thread itself waits for nothing, so the message loop keeps running meanwhile
+    /// and the stops are shown as they are reported.
     fn begin_quit(&mut self) {
         if self.quitting {
             return;
@@ -488,14 +878,20 @@ impl Ui {
         self.quitting = true;
         // From here no click or script is delivered to this thread any more (the sender refuses).
         self.wake.gate().quitting();
+        if menu_open() {
+            // A menu left open would offer what no longer applies.
+            // SAFETY: closes the menu shown by this thread, if any.
+            unsafe { EndMenu() };
+        }
         self.stop_timer(RETRY_TIMER);
         self.stop_timer(SETTLE_TIMER);
         self.log("quit_begin");
         // Dropping the sender closes the queue: what is already in it is performed, nothing new
         // can be put in, and the thread then ends and reports.
         self.ops = None;
+        let supervisors = self.manager.begin_quit();
+        self.log(&format!("quit_supervisors count={}", supervisors.len()));
         self.refresh();
-        let supervisor = self.supervisor.take();
         let done = self
             .controller_done
             .take()
@@ -505,19 +901,15 @@ impl Ui {
             .name("quit".into())
             .spawn(move || {
                 let report = await_quit(
-                    || {
-                        if let Some(supervisor) = supervisor {
-                            supervisor.shutdown(); // graceful over the management pipe; else its own child only
-                        }
-                    },
+                    move || finish_all(supervisors, Instant::now() + SUPERVISORS_WAIT),
                     &done,
                     crate::quit::CONTROLLER_WAIT,
                 );
                 wake.send(Msg::QuitDone(report));
             });
         if spawned.is_err() {
-            // The supervisor went down with the closure (its `Drop` stops it); the operations
-            // thread was not waited for, and that is said so.
+            // The supervisors went down with the closure (each one's `Drop` stops it); the
+            // operations thread was not waited for, and that is said so.
             self.finish(QuitReport {
                 supervisor_stopped: true,
                 controller: ControllerEnd::Lost,
@@ -525,7 +917,33 @@ impl Ui {
         }
     }
 
+    /// The quit's report arrived: the icon goes now, or once an open menu has closed (NEW-1).
     fn finish(&mut self, report: QuitReport) {
+        // SAFETY (closure): closes the menu shown by this thread, if any.
+        let (step, asked) =
+            self.quit_gate
+                .report(report, menu_stage(), || unsafe { EndMenu() } != 0);
+        match step {
+            QuitStep::Finish(report) => self.finish_now(report),
+            QuitStep::Wait => {
+                // The icon (and its window, the owner of the open menu) goes only once the menu's
+                // modal loop has ended; `EndMenu`'s result proves nothing either way.
+                self.log(&format!(
+                    "quit_waits_for_menu end_menu_ok={}",
+                    asked.unwrap_or(false)
+                ));
+                // R3-1: a wait no timer bounds would never end: abandoned at once instead.
+                let armed = self.start_timer(MENU_CLOSE_TIMER, MENU_CLOSE_WAIT_MS);
+                if let QuitStep::Abandon(report) = self.quit_gate.armed(armed) {
+                    self.abandon(report, "menu_close_timer_failed");
+                }
+            }
+            QuitStep::Abandon(report) => self.abandon(report, "menu_close_timeout"),
+            QuitStep::Nothing => self.log("quit_done_again ignored"),
+        }
+    }
+
+    fn finish_now(&mut self, report: QuitReport) {
         self.log(&format!("quit_done {}", report.describe()));
         if !report.is_clean() {
             self.log("quit_incomplete");
@@ -533,6 +951,19 @@ impl Ui {
         self.quit_report = Some(report);
         // The senders' handle goes first: nothing can post to this window once it is destroyed.
         self.wake.gate().close();
+        if let Some(tray) = &self.tray {
+            if SUBCLASSED.swap(false, Ordering::SeqCst) {
+                // SAFETY: removes our own subclass from the icon's window, which still exists
+                // (it is destroyed with the icon just below); once only.
+                unsafe {
+                    RemoveWindowSubclass(
+                        tray.window_handle(),
+                        Some(menu_loop_proc),
+                        MENU_LOOP_SUBCLASS_ID,
+                    )
+                };
+            }
+        }
         self.tray = None; // removes the icon
                           // SAFETY: our own window, destroyed on our own thread.
         unsafe { DestroyWindow(self.hwnd) };
@@ -548,6 +979,11 @@ impl Ui {
             }
         }
         self.log("session_end_done");
+        // Still waiting for a menu that was not seen to close: the session's bound is the
+        // deadline (no further message pump here).
+        if let QuitStep::Abandon(report) = self.quit_gate.deadline() {
+            self.abandon(report, "session_end_menu_open");
+        }
     }
 
     fn probe(&mut self) {
@@ -574,7 +1010,9 @@ impl Ui {
     /// (`NIM_DELETE` of an id that does not exist does nothing).
     fn inject_icon_loss(&mut self) {
         let Some(tray) = &self.tray else {
-            self.icon_loss.store(ICON_LOSS_FAILED, Ordering::SeqCst);
+            self.probes
+                .icon_loss
+                .store(ICON_LOSS_FAILED, Ordering::SeqCst);
             self.log("inject_icon_loss removed=false no_icon");
             return;
         };
@@ -598,7 +1036,7 @@ impl Ui {
         let rect = tray.rect().is_some();
         // A deletion the shell refused (some non-interactive desktops do) means the fault was not
         // injected: the self-test must not go on to check what a refusing shell would show.
-        self.icon_loss.store(
+        self.probes.icon_loss.store(
             if removed {
                 ICON_LOSS_DONE
             } else {
@@ -622,6 +1060,48 @@ impl Ui {
             PostMessageW(self.hwnd, message, 0, 0);
         }
         self.log("simulate_taskbar_created sent");
+    }
+}
+
+/// Puts `text` on the clipboard as Unicode text. Plain text only: an endpoint, an id or a path.
+fn copy_text(hwnd: HWND, text: &str) -> io::Result<()> {
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let bytes = units.len() * std::mem::size_of::<u16>();
+    // SAFETY: the clipboard is opened for our own window and closed on every path; the memory is
+    // allocated movable, filled while locked, and either handed to the clipboard (which then owns
+    // it) or freed here.
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let result = (|| {
+            if EmptyClipboard() == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if memory.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // The error of the failed call is read before anything else can overwrite it (the
+            // `GlobalFree` that follows sets its own).
+            let target = GlobalLock(memory) as *mut u16;
+            if target.is_null() {
+                let error = GetLastError();
+                GlobalFree(memory);
+                return Err(io::Error::from_raw_os_error(error as i32));
+            }
+            std::ptr::copy_nonoverlapping(units.as_ptr(), target, units.len());
+            GlobalUnlock(memory);
+            // CF_UNICODETEXT
+            if SetClipboardData(13, memory).is_null() {
+                let error = GetLastError();
+                GlobalFree(memory);
+                return Err(io::Error::from_raw_os_error(error as i32));
+            }
+            Ok(())
+        })();
+        CloseClipboard();
+        result
     }
 }
 
@@ -657,6 +1137,26 @@ unsafe extern "system" fn window_proc(
             });
             0
         }
+        WM_MENU_CLOSED => {
+            if wparam == 0 {
+                // One hop more: behind whatever the ended loop posted (a click's command).
+                // SAFETY: a message to our own window.
+                unsafe { PostMessageW(hwnd, WM_MENU_CLOSED, 1, 0) };
+                return 0;
+            }
+            UI.with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    if let Some(ui) = slot.as_mut() {
+                        ui.on_menu_closed();
+                    }
+                }
+            });
+            0
+        }
+        WM_PROBE_MENU => {
+            probe_menu_loop();
+            0
+        }
         WM_TIMER => {
             UI.with(|cell| {
                 if let Ok(mut slot) = cell.try_borrow_mut() {
@@ -664,6 +1164,7 @@ unsafe extern "system" fn window_proc(
                         match wparam {
                             RETRY_TIMER => ui.on_retry_timer(),
                             SETTLE_TIMER => ui.on_settle_timer(),
+                            MENU_CLOSE_TIMER => ui.on_menu_close_deadline(),
                             _ => {}
                         }
                     }
@@ -732,6 +1233,87 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+/// The tray's subclass of the icon's window: `TrackPopupMenu` (called by `tray-icon` for a click
+/// on the icon) sends its owner `WM_ENTERMENULOOP` when its modal loop begins and
+/// `WM_EXITMENULOOP` when it ends. `data` is our own window's handle.
+unsafe extern "system" fn menu_loop_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    data: usize,
+) -> LRESULT {
+    match msg {
+        WM_ENTERMENULOOP => {
+            set_menu_stage(menu_stage().entered());
+            MENU_LOOPS_ENTERED.fetch_add(1, Ordering::SeqCst);
+        }
+        WM_EXITMENULOOP => {
+            set_menu_stage(menu_stage().exited());
+            MENU_LOOPS_EXITED.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: a message to our own window, which outlives this subclass (`Ui::finish`).
+            unsafe { PostMessageW(data as HWND, WM_MENU_CLOSED, 0, 0) };
+        }
+        WM_NCDESTROY => {
+            // The icon's window goes (whatever destroyed it): our subclass goes with it, once,
+            // before the chain's own handling of the message.
+            if SUBCLASSED.swap(false, Ordering::SeqCst) {
+                // SAFETY: our own subclass of this window, still alive during WM_NCDESTROY.
+                unsafe { RemoveWindowSubclass(hwnd, Some(menu_loop_proc), MENU_LOOP_SUBCLASS_ID) };
+            }
+        }
+        _ => {}
+    }
+    // SAFETY: the next handler of the chain (muda's subclass, then the icon's own procedure).
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// Self-test: shows the current menu exactly as `tray-icon` does for a click on the icon (owned by
+/// the icon's window), and returns when it is closed (`Msg::CloseMenuProbe`). Called from the
+/// window procedure, not inside the UI's borrow: the loop dispatches our messages meanwhile.
+fn probe_menu_loop() {
+    let target = UI.with(|cell| {
+        cell.try_borrow().ok().and_then(|slot| {
+            slot.as_ref().and_then(|ui| {
+                ui.tray
+                    .as_ref()
+                    .map(|tray| (ui.popup_handle(), tray.window_handle(), ui.log.clone()))
+            })
+        })
+    });
+    let Some((menu, owner, log)) = target else {
+        return;
+    };
+    let mut cursor = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    // SAFETY: the menu and its owner are the tray's own and alive for the call; `TPM_RETURNCMD`
+    // makes a selection the return value, so nothing is sent as a command.
+    let shown = unsafe {
+        GetCursorPos(&mut cursor);
+        windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(owner);
+        let result = TrackPopupMenu(
+            menu as _,
+            TPM_RETURNCMD,
+            cursor.x,
+            cursor.y,
+            0,
+            owner,
+            std::ptr::null(),
+        );
+        PostMessageW(owner, 0, 0, 0);
+        result
+    };
+    append_log(
+        &log,
+        &format!(
+            "probe menu_loop returned={shown} entered={} exited={} open_now={}",
+            MENU_LOOPS_ENTERED.load(Ordering::SeqCst),
+            MENU_LOOPS_EXITED.load(Ordering::SeqCst),
+            menu_open()
+        ),
+    );
+}
+
 fn create_window() -> io::Result<HWND> {
     // SAFETY: standard class registration and window creation on this thread; the window is never
     // shown (it exists to receive messages, among them the session-end ones a message-only window
@@ -793,49 +1375,102 @@ impl Opener for ShellOpener {
     }
 }
 
-/// The menu, its items carrying the same ids in every language (`ACTION_IDS`); only their texts
-/// come from the catalog.
-pub fn build_menu(lang: Lang) -> io::Result<(Menu, Items)> {
+/// The menu: the tray's own items with fixed ids (`ACTION_IDS`), and a submenu per instance whose
+/// items carry `build` and the instance id (`view::instance_item_id`). Only texts come from the
+/// catalog; a view fills them in.
+pub fn build_menu(lang: Lang, instances: &[InstanceView], build: u64) -> io::Result<(Menu, Items)> {
     let other = |e: tray_icon::menu::Error| io::Error::other(e.to_string());
     let menu = Menu::new();
     let title = MenuItem::with_id("title", t(lang, Key::Title), false, None);
     let item =
         |id: &str, key: Key, enabled: bool| MenuItem::with_id(id, t(lang, key), enabled, None);
-    let check = |id: &str, key: Key| CheckMenuItem::with_id(id, t(lang, key), false, false, None);
+    // A view's texts may carry what the user wrote: each goes through `menu_label`.
+    let info = |text: &str| MenuItem::new(menu_label(text), false, None);
+    let separator = || PredefinedMenuItem::separator();
+    let mut built = Vec::new();
+    for instance in instances {
+        let id = |op: InstanceOp| instance_item_id(build, op, &instance.id);
+        let action =
+            |op: InstanceOp, text: &str| MenuItem::with_id(id(op), menu_label(text), false, None);
+        let items = InstanceItems {
+            submenu: Submenu::new(menu_label(&instance.label), true),
+            status: info(&instance.status),
+            address: info(&instance.address),
+            vault: info(&instance.vault),
+            note: info(&instance.note),
+            id_line: info(&instance.instance_id),
+            start: action(InstanceOp::Start, &instance.start_label),
+            stop: action(InstanceOp::Stop, &t(lang, Key::InstanceStop)),
+            restart: action(InstanceOp::Restart, &t(lang, Key::InstanceRestart)),
+            // Shown, not clickable: it is changed in the settings file.
+            server_autostart: CheckMenuItem::new(
+                t(lang, Key::StartServerAutomatically),
+                false,
+                instance.server_autostart,
+                None,
+            ),
+            copy_endpoint: action(InstanceOp::CopyEndpoint, &instance.copy_endpoint_label),
+            copy_id: action(InstanceOp::CopyId, &t(lang, Key::CopyInstanceId)),
+            copy_token_file: action(InstanceOp::CopyTokenFile, &t(lang, Key::CopyTokenFile)),
+        };
+        let sub = &items.submenu;
+        for entry in [
+            &items.status,
+            &items.address,
+            &items.vault,
+            &items.note,
+            &items.id_line,
+        ] {
+            sub.append(entry).map_err(other)?;
+        }
+        sub.append(&separator()).map_err(other)?;
+        for entry in [&items.start, &items.stop, &items.restart] {
+            sub.append(entry).map_err(other)?;
+        }
+        sub.append(&items.server_autostart).map_err(other)?;
+        sub.append(&separator()).map_err(other)?;
+        for entry in [&items.copy_endpoint, &items.copy_id, &items.copy_token_file] {
+            sub.append(entry).map_err(other)?;
+        }
+        built.push((instance.id.clone(), items));
+    }
     let items = Items {
-        status: item("status", Key::StatusChecking, false),
-        address: item("address", Key::AddressChecking, false),
-        vault: item("vault", Key::VaultChecking, false),
-        start: item("start", Key::StartServer, false),
-        stop: item("stop", Key::StopServer, false),
-        restart: item("restart", Key::RestartServer, false),
-        autostart: check("autostart", Key::StartWithWindows),
+        summary: item("summary", Key::StatusChecking, false),
+        instances: built,
+        start_all: item("start_all", Key::StartAll, false),
+        stop_all: item("stop_all", Key::StopAll, false),
+        autostart: CheckMenuItem::with_id(
+            "autostart",
+            t(lang, Key::StartWithWindows),
+            false,
+            false,
+            None,
+        ),
         autostart_note: item("autostart_note", Key::AutostartChecking, false),
         repair: item("repair_autostart", Key::RepairAutostart, false),
-        server_autostart: check("server_autostart", Key::StartServerAutomatically),
         settings_note: item("settings_note", Key::SettingsChecking, false),
         open_settings: item("open_settings", Key::OpenSettings, false),
         reload: item("reload", Key::ReloadSettings, false),
         open_logs: item("open_logs", Key::OpenLogs, false),
         quit: item("quit", Key::Quit, true),
     };
-    let separator = || PredefinedMenuItem::separator();
     menu.append(&title).map_err(other)?;
+    menu.append(&items.summary).map_err(other)?;
     menu.append(&separator()).map_err(other)?;
-    menu.append(&items.status).map_err(other)?;
-    menu.append(&items.address).map_err(other)?;
-    menu.append(&items.vault).map_err(other)?;
-    menu.append(&separator()).map_err(other)?;
-    menu.append(&items.start).map_err(other)?;
-    menu.append(&items.stop).map_err(other)?;
-    menu.append(&items.restart).map_err(other)?;
+    if !items.instances.is_empty() {
+        for (_, instance) in &items.instances {
+            menu.append(&instance.submenu).map_err(other)?;
+        }
+        menu.append(&separator()).map_err(other)?;
+    }
+    menu.append(&items.start_all).map_err(other)?;
+    menu.append(&items.stop_all).map_err(other)?;
     menu.append(&separator()).map_err(other)?;
     menu.append(&items.autostart).map_err(other)?;
     menu.append(&items.autostart_note).map_err(other)?;
     menu.append(&items.repair).map_err(other)?;
-    menu.append(&items.server_autostart).map_err(other)?;
-    menu.append(&items.settings_note).map_err(other)?;
     menu.append(&separator()).map_err(other)?;
+    menu.append(&items.settings_note).map_err(other)?;
     menu.append(&items.open_settings).map_err(other)?;
     menu.append(&items.reload).map_err(other)?;
     menu.append(&items.open_logs).map_err(other)?;
@@ -852,7 +1487,7 @@ fn abandon(wake: &Wake, hwnd: HWND) {
 }
 
 /// Runs the tray until it quits. The exit code: 0 normal, 5 no tray icon could be created, 6 a
-/// self-test step failed.
+/// self-test step failed, 7 the quit did not finish cleanly.
 pub fn run(config: UiConfig) -> i32 {
     let log = config.log.clone();
     let hwnd = match create_window() {
@@ -877,7 +1512,7 @@ pub fn run(config: UiConfig) -> i32 {
     // decides nothing else.
     let lang = Lang::detect();
     append_log(&log, &format!("ui_language={}", lang.code()));
-    let (menu, items) = match build_menu(lang) {
+    let (menu, items) = match build_menu(lang, &[], 0) {
         Ok(built) => built,
         Err(_) => {
             append_log(&log, "exit=menu_failed");
@@ -887,21 +1522,21 @@ pub fn run(config: UiConfig) -> i32 {
     };
     let first = view(
         &Inputs {
-            snapshot: Snapshot::initial(),
-            listen_port: settings::DEFAULT_PORT,
-            autostart_setting: Settings::default().autostart,
-            server_autostart_setting: Settings::default().server_autostart,
-            autostart: crate::autostart::Autostart::Unreadable,
+            instances: Vec::new(),
             settings_note: SettingsNote::InForce,
+            autostart_setting: Settings::default().autostart,
+            autostart: crate::autostart::Autostart::Unreadable,
             last_error: None,
+            copy_failed: false,
             quitting: false,
+            app_dir: config.app_dir.clone(),
         },
         lang,
     );
     let icon = Icon::from_rgba(icon_rgba(IconKind::Stopped), ICON_SIZE, ICON_SIZE)
         .expect("a 32 x 32 RGBA icon");
     let tray = match TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
+        .with_menu(Box::new(menu.clone()))
         .with_icon(icon)
         .with_tooltip(&first.tooltip)
         .build()
@@ -914,43 +1549,36 @@ pub fn run(config: UiConfig) -> i32 {
         }
     };
     append_log(&log, "tray_icon=created");
+    // The menu's modal loop is seen through the icon's window, which owns it (module notes).
+    // SAFETY: a subclass of the icon's window, on the thread that owns it; our window's handle is
+    // its data, and the subclass is removed before the icon goes (`Ui::finish`).
+    let subclassed = unsafe {
+        SetWindowSubclass(
+            tray.window_handle(),
+            Some(menu_loop_proc),
+            MENU_LOOP_SUBCLASS_ID,
+            hwnd as usize,
+        )
+    } != 0;
+    append_log(&log, &format!("menu_loop_watch={subclassed}"));
+    if !subclassed {
+        // Without seeing the menu's modal loop, a rebuild could destroy handles the loop uses
+        // (F-08), and the quit could not know when the icon may go. No limited mode: the tray does
+        // not start (NEW-6).
+        append_log(&log, "exit=menu_watch_failed");
+        drop(tray);
+        abandon(&wake, hwnd);
+        return 5;
+    }
+    SUBCLASSED.store(true, Ordering::SeqCst);
 
-    // The supervisor of Slice 1, unchanged. Its settings source also records what each start used.
-    let applied: SharedApplied = Arc::default();
-    let (source_dir, source_applied) = (config.app_dir.clone(), Arc::clone(&applied));
-    let observer_wake = wake.clone();
-    let observer_log = log.clone();
-    let mut launcher = WinLauncher::new(config.mcp_exe.clone());
-    launcher.extra_args = config.mcp_args.clone();
-    let supervisor = Supervisor::spawn(
-        Box::new(launcher),
-        Box::new(move || {
-            let loaded = settings::load(&source_dir);
-            // Every attempt is counted, whatever it found; a failed one leaves nothing "applied".
-            source_applied
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record(loaded.as_ref().ok());
-            loaded
-        }),
-        Timings::standard(),
-        crate::state::RestartPolicy::standard(),
-        Box::new(move |snapshot| {
-            append_log(
-                &observer_log,
-                &format!(
-                    "state={:?} pid={:?} port={:?} vault={:?} restarts={} last_exit={:?}",
-                    snapshot.state,
-                    snapshot.pid,
-                    snapshot.port,
-                    snapshot.vault,
-                    snapshot.restarts,
-                    snapshot.last_exit
-                ),
-            );
-            observer_wake.send(Msg::Snapshot(snapshot.clone()));
-        }),
-    );
+    // One supervisor of Slice 1 per instance, made by the manager as the settings name them.
+    let manager = InstanceManager::new(Box::new(UiSpawner {
+        exe: config.mcp_exe.clone(),
+        extra_args: config.mcp_args.clone(),
+        wake: wake.clone(),
+        log: log.clone(),
+    }));
 
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("memocampus-tray.exe"));
     let controller = Controller::new(
@@ -958,7 +1586,6 @@ pub fn run(config: UiConfig) -> i32 {
         exe,
         Box::new(config.registry.clone()),
         Box::new(ShellOpener),
-        Arc::clone(&applied),
     );
     let (ops_tx, ops_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
@@ -982,38 +1609,40 @@ pub fn run(config: UiConfig) -> i32 {
             );
         });
 
-    let shared_snapshot = Arc::new(Mutex::new(Snapshot::initial()));
-    let shared_controller = Arc::new(Mutex::new(None));
-    let render_ok = Arc::new(AtomicBool::new(true));
-    let render_gave_up = Arc::new(AtomicBool::new(false));
-    let icon_loss = Arc::new(AtomicU8::new(ICON_LOSS_NONE));
+    let probes = Arc::new(Probes {
+        render_ok: AtomicBool::new(true),
+        icon_loss: AtomicU8::new(ICON_LOSS_NONE),
+        ..Probes::default()
+    });
     let ui = Ui {
         hwnd,
         lang,
+        app_dir: config.app_dir.clone(),
         rx,
         wake: wake.clone(),
         tray: Some(tray),
+        menu,
         items,
+        build: 0,
+        built_layout: 0,
+        retired_menu: None,
+        rebuild_deferred: false,
+        quit_gate: QuitGate::default(),
         drawing: Drawing::new(
             Renderer::created_with(IconKind::Stopped, &first.tooltip),
             RETRY_MAX,
         ),
-        render_ok: Arc::clone(&render_ok),
-        render_gave_up: Arc::clone(&render_gave_up),
-        icon_loss: Arc::clone(&icon_loss),
-        applied: Arc::clone(&applied),
-        watch: AppliedWatch::default(),
-        supervisor: Some(supervisor),
+        manager,
         ops: Some(ops_tx),
         controller_done: Some(done_rx),
         quit_report: None,
-        snapshot: Snapshot::initial(),
         controller: None,
+        seen_revision: 0,
         started_automatically: false,
+        copy_failed: false,
         quitting: false,
         log: log.clone(),
-        shared_snapshot: Arc::clone(&shared_snapshot),
-        shared_controller: Arc::clone(&shared_controller),
+        probes: Arc::clone(&probes),
         last_view: None,
     };
     UI.with(|cell| *cell.borrow_mut() = Some(ui));
@@ -1028,18 +1657,7 @@ pub fn run(config: UiConfig) -> i32 {
     let selftest = config.selftest.then(|| {
         let (wake, log) = (wake.clone(), log.clone());
         let app_dir = config.app_dir.clone();
-        std::thread::spawn(move || {
-            selftest(
-                wake,
-                log,
-                app_dir,
-                shared_snapshot,
-                shared_controller,
-                render_ok,
-                render_gave_up,
-                icon_loss,
-            )
-        })
+        std::thread::spawn(move || selftest(wake, log, app_dir, probes))
     });
 
     // The message loop. It ends when the window is destroyed (`finish`).
@@ -1051,7 +1669,7 @@ pub fn run(config: UiConfig) -> i32 {
             DispatchMessageW(&message);
         }
     }
-    // Whether the quit ended cleanly: the supervisor stopped and the operations thread finished.
+    // Whether the quit ended cleanly: every supervisor stopped and the operations thread finished.
     let clean = UI.with(
         |cell| match cell.borrow().as_ref().and_then(|ui| ui.quit_report) {
             Some(report) => report.is_clean(),
@@ -1077,24 +1695,16 @@ pub fn run(config: UiConfig) -> i32 {
     }
 }
 
-/// A scripted run through the same paths a person uses: every action is the one a menu click sends,
-/// every wait is for the state the supervisor reports. Each step is logged as `selftest step=...`.
 /// Outcomes of the self-test's icon-loss injection.
 const ICON_LOSS_NONE: u8 = 0;
 const ICON_LOSS_DONE: u8 = 1;
 const ICON_LOSS_FAILED: u8 = 2;
 
-#[allow(clippy::too_many_arguments)] // the self-test's probes, one handle each
-fn selftest(
-    wake: Wake,
-    log: Option<PathBuf>,
-    app_dir: PathBuf,
-    snapshot: Arc<Mutex<Snapshot>>,
-    controller: Arc<Mutex<Option<ControllerState>>>,
-    render_ok: Arc<AtomicBool>,
-    render_gave_up: Arc<AtomicBool>,
-    icon_loss: Arc<AtomicU8>,
-) -> bool {
+/// A scripted run through the same paths a person uses: every action is the one a menu click sends,
+/// every wait is for the state the supervisors report. Each step is logged as `selftest step=...`.
+/// It expects a settings file with at least two instances that start automatically (the first two
+/// are "A" and "B" below), served by a stand-in server.
+fn selftest(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Arc<Probes>) -> bool {
     let mut ok = true;
     let mut step = |name: &str, passed: bool| {
         append_log(
@@ -1107,82 +1717,154 @@ fn selftest(
         ok &= passed;
         passed
     };
-    let wait = |condition: &dyn Fn(&Snapshot) -> bool| {
-        let until = Instant::now() + Duration::from_secs(25);
+    let statuses = || probes.statuses.lock().unwrap().clone();
+    let wait_for = |seconds: u64, condition: &dyn Fn(&[Status]) -> bool| {
+        let until = Instant::now() + Duration::from_secs(seconds);
         while Instant::now() < until {
-            if condition(&snapshot.lock().unwrap()) {
+            if condition(&statuses()) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         false
     };
+    let wait = |condition: &dyn Fn(&[Status]) -> bool| wait_for(25, condition);
     let wait_controller = |condition: &dyn Fn(&ControllerState) -> bool| {
         let until = Instant::now() + Duration::from_secs(10);
         while Instant::now() < until {
-            if controller.lock().unwrap().as_ref().is_some_and(condition) {
+            if probes
+                .controller
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(condition)
+            {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         false
     };
-    let running = wait(&|s| s.state == ServerState::Running);
-    if !step("running_after_start", running) {
+    let of = |all: &[Status], id: &str| all.iter().find(|s| s.id == id).cloned();
+    let state = |all: &[Status], id: &str| of(all, id).map(|s| s.snapshot.state);
+    let pid = |id: &str| of(&statuses(), id).and_then(|s| s.snapshot.pid);
+    let Ok(on_disk) = settings::load(&app_dir) else {
+        step("settings_readable", false);
+        wake.send(Msg::Quit);
+        return false;
+    };
+    if on_disk.instances.len() < 2 {
+        step("two_instances_configured", false);
+        wake.send(Msg::Quit);
+        return false;
+    }
+    let (a, b) = (
+        on_disk.instances[0].id.clone(),
+        on_disk.instances[1].id.clone(),
+    );
+    let (a, b) = (a.as_str(), b.as_str());
+    let running = |all: &[Status], id: &str| state(all, id) == Some(ServerState::Running);
+    let stopped = |all: &[Status], id: &str| state(all, id) == Some(ServerState::Stopped);
+    if !step(
+        "both_running_after_start",
+        wait(&|all| running(all, a) && running(all, b)),
+    ) {
         wake.send(Msg::Quit);
         return false;
     }
     wake.send(Msg::Probe);
-    wake.send(Msg::Act(Action::Stop));
-    step("stop", wait(&|s| s.state == ServerState::Stopped));
+    // One instance is stopped, started and restarted; the other is not touched.
+    let b_pid = pid(b);
+    wake.send(Msg::InstanceAct(a.into(), InstanceOp::Stop));
+    step(
+        "stop_one_leaves_the_other",
+        wait(&|all| stopped(all, a) && running(all, b)) && pid(b) == b_pid,
+    );
     // A manual stop is final: nothing restarts the server on its own.
     std::thread::sleep(Duration::from_millis(1500));
-    step("stays_stopped_after_manual_stop", {
-        let now = snapshot.lock().unwrap();
-        now.state == ServerState::Stopped && now.pid.is_none()
-    });
-    wake.send(Msg::Act(Action::Start));
-    step("start", wait(&|s| s.state == ServerState::Running));
-    // The process to be replaced is the one running now, after the Start above.
-    let before_restart = snapshot.lock().unwrap().pid;
-    wake.send(Msg::Act(Action::Restart));
+    step(
+        "stays_stopped_after_manual_stop",
+        stopped(&statuses(), a) && pid(a).is_none(),
+    );
+    wake.send(Msg::InstanceAct(a.into(), InstanceOp::Start));
+    step("start_one", wait(&|all| running(all, a)));
+    let before_restart = pid(a);
+    wake.send(Msg::InstanceAct(a.into(), InstanceOp::Restart));
     let restarted =
-        wait(&|s| s.state == ServerState::Running && s.pid != before_restart && s.pid.is_some());
-    step("restart_new_process", restarted && before_restart.is_some());
-    // A setting only read at server start is edited and reloaded: the notice appears. After a
-    // restart that used it, the notice is gone (the server runs with what the file says).
+        wait(&|all| running(all, a) && of(all, a).and_then(|s| s.snapshot.pid) != before_restart);
+    step(
+        "restart_one_new_process",
+        restarted && before_restart.is_some() && pid(b) == b_pid,
+    );
+    // A setting only read at a server's start is edited and reloaded: its instance says so. After
+    // a restart that used it, the notice is gone (the server runs with what the file says).
     let free_port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .map(|address| address.port())
         .ok();
-    let mut edited = settings::load(&app_dir).unwrap_or_default();
+    let mut edited = on_disk.clone();
     if let Some(port) = free_port {
-        edited.listen_port = port;
+        edited.instances[0].listen_port = port;
     }
     let saved = free_port.is_some() && settings::save(&app_dir, &edited).is_ok();
     wake.send(Msg::Act(Action::Reload));
     step(
         "restart_notice_after_edit",
-        saved && wait_controller(&|c| c.pending_restart),
+        saved && wait(&|all| of(all, a).is_some_and(|s| s.restart_needed)),
     );
-    let before_edit_restart = snapshot.lock().unwrap().pid;
-    wake.send(Msg::Act(Action::Restart));
-    let applied_now = wait(&|s| {
-        s.state == ServerState::Running && s.pid != before_edit_restart && s.pid.is_some()
-    });
+    let before_edit_restart = pid(a);
+    wake.send(Msg::InstanceAct(a.into(), InstanceOp::Restart));
     step(
         "restart_applies_edit_and_clears_notice",
-        applied_now && wait_controller(&|c| !c.pending_restart && Some(c.listen_port) == free_port),
+        wait(&|all| {
+            of(all, a).is_some_and(|s| {
+                s.snapshot.state == ServerState::Running
+                    && s.snapshot.pid != before_edit_restart
+                    && !s.restart_needed
+                    && s.snapshot.port == free_port
+            })
+        }),
     );
-    // The two settings toggles, and the registry behind the first (an isolated one in tests).
-    let before = controller.lock().unwrap().clone();
+    // B's target is edited: B's server is stopped and B cannot be started; A runs on.
+    let mut moved = edited.clone();
+    moved.instances[1].vault_path = format!("{}.moved", moved.instances[1].vault_path);
+    let saved = settings::save(&app_dir, &moved).is_ok();
+    wake.send(Msg::Act(Action::Reload));
+    step(
+        "target_change_holds_and_stops",
+        saved
+            && wait(&|all| {
+                stopped(all, b) && of(all, b).is_some_and(|s| s.hold.is_some()) && running(all, a)
+            }),
+    );
+    wake.send(Msg::InstanceAct(b.into(), InstanceOp::Start));
+    wake.send(Msg::InstanceAct(b.into(), InstanceOp::Restart));
+    std::thread::sleep(Duration::from_millis(1500));
+    step(
+        "held_instance_does_not_start",
+        stopped(&statuses(), b) && pid(b).is_none(),
+    );
+    // Stop All, then Start All: the held instance stays stopped.
+    wake.send(Msg::Act(Action::StopAll));
+    step("stop_all", wait(&|all| stopped(all, a) && stopped(all, b)));
+    wake.send(Msg::Act(Action::StartAll));
+    let started_all = wait(&|all| running(all, a));
+    std::thread::sleep(Duration::from_millis(1000));
+    step(
+        "start_all_skips_the_held_instance",
+        started_all && stopped(&statuses(), b) && pid(b).is_none(),
+    );
+    // The logon toggle, and the registry behind it (an isolated one in tests).
+    let before = probes.controller.lock().unwrap().clone();
     wake.send(Msg::Act(Action::ToggleAutostart));
-    let toggled = wait_controller(&|c| {
-        before
-            .as_ref()
-            .is_some_and(|b| c.autostart_setting != b.autostart_setting)
-    });
-    step("toggle_autostart", toggled);
+    step(
+        "toggle_autostart",
+        wait_controller(&|c| {
+            before
+                .as_ref()
+                .is_some_and(|b| c.autostart_setting != b.autostart_setting)
+        }),
+    );
     wake.send(Msg::Act(Action::ToggleAutostart));
     step(
         "toggle_autostart_back",
@@ -1192,43 +1874,99 @@ fn selftest(
                 .is_some_and(|b| c.autostart_setting == b.autostart_setting)
         }),
     );
-    wake.send(Msg::Act(Action::ToggleServerAutostart));
-    step(
-        "toggle_server_autostart",
-        wait_controller(&|c| {
-            before
-                .as_ref()
-                .is_some_and(|b| c.server_autostart_setting != b.server_autostart_setting)
-        }),
-    );
-    // The shell loses the icon behind the tray's back (NIM_DELETE): the next updates are refused
-    // and must not count as drawn. When the shell then announces a new taskbar, the latest state
-    // is drawn again.
-    let wait_render = |want: bool, seconds: u64| {
+    // The menu's lifetime (F-08): the menu is opened exactly as a click on the icon opens it (its
+    // modal loop owned by the icon's window). While it is open, the instances change (A is
+    // renamed, with an ampersand): the rebuild waits for the menu to close and is done then.
+    let wait_flag = |want: &dyn Fn() -> bool, seconds: u64| {
         let until = Instant::now() + Duration::from_secs(seconds);
         while Instant::now() < until {
-            if render_ok.load(Ordering::SeqCst) == want {
+            if want() {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
         false
     };
-    icon_loss.store(ICON_LOSS_NONE, Ordering::SeqCst);
+    // A menu can also be closed by the desktop (another window taking the foreground): such an
+    // attempt shows nothing and is made again, up to three times; each is logged.
+    let mut menu_steps = None;
+    for attempt in 1..=3 {
+        let build_before = probes.build.load(Ordering::SeqCst);
+        let deferred_before = probes.deferred.load(Ordering::SeqCst);
+        let exits_before = MENU_LOOPS_EXITED.load(Ordering::SeqCst);
+        wake.send(Msg::OpenMenuProbe);
+        if !wait_flag(&menu_open, 5) {
+            append_log(&log, &format!("selftest menu_attempt={attempt} not_opened"));
+            continue;
+        }
+        let mut renamed = moved.clone();
+        renamed.instances[0].name = format!("{} R&D {attempt}", renamed.instances[0].name);
+        let saved = settings::save(&app_dir, &renamed).is_ok();
+        wake.send(Msg::Act(Action::Reload));
+        let deferred = wait_flag(
+            &|| {
+                probes.deferred.load(Ordering::SeqCst) > deferred_before
+                    || MENU_LOOPS_EXITED.load(Ordering::SeqCst) > exits_before
+            },
+            10,
+        );
+        // Closed by the desktop before the reload reached the tray: nothing was shown.
+        let closed_early = MENU_LOOPS_EXITED.load(Ordering::SeqCst) > exits_before
+            && probes.deferred.load(Ordering::SeqCst) == deferred_before;
+        let held_back = saved
+            && deferred
+            && !closed_early
+            && menu_open()
+            && probes.build.load(Ordering::SeqCst) == build_before;
+        wake.send(Msg::CloseMenuProbe);
+        let rebuilt_after = wait_flag(
+            &|| !menu_open() && probes.build.load(Ordering::SeqCst) > build_before,
+            10,
+        );
+        append_log(
+            &log,
+            &format!(
+                "selftest menu_attempt={attempt} saved={saved} closed_early={closed_early} held_back={held_back} rebuilt_after={rebuilt_after}"
+            ),
+        );
+        if closed_early {
+            continue;
+        }
+        menu_steps = Some((held_back, rebuilt_after));
+        break;
+    }
+    step("menu_loop_seen_by_the_tray", menu_steps.is_some());
+    let (held_back, rebuilt_after) = menu_steps.unwrap_or((false, false));
+    step("rebuild_deferred_while_the_menu_is_open", held_back);
+    step("rebuild_done_once_the_menu_closed", rebuilt_after);
+    // The shell loses the icon behind the tray's back (NIM_DELETE): the next updates are refused
+    // and must not count as drawn. When the shell then announces a new taskbar, the latest state
+    // is drawn again.
+    let wait_render = |want: bool, seconds: u64| {
+        let until = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < until {
+            if probes.render_ok.load(Ordering::SeqCst) == want {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    };
+    probes.icon_loss.store(ICON_LOSS_NONE, Ordering::SeqCst);
     wake.send(Msg::InjectIconLoss);
     let injected = {
         let until = Instant::now() + Duration::from_secs(5);
-        while icon_loss.load(Ordering::SeqCst) == ICON_LOSS_NONE && Instant::now() < until {
+        while probes.icon_loss.load(Ordering::SeqCst) == ICON_LOSS_NONE && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(25));
         }
-        icon_loss.load(Ordering::SeqCst) == ICON_LOSS_DONE
+        probes.icon_loss.load(Ordering::SeqCst) == ICON_LOSS_DONE
     };
     // A failed injection is a FAIL of its own, never a pass: without the fault the two steps below
     // would check nothing (or time out on a renderer that never had anything to retry).
     step("icon_loss_injected", injected);
     if injected {
         std::thread::sleep(Duration::from_millis(300));
-        wake.send(Msg::Act(Action::Stop));
+        wake.send(Msg::Act(Action::StopAll));
         step(
             "refused_update_is_not_counted_as_drawn",
             wait_render(false, 10),
@@ -1238,10 +1976,10 @@ fn selftest(
             "retries_are_bounded_then_wait",
             wait_render(false, 1) && {
                 let until = Instant::now() + Duration::from_secs(15);
-                while !render_gave_up.load(Ordering::SeqCst) && Instant::now() < until {
+                while !probes.render_gave_up.load(Ordering::SeqCst) && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                render_gave_up.load(Ordering::SeqCst)
+                probes.render_gave_up.load(Ordering::SeqCst)
             },
         );
     } else {
@@ -1253,26 +1991,30 @@ fn selftest(
             &log,
             "selftest step=retries_are_bounded_then_wait NOT_RUN icon_loss_not_injected",
         );
-        wake.send(Msg::Act(Action::Stop));
+        wake.send(Msg::Act(Action::StopAll));
     }
     wake.send(Msg::SimulateTaskbarCreated);
     step(
         "latest_state_is_drawn_after_taskbar_created",
-        wait(&|s| s.state == ServerState::Stopped) && wait_render(true, 15),
+        wait(&|all| stopped(all, a) && stopped(all, b)) && wait_render(true, 15),
     );
     wake.send(Msg::ProbeRect);
+    // A running instance at the quit: started again, then Quit stops it with the others.
+    wake.send(Msg::InstanceAct(a.into(), InstanceOp::Start));
+    step("running_before_quit", wait(&|all| running(all, a)));
     // A write accepted just before Quit must run to its end before the quit completes: the toggle
     // is sent and Quit follows at once. The file must then hold the flipped value.
-    let expected = controller
+    let expected = probes
+        .controller
         .lock()
         .unwrap()
         .as_ref()
-        .map(|c| !c.server_autostart_setting);
+        .map(|c| !c.autostart_setting);
     append_log(
         &log,
-        &format!("selftest quit_with_write_in_flight expect_server_autostart={expected:?}"),
+        &format!("selftest quit_with_write_in_flight expect_autostart={expected:?}"),
     );
-    wake.send(Msg::Act(Action::ToggleServerAutostart));
+    wake.send(Msg::Act(Action::ToggleAutostart));
     wake.send(Msg::Quit);
     ok
 }

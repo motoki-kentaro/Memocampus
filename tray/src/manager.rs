@@ -1,0 +1,856 @@
+//! The MCP instances the tray manages (Issue #105, Slice 2B): one `Supervisor` (Issue #67, Slice 1,
+//! unchanged in what it does) per configured instance, keyed by the instance id.
+//!
+//! What the manager does: it keeps the instances of the last valid settings, creates and retires
+//! their supervisors, sends each the operations asked for it, collects their state reports and
+//! tells which settings each one was started with. It never waits: every supervisor runs on its own
+//! thread, and a command is a message to it, so one instance stopping, backing off or hanging holds
+//! up no other and no menu. It holds no lock while anything is waited for.
+//!
+//! What it never does: write the settings, an approval or a token; read the approvals; start an
+//! instance whose target changed or that was removed; start anything while the settings file is
+//! not usable; stop a process it did not start (a supervisor only ever ends its own child, through
+//! its handle).
+//!
+//! Identity. An instance is its id: the order of the settings, the name and the port are not. Every
+//! supervisor gets an incarnation number when it is created, carried by each of its reports; a report
+//! from a supervisor that has been replaced (the instance was removed and named again) is ignored, so
+//! it can never overwrite the state of the new one. (This is a process-management number, unrelated
+//! to the approval generation of Slice 2A.)
+//!
+//! Settings changes, for an instance that keeps its id:
+//! - name, description, port, Host names: kept as the saved settings; a running server keeps what it
+//!   was started with until the user restarts it ("restart needed" is shown). Nothing restarts by
+//!   itself.
+//! - `server_autostart`: read only when the tray starts; never starts or stops anything at a reload.
+//! - the target vault: **held**. Editing the file revokes no approval (Slice 2A), and approves none,
+//!   so the change is not taken as done: the tray's server of that instance is stopped, and the
+//!   instance is not started again (by a click, Start All, a restart or a crash restart) until the
+//!   target is back to the one this tray session knew it by. Confirming a new target is an approval
+//!   operation of the Native Host (Slice 2C). After the tray restarts, the hold is gone, and what
+//!   stands between the new target and any client is the approval itself: `memocampus-mcp` refuses
+//!   a target its instance is not approved for (`vault_publication_pending`), at every start.
+//! - removed from the file: its supervisor stops its server and ends; the instance stays listed as
+//!   removed, with its approval and token **not** revoked (only the Native Host's `forget_instance`
+//!   does that, Slice 2C). Named again in this session it gets a new supervisor, held if its target
+//!   is not the one first known.
+//!
+//! A new instance in the file gets a supervisor and is not started (not even with `server_autostart`:
+//! that is read at the tray's start); without an approval the server refuses it when it is started.
+//!
+//! A file that cannot be used (invalid, version 1, unknown version) changes no instance: what runs
+//! keeps running (its settings were valid and its server checks its approval itself), and nothing
+//! is started or restarted, not even after a crash, until a valid file is loaded.
+//!
+//! Concurrency (Slice 2B, review round 1). Everything a start depends on is on one **board**, behind
+//! one lock: for every supervisor (by incarnation) its instance's saved settings, its hold, whether
+//! it is retired, the supervisors of the same instance it must wait for, and what it last started
+//! with; and, for all, whether the settings file is usable and whether the tray is quitting.
+//!
+//! - The manager changes the board only in single critical sections (`write_board`): a reload is
+//!   decided first and written at once, so a supervisor never sees a target without its hold, nor
+//!   a file made usable before every instance has its new settings.
+//! - A supervisor asks the board twice per start (`supervisor::LaunchSource`): before creating the
+//!   process, and after creating it suspended and before letting it run (the commit). A change that
+//!   withdraws the right to start (a hold, a removal, an unusable file, the quit) bumps the slot's
+//!   epoch, so a start prepared before it is never committed after it: its child is ended without
+//!   having run. A start committed before it is running when the manager then sends its stop.
+//! - Lock order: the board lock is the only lock the manager and the sources take, and nothing is
+//!   waited for under it (no process is created or stopped, no supervisor is spawned or joined,
+//!   no command is sent while it is held). A supervisor's snapshot lock is never taken under it.
+//! - A removed instance's supervisor is retired for good: its slot stays retired (a new
+//!   incarnation gets a new slot), it is asked to quit (irreversible), and an instance named again
+//!   gets a new supervisor that starts nothing until every earlier supervisor of that id has ended
+//!   and seen its child exit (`supervisor::Tracker`). The new supervisor is made at once and waits
+//!   in that state, rather than being made later: the menu keeps one entry per id, the refusal is
+//!   decided under the same lock as every other, and nothing needs to be scheduled.
+
+use crate::settings::{same_target, Instance, Settings};
+use crate::state::{ErrorKind, ServerState, Snapshot};
+use crate::supervisor::{
+    Command, Discard, Finish, LaunchSource, LaunchSpec, Prepared, SpecSource, Supervisor, Tracker,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+/// Which supervisor of an instance a report comes from.
+pub type Incarnation = u64;
+
+/// Why an instance may not be started now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// Its target in the settings is not the one this session first knew it by.
+    TargetChanged,
+    /// It is no longer in the settings.
+    Removed,
+}
+
+impl Hold {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::TargetChanged => "instance_target_changed",
+            Self::Removed => "instance_removed",
+        }
+    }
+}
+
+/// Why an operation on an instance was not sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    UnknownInstance,
+    Held(Hold),
+    SettingsUnusable,
+    Quitting,
+    /// A restart of a server that does not run (it would be a start in disguise).
+    NotRunning,
+    /// The supervisor of the instance's earlier form has not ended yet.
+    PreviousNotEnded,
+}
+
+/// Makes the supervisor of one instance. The product makes one with the real launcher and an
+/// observer that reports `(id, incarnation, snapshot)` to the UI; the tests make fakes.
+pub trait Spawner {
+    fn spawn(&mut self, id: &str, incarnation: Incarnation, source: SpecSource) -> Supervisor;
+}
+
+/// What one supervisor may start.
+#[derive(Debug, Clone)]
+struct Slot {
+    /// The saved settings of the instance: what a start uses.
+    instance: Instance,
+    hold: Option<Hold>,
+    /// Its instance was removed: this supervisor never starts anything again.
+    retired: bool,
+    /// Bumped whenever the right to start is withdrawn: a start prepared under an older epoch is
+    /// not committed.
+    epoch: u64,
+    /// What its last committed start was given.
+    applied: Option<Instance>,
+    /// Earlier supervisors of the same instance that must have ended (with their children) first.
+    predecessors: Vec<Arc<Tracker>>,
+}
+
+impl Slot {
+    fn waits_for_previous(&self) -> bool {
+        self.predecessors.iter().any(|p| !p.settled())
+    }
+
+    fn previous(&self) -> Previous {
+        if self.predecessors.iter().any(|p| p.lost_a_child()) {
+            Previous::Unconfirmed
+        } else if self.waits_for_previous() {
+            Previous::Stopping
+        } else {
+            Previous::Ended
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Board {
+    /// The code of a settings file that cannot be used.
+    unusable: Option<String>,
+    quitting: bool,
+    slots: HashMap<Incarnation, Slot>,
+}
+
+impl Board {
+    /// Whether the supervisor `incarnation` may start now, and from which slot.
+    fn verdict(&self, incarnation: Incarnation) -> Result<&Slot, Discard> {
+        let removed = || Discard::Refused(ErrorKind::Held(Hold::Removed.code().into()));
+        let slot = self.slots.get(&incarnation).ok_or_else(removed)?;
+        if self.quitting {
+            return Err(Discard::Superseded);
+        }
+        if slot.retired {
+            return Err(removed());
+        }
+        if let Some(code) = &self.unusable {
+            return Err(Discard::Refused(ErrorKind::SettingsInvalid(code.clone())));
+        }
+        if let Some(hold) = slot.hold {
+            return Err(Discard::Refused(ErrorKind::Held(hold.code().into())));
+        }
+        if slot.waits_for_previous() {
+            return Err(Discard::Refused(ErrorKind::PreviousNotEnded));
+        }
+        Ok(slot)
+    }
+
+    fn revoke_all(&mut self) {
+        for slot in self.slots.values_mut() {
+            slot.epoch += 1;
+        }
+    }
+}
+
+type SharedBoard = Arc<Mutex<Board>>;
+
+fn lock(board: &SharedBoard) -> MutexGuard<'_, Board> {
+    board.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The source of one supervisor: its slot on the board.
+struct BoardSource {
+    board: SharedBoard,
+    incarnation: Incarnation,
+    /// The epoch and settings of the start being prepared.
+    prepared: Option<(u64, Instance)>,
+}
+
+impl LaunchSource for BoardSource {
+    fn prepare(&mut self) -> Result<Prepared, Discard> {
+        let board = lock(&self.board);
+        let slot = board.verdict(self.incarnation)?;
+        self.prepared = Some((slot.epoch, slot.instance.clone()));
+        Ok(Prepared {
+            spec: LaunchSpec {
+                args: slot.instance.server_args(),
+            },
+            ticket: slot.epoch,
+        })
+    }
+
+    fn commit(&mut self, ticket: u64) -> Result<(), Discard> {
+        let mut board = lock(&self.board);
+        let prepared = self.prepared.take();
+        let epoch = board.verdict(self.incarnation)?.epoch;
+        let Some((_, instance)) = prepared.filter(|(at, _)| *at == ticket && epoch == ticket)
+        else {
+            return Err(Discard::Superseded);
+        };
+        if let Some(slot) = board.slots.get_mut(&self.incarnation) {
+            slot.applied = Some(instance);
+        }
+        Ok(())
+    }
+}
+
+struct Entry {
+    saved: Instance,
+    /// The target this session first knew the instance by: the only one it may start with.
+    baseline_target: String,
+    hold: Option<Hold>,
+    /// It is no longer in the settings (its supervisor is retiring or gone).
+    removed: bool,
+    snapshot: Snapshot,
+    incarnation: Incarnation,
+    supervisor: Option<Supervisor>,
+}
+
+/// The supervisor of a removed instance, asked to quit and stopping its server on its own.
+struct Retiring {
+    id: String,
+    supervisor: Supervisor,
+    tracker: Arc<Tracker>,
+}
+
+/// One instance as the view needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub id: String,
+    pub saved: Instance,
+    pub snapshot: Snapshot,
+    pub hold: Option<Hold>,
+    /// It runs (or is starting) with server settings that differ from the saved ones.
+    pub restart_needed: bool,
+    /// It runs (or is starting) with other allowed Host names than the saved ones: the ones it was
+    /// started with are still the ones in effect.
+    pub hosts_changed: bool,
+    /// The supervisor of its earlier form (before it was removed) and that one's server.
+    pub previous: Previous,
+    pub incarnation: Incarnation,
+}
+
+/// Whether an instance named again after its removal still waits for its earlier supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Previous {
+    /// Nothing to wait for.
+    Ended,
+    /// The earlier supervisor is still stopping its server: nothing is started until it has.
+    Stopping,
+    /// The earlier supervisor could not confirm that its server ended: nothing is started in this
+    /// tray session (its job object ends that server when the tray exits).
+    Unconfirmed,
+}
+
+/// What a reload did to the instances, for the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    Added(String),
+    Updated(String),
+    TargetHeld(String),
+    TargetRestored(String),
+    Removed(String),
+    Readded(String),
+}
+
+/// The allowed Host names as a set: compared without regard to case or order (as they are matched).
+fn host_set(hosts: &[String]) -> Vec<String> {
+    let mut set: Vec<String> = hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
+    set.sort();
+    set.dedup();
+    set
+}
+
+fn hosts_differ(a: &Instance, b: &Instance) -> bool {
+    host_set(&a.allow_hosts) != host_set(&b.allow_hosts)
+}
+
+/// The fields `memocampus-mcp` reads at its start: a difference needs a restart to take effect.
+fn server_fields_differ(a: &Instance, b: &Instance) -> bool {
+    a.name != b.name
+        || a.description != b.description
+        || !same_target(&a.vault_path, &b.vault_path)
+        || a.listen_port != b.listen_port
+        || hosts_differ(a, b)
+}
+
+fn is_live(state: &ServerState) -> bool {
+    matches!(state, ServerState::Running | ServerState::Starting)
+}
+
+#[cfg(test)]
+type BoardHook = Box<dyn FnMut(&Board) + Send>;
+
+pub struct InstanceManager {
+    spawner: Box<dyn Spawner>,
+    /// In the order of the settings; removed instances after them.
+    entries: Vec<Entry>,
+    next_incarnation: Incarnation,
+    retiring: Vec<Retiring>,
+    board: SharedBoard,
+    /// A valid settings file has been applied at least once.
+    loaded: bool,
+    quitting: bool,
+    /// Bumped whenever the menu needs other items (instances added, removed, renamed, reordered).
+    layout: u64,
+    /// Tests: sees the board at the end of every critical section the manager writes in.
+    #[cfg(test)]
+    hook: Option<BoardHook>,
+}
+
+impl InstanceManager {
+    pub fn new(spawner: Box<dyn Spawner>) -> Self {
+        Self {
+            spawner,
+            entries: Vec::new(),
+            next_incarnation: 1,
+            retiring: Vec::new(),
+            board: Arc::default(),
+            loaded: false,
+            quitting: false,
+            layout: 0,
+            #[cfg(test)]
+            hook: None,
+        }
+    }
+
+    /// The only way the manager changes the board: one critical section, nothing waited for in it.
+    fn write_board<R>(&mut self, change: impl FnOnce(&mut Board) -> R) -> R {
+        let mut board = lock(&self.board);
+        let result = change(&mut board);
+        #[cfg(test)]
+        if let Some(hook) = self.hook.as_mut() {
+            hook(&board);
+        }
+        result
+    }
+
+    fn entry(&self, id: &str) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.saved.id == id)
+    }
+
+    fn next(&mut self) -> Incarnation {
+        let incarnation = self.next_incarnation;
+        self.next_incarnation += 1;
+        incarnation
+    }
+
+    fn spawn(&mut self, id: &str, incarnation: Incarnation) -> Supervisor {
+        let source = BoardSource {
+            board: Arc::clone(&self.board),
+            incarnation,
+            prepared: None,
+        };
+        self.spawner.spawn(id, incarnation, Box::new(source))
+    }
+
+    /// The trackers of every earlier supervisor of `id` that may not have ended with its child.
+    fn predecessors(&self, id: &str) -> Vec<Arc<Tracker>> {
+        self.retiring
+            .iter()
+            .filter(|r| r.id == id && !r.tracker.settled())
+            .map(|r| Arc::clone(&r.tracker))
+            .collect()
+    }
+
+    /// Takes a valid settings file as the saved settings (see the module notes for what each kind
+    /// of change does). Decided first, then written to the board at once; the supervisors are made,
+    /// stopped and retired only after that. Returns what changed, for the log.
+    pub fn apply(&mut self, settings: &Settings) -> Vec<Change> {
+        let mut changes = Vec::new();
+        if self.quitting {
+            return changes;
+        }
+        let before = self.layout_key();
+        let mut inserts: Vec<(Incarnation, Slot)> = Vec::new();
+        // (incarnation, settings, hold, withdraw the right to start)
+        let mut updates: Vec<(Incarnation, Instance, Option<Hold>, bool)> = Vec::new();
+        let mut retired: Vec<Incarnation> = Vec::new();
+        let mut to_spawn: Vec<(String, Incarnation)> = Vec::new();
+        let mut to_halt: Vec<String> = Vec::new();
+        let mut to_quit: Vec<(String, Supervisor)> = Vec::new();
+        for wanted in &settings.instances {
+            let at = self.entries.iter().position(|e| e.saved.id == wanted.id);
+            match at {
+                None => {
+                    let incarnation = self.next();
+                    inserts.push((
+                        incarnation,
+                        Slot {
+                            instance: wanted.clone(),
+                            hold: None,
+                            retired: false,
+                            epoch: 0,
+                            applied: None,
+                            predecessors: Vec::new(),
+                        },
+                    ));
+                    self.entries.push(Entry {
+                        saved: wanted.clone(),
+                        baseline_target: wanted.vault_path.clone(),
+                        hold: None,
+                        removed: false,
+                        snapshot: Snapshot::initial(),
+                        incarnation,
+                        supervisor: None,
+                    });
+                    to_spawn.push((wanted.id.clone(), incarnation));
+                    changes.push(Change::Added(wanted.id.clone()));
+                }
+                Some(at) if self.entries[at].removed => {
+                    // Named again after its removal: a new supervisor with a slot of its own (a new
+                    // incarnation), so nothing of the old one carries over, and it waits for the old
+                    // one to have ended before it starts anything.
+                    let incarnation = self.next();
+                    let predecessors = self.predecessors(&wanted.id);
+                    let entry = &mut self.entries[at];
+                    let hold = (!same_target(&entry.baseline_target, &wanted.vault_path))
+                        .then_some(Hold::TargetChanged);
+                    inserts.push((
+                        incarnation,
+                        Slot {
+                            instance: wanted.clone(),
+                            hold,
+                            retired: false,
+                            epoch: 0,
+                            applied: None,
+                            predecessors,
+                        },
+                    ));
+                    entry.saved = wanted.clone();
+                    entry.hold = hold;
+                    entry.removed = false;
+                    entry.incarnation = incarnation;
+                    entry.snapshot = Snapshot::initial();
+                    to_spawn.push((wanted.id.clone(), incarnation));
+                    changes.push(Change::Readded(wanted.id.clone()));
+                    if hold.is_some() {
+                        changes.push(Change::TargetHeld(wanted.id.clone()));
+                    }
+                }
+                Some(at) => {
+                    let entry = &mut self.entries[at];
+                    let hold = (!same_target(&entry.baseline_target, &wanted.vault_path))
+                        .then_some(Hold::TargetChanged);
+                    let was = entry.hold;
+                    entry.saved = wanted.clone();
+                    entry.hold = hold;
+                    let withdrawn = was.is_none() && hold.is_some();
+                    updates.push((entry.incarnation, wanted.clone(), hold, withdrawn));
+                    match (was, hold) {
+                        (Some(_), None) => changes.push(Change::TargetRestored(wanted.id.clone())),
+                        (Some(_), Some(_)) => {}
+                        (None, Some(_)) => {
+                            // Its server is not left running on the previous target.
+                            to_halt.push(wanted.id.clone());
+                            changes.push(Change::TargetHeld(wanted.id.clone()));
+                        }
+                        (None, None) => changes.push(Change::Updated(wanted.id.clone())),
+                    }
+                }
+            }
+        }
+        // Instances no longer in the file: their supervisors are retired for good.
+        for entry in &mut self.entries {
+            if entry.removed || settings.instance(&entry.saved.id).is_some() {
+                continue;
+            }
+            entry.removed = true;
+            entry.hold = Some(Hold::Removed);
+            retired.push(entry.incarnation);
+            if let Some(supervisor) = entry.supervisor.take() {
+                to_quit.push((entry.saved.id.clone(), supervisor));
+            }
+            changes.push(Change::Removed(entry.saved.id.clone()));
+        }
+        // The whole reload, at once; the file is usable again only with it.
+        self.write_board(|board| {
+            for (incarnation, slot) in inserts {
+                board.slots.insert(incarnation, slot);
+            }
+            for (incarnation, instance, hold, withdrawn) in updates {
+                if let Some(slot) = board.slots.get_mut(&incarnation) {
+                    slot.instance = instance;
+                    slot.hold = hold;
+                    if withdrawn {
+                        slot.epoch += 1;
+                    }
+                }
+            }
+            for incarnation in retired {
+                if let Some(slot) = board.slots.get_mut(&incarnation) {
+                    slot.retired = true;
+                    slot.hold = Some(Hold::Removed);
+                    slot.epoch += 1;
+                }
+            }
+            board.unusable = None;
+        });
+        // Then, outside the lock: the new supervisors, the stops, the retirements.
+        for (id, incarnation) in to_spawn {
+            let supervisor = self.spawn(&id, incarnation);
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.saved.id == id) {
+                entry.supervisor = Some(supervisor);
+            }
+        }
+        for id in to_halt {
+            if let Some(supervisor) = self.entry(&id).and_then(|e| e.supervisor.as_ref()) {
+                supervisor.send(Command::Halt);
+            }
+        }
+        for (id, supervisor) in to_quit {
+            supervisor.request_quit();
+            let tracker = supervisor.tracker();
+            self.retiring.push(Retiring {
+                id,
+                supervisor,
+                tracker,
+            });
+        }
+        // The settings' order; removed instances after them, in the order they were.
+        self.entries.sort_by_key(|entry| {
+            settings
+                .instances
+                .iter()
+                .position(|instance| instance.id == entry.saved.id)
+                .unwrap_or(usize::MAX)
+        });
+        self.loaded = true;
+        if self.layout_key() != before {
+            self.layout += 1;
+        }
+        self.prune_retired();
+        changes
+    }
+
+    /// The settings file could not be used: nothing changes for any instance, and nothing is
+    /// started until a valid file is loaded (a start already prepared is not committed either).
+    pub fn load_failed(&mut self, code: &str) {
+        if self.quitting {
+            return;
+        }
+        self.write_board(|board| {
+            board.unusable = Some(code.to_owned());
+            board.revoke_all();
+        });
+    }
+
+    pub fn settings_error(&self) -> Option<String> {
+        lock(&self.board).unusable.clone()
+    }
+
+    /// A valid settings file has been applied (so an invalid one now leaves earlier settings in
+    /// force, rather than none).
+    pub fn has_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    /// Changes when the menu needs other items.
+    pub fn layout(&self) -> u64 {
+        self.layout
+    }
+
+    fn layout_key(&self) -> Vec<(String, String, bool)> {
+        self.entries
+            .iter()
+            .map(|e| (e.saved.id.clone(), e.saved.name.clone(), e.removed))
+            .collect()
+    }
+
+    /// Joins the retired supervisors that have ended with their children seen to exit. One that
+    /// could not confirm its child's exit is kept: an instance named again keeps waiting for it.
+    fn prune_retired(&mut self) {
+        let (done, busy): (Vec<_>, Vec<_>) = std::mem::take(&mut self.retiring)
+            .into_iter()
+            .partition(|r| r.supervisor.is_finished() && r.tracker.settled());
+        self.retiring = busy;
+        // Ended already: joining them returns at once.
+        for retired in done {
+            retired.supervisor.shutdown();
+        }
+    }
+
+    /// A state report from a supervisor. Taken only from the instance's current supervisor (or, for
+    /// a removed instance, from the one that is stopping its server), and only if it is newer than
+    /// the last one taken; anything else is dropped.
+    pub fn on_snapshot(&mut self, id: &str, incarnation: Incarnation, snapshot: Snapshot) -> bool {
+        self.prune_retired();
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.saved.id == id && entry.incarnation == incarnation)
+        else {
+            return false;
+        };
+        if snapshot.seq <= entry.snapshot.seq {
+            return false; // the same or an older report of the same supervisor, delivered late
+        }
+        entry.snapshot = snapshot;
+        true
+    }
+
+    fn startable(&self, id: &str) -> Result<&Supervisor, Refusal> {
+        if self.quitting {
+            return Err(Refusal::Quitting);
+        }
+        let entry = self.entry(id).ok_or(Refusal::UnknownInstance)?;
+        if entry.removed {
+            return Err(Refusal::Held(Hold::Removed));
+        }
+        if let Some(hold) = entry.hold {
+            return Err(Refusal::Held(hold));
+        }
+        {
+            let board = lock(&self.board);
+            if board.unusable.is_some() {
+                return Err(Refusal::SettingsUnusable);
+            }
+            if board
+                .slots
+                .get(&entry.incarnation)
+                .is_some_and(Slot::waits_for_previous)
+            {
+                return Err(Refusal::PreviousNotEnded);
+            }
+        }
+        entry
+            .supervisor
+            .as_ref()
+            .ok_or(Refusal::Held(Hold::Removed))
+    }
+
+    pub fn start(&self, id: &str) -> Result<(), Refusal> {
+        self.startable(id)?.send(Command::Start);
+        Ok(())
+    }
+
+    /// Restarts a server that runs (`Running`, as the menu offers it; not one still starting).
+    /// Checked when the click arrives, not when the menu was drawn: a server that has stopped
+    /// meanwhile is not started by it.
+    pub fn restart(&self, id: &str) -> Result<(), Refusal> {
+        let supervisor = self.startable(id)?;
+        if !self
+            .entry(id)
+            .is_some_and(|e| e.snapshot.state == ServerState::Running)
+        {
+            return Err(Refusal::NotRunning);
+        }
+        supervisor.send(Command::Restart);
+        Ok(())
+    }
+
+    /// Stopping is always allowed for an instance in the settings (a held one included): it only
+    /// ever ends the tray's own child, cancels a pending restart and acknowledges an error.
+    pub fn stop(&self, id: &str) -> Result<(), Refusal> {
+        if self.quitting {
+            return Err(Refusal::Quitting);
+        }
+        let entry = self.entry(id).ok_or(Refusal::UnknownInstance)?;
+        match (&entry.supervisor, entry.removed) {
+            (Some(supervisor), false) => supervisor.send(Command::Stop),
+            _ => return Err(Refusal::Held(Hold::Removed)),
+        }
+        Ok(())
+    }
+
+    /// The instances Start All would start: stopped or in error, not held, settings usable.
+    fn start_all_targets(&self) -> Vec<&Entry> {
+        if self.quitting || self.settings_error().is_some() {
+            return Vec::new();
+        }
+        let board = lock(&self.board);
+        self.entries
+            .iter()
+            .filter(|entry| {
+                !entry.removed
+                    && entry.hold.is_none()
+                    && entry.supervisor.is_some()
+                    && !board
+                        .slots
+                        .get(&entry.incarnation)
+                        .is_some_and(Slot::waits_for_previous)
+                    && matches!(
+                        entry.snapshot.state,
+                        ServerState::Stopped | ServerState::Error(_)
+                    )
+            })
+            .collect()
+    }
+
+    /// Starts every instance that is stopped or in error and may be started; a running one is not
+    /// restarted, a held one is skipped. Returns the ids it asked to start.
+    pub fn start_all(&self) -> Vec<String> {
+        let targets = self.start_all_targets();
+        for entry in &targets {
+            if let Some(supervisor) = &entry.supervisor {
+                supervisor.send(Command::Start);
+            }
+        }
+        targets.iter().map(|entry| entry.saved.id.clone()).collect()
+    }
+
+    /// Asks every supervisor to stop its server and to cancel a pending restart, each on its own:
+    /// nobody waits for anybody. An error that is shown stays shown (`Command::Halt`).
+    pub fn stop_all(&self) -> Vec<String> {
+        if self.quitting {
+            return Vec::new();
+        }
+        let mut asked = Vec::new();
+        for entry in self.entries.iter().filter(|e| !e.removed) {
+            if let Some(supervisor) = &entry.supervisor {
+                supervisor.send(Command::Halt);
+                asked.push(entry.saved.id.clone());
+            }
+        }
+        asked
+    }
+
+    /// At the tray's start, once: the instances whose `server_autostart` is on. Each start is its
+    /// own; one that fails says so in its own state and keeps no other from starting.
+    pub fn autostart(&self) -> Vec<String> {
+        if self.quitting || self.settings_error().is_some() {
+            return Vec::new();
+        }
+        let mut started = Vec::new();
+        for entry in &self.entries {
+            if entry.saved.server_autostart && entry.hold.is_none() && !entry.removed {
+                if let Some(supervisor) = &entry.supervisor {
+                    supervisor.send(Command::Start);
+                    started.push(entry.saved.id.clone());
+                }
+            }
+        }
+        started
+    }
+
+    pub fn can_start_all(&self) -> bool {
+        !self.start_all_targets().is_empty()
+    }
+
+    pub fn can_stop_all(&self) -> bool {
+        !self.quitting
+            && self.entries.iter().any(|entry| {
+                !entry.removed
+                    && (is_live(&entry.snapshot.state)
+                        || matches!(
+                            entry.snapshot.state,
+                            ServerState::Error(ErrorKind::Crashed {
+                                will_restart: true,
+                                ..
+                            })
+                        ))
+            })
+    }
+
+    pub fn statuses(&self) -> Vec<Status> {
+        let board = lock(&self.board);
+        self.entries
+            .iter()
+            .map(|entry| {
+                let slot = board.slots.get(&entry.incarnation);
+                let applied = slot.and_then(|slot| slot.applied.as_ref());
+                let live = is_live(&entry.snapshot.state);
+                Status {
+                    id: entry.saved.id.clone(),
+                    saved: entry.saved.clone(),
+                    snapshot: entry.snapshot.clone(),
+                    hold: entry.hold,
+                    restart_needed: live
+                        && applied
+                            .is_some_and(|applied| server_fields_differ(applied, &entry.saved)),
+                    hosts_changed: live
+                        && applied.is_some_and(|applied| hosts_differ(applied, &entry.saved)),
+                    previous: match slot {
+                        Some(slot) if !entry.removed => slot.previous(),
+                        _ => Previous::Ended,
+                    },
+                    incarnation: entry.incarnation,
+                }
+            })
+            .collect()
+    }
+
+    pub fn is_quitting(&self) -> bool {
+        self.quitting
+    }
+
+    /// The quit begins, irreversibly: no operation is accepted any more, no start is committed any
+    /// more (the board says so first), and every supervisor (those of removed instances included)
+    /// is asked to stop its server and end, all at once. They are handed over to be waited for off
+    /// this thread (`finish_all`).
+    pub fn begin_quit(&mut self) -> Vec<Supervisor> {
+        self.quitting = true;
+        self.write_board(|board| {
+            board.quitting = true;
+            board.revoke_all();
+        });
+        let mut all: Vec<Supervisor> = self
+            .entries
+            .iter_mut()
+            .filter_map(|entry| entry.supervisor.take())
+            .collect();
+        all.extend(self.retiring.drain(..).map(|r| r.supervisor));
+        for supervisor in &all {
+            supervisor.request_quit();
+        }
+        all
+    }
+}
+
+/// Waits for every supervisor to finish its stop, together, until `deadline` at the latest: the
+/// wait is as long as the slowest stop (each bounded by its own stop and kill timeouts), never their
+/// sum. `true` only when every one ended cleanly (`Finish::Clean`): one that ran out of time,
+/// panicked or could not confirm its child's exit makes the quit incomplete (exit code 7, in the
+/// tray and in the headless host alike).
+pub fn finish_all(supervisors: Vec<Supervisor>, deadline: Instant) -> bool {
+    finish_each(supervisors, deadline)
+        .iter()
+        .all(|finish| *finish == Finish::Clean)
+}
+
+/// `finish_all`, with how each one ended.
+pub fn finish_each(supervisors: Vec<Supervisor>, deadline: Instant) -> Vec<Finish> {
+    for supervisor in &supervisors {
+        supervisor.request_quit();
+    }
+    supervisors
+        .into_iter()
+        .map(|supervisor| supervisor.finish_by(deadline))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

@@ -2067,11 +2067,11 @@ fn an_unapproved_instance_makes_no_directory_no_token_and_listens_nowhere() {
 #[cfg(windows)]
 mod management {
     use super::*;
-    use memocampus_tray::settings::{Settings, VaultMode};
+    use memocampus_tray::settings::Instance;
     use memocampus_tray::state::{
         ErrorKind, LastExit, RestartPolicy, ServerState, Snapshot, VaultStatus,
     };
-    use memocampus_tray::supervisor::{Command as Order, Supervisor, Timings};
+    use memocampus_tray::supervisor::{Command as Order, LaunchSpec, Supervisor, Timings};
     use memocampus_tray::winproc::WinLauncher;
     use std::fs::File;
     use std::os::windows::io::FromRawHandle;
@@ -2405,8 +2405,9 @@ mod management {
             .port()
     }
 
-    /// The tray of Slice 2A as it is: its settings name no instance, so it adds none.
-    fn bare_launcher(env: &Env) -> WinLauncher {
+    /// The tray's launcher, pointed at this test's isolated application directory. What to start
+    /// (the instance, its target, its port) comes from the tray's settings, as in the product.
+    fn launcher(env: &Env) -> WinLauncher {
         let mut launcher = WinLauncher::new(PathBuf::from(EXE));
         launcher.env = vec![
             ("MEMOCAMPUS_APP_DIR".into(), Some(env.app.clone().into())),
@@ -2419,27 +2420,33 @@ mod management {
         launcher
     }
 
-    /// Issue #105, Slice 2A: the instance and its target, which the tray will take from its own
-    /// settings in a later slice, given here by the launcher's test-only arguments.
-    fn launcher(env: &Env) -> WinLauncher {
-        let mut launcher = bare_launcher(env);
-        launcher.extra_args = vec![
-            "--instance".into(),
-            INSTANCE.into(),
-            "--vault".into(),
-            env.vault.clone().into(),
-        ];
-        launcher
+    /// One instance of `tray-settings.json` version 2 (Issue #105, Slice 2B), with a name and a
+    /// description the server must take as they are, and an extra Host name.
+    fn instance_for(id: &str, vault: &Path, port: u16) -> Instance {
+        Instance {
+            id: id.into(),
+            name: "テスト Instance".into(),
+            description: Some("Integration test, 統合".into()),
+            vault_path: vault.to_string_lossy().into_owned(),
+            listen_port: port,
+            allow_hosts: vec!["muse.example.ts.net:443".into()],
+            server_autostart: true,
+        }
     }
 
-    fn supervise(env: &Env, settings: Settings) -> Supervisor {
-        supervise_with(launcher(env), settings)
+    fn instance_on(env: &Env, port: u16) -> Instance {
+        instance_for(INSTANCE, &env.vault, port)
     }
 
-    fn supervise_with(launcher: WinLauncher, settings: Settings) -> Supervisor {
+    /// The tray's supervisor for one instance, started with exactly the arguments the tray makes.
+    fn supervise(env: &Env, instance: Instance) -> Supervisor {
         Supervisor::spawn(
-            Box::new(launcher),
-            Box::new(move || Ok(settings.clone())),
+            Box::new(launcher(env)),
+            Box::new(move || {
+                Ok(LaunchSpec {
+                    args: instance.server_args(),
+                })
+            }),
             Timings::standard(),
             RestartPolicy::standard(),
             Box::new(|_| {}),
@@ -2459,11 +2466,18 @@ mod management {
         last
     }
 
-    fn settings_on(port: u16) -> Settings {
-        Settings {
-            listen_port: port,
-            ..Settings::default()
-        }
+    fn reads(port: u16, token: &str) -> u16 {
+        raw(
+            port,
+            "POST",
+            "/mcp",
+            &[
+                ("Authorization", &format!("Bearer {token}")),
+                ("MCP-Protocol-Version", LEGACY),
+            ],
+            &call_body(1, "memocampus_get_domain_stats", &json!({"limit": 1})).to_string(),
+        )
+        .status
     }
 
     #[test]
@@ -2471,24 +2485,18 @@ mod management {
         let env = Env::new();
         env.seed();
         let port = free_port();
-        let supervisor = supervise(&env, settings_on(port));
+        let supervisor = supervise(&env, instance_on(&env, port));
         supervisor.send(Order::Start);
         let up = wait_for(&supervisor, "running", |s| s.state == ServerState::Running);
         assert_eq!(up.port, Some(port));
         // Up is all the tray knows: it does not claim the vault is readable.
         assert_eq!(up.vault, VaultStatus::Unknown);
         let pid = up.pid.unwrap();
-        let ok = raw(
-            port,
-            "POST",
-            "/mcp",
-            &[
-                ("Authorization", &format!("Bearer {}", env.token())),
-                ("MCP-Protocol-Version", LEGACY),
-            ],
-            &call_body(1, "memocampus_get_domain_stats", &json!({"limit": 1})).to_string(),
+        assert_eq!(
+            reads(port, &env.token()),
+            200,
+            "the managed server serves as any other"
         );
-        assert_eq!(ok.status, 200, "the managed server serves as any other");
 
         supervisor.send(Order::Stop);
         let stopped = wait_for(&supervisor, "stopped", |s| s.state == ServerState::Stopped);
@@ -2514,6 +2522,12 @@ mod management {
         println!("startup_context of the supervised server: {started}");
         assert_eq!(started["console_window"], false, "{started}");
         assert_eq!(started["console_processes"], 0, "{started}");
+        // The instance it was started as is the one in the settings.
+        let init = events
+            .iter()
+            .find(|e| e["event"] == "vault_init_start")
+            .unwrap();
+        assert_eq!(init["instance"], INSTANCE, "{init}");
 
         // And it starts again on the same port.
         supervisor.send(Order::Start);
@@ -2535,7 +2549,7 @@ mod management {
             let env = Env::new();
             env.seed();
             publish(&env.app, &env.vault, state);
-            let supervisor = supervise(&env, settings_on(free_port()));
+            let supervisor = supervise(&env, instance_on(&env, free_port()));
             supervisor.send(Order::Start);
             let end = wait_for(&supervisor, "error", |s| {
                 matches!(s.state, ServerState::Error(_))
@@ -2554,7 +2568,7 @@ mod management {
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        let supervisor = supervise(&env, settings_on(free_port()));
+        let supervisor = supervise(&env, instance_on(&env, free_port()));
         supervisor.send(Order::Start);
         let end = wait_for(&supervisor, "error", |s| {
             matches!(s.state, ServerState::Error(_))
@@ -2578,91 +2592,125 @@ mod management {
         assert!(!env.app.join("mcp").exists());
     }
 
-    /// Issue #105, Slice 2A: the tray as it is today names no instance and, by default, no vault.
-    /// The server refuses such a start before it reads or makes anything: no fallback to any active
-    /// vault, no made-up instance. The tray shows an error, never "running".
+    /// Issue #105, Slice 2B: the settings name the target, the approval decides. A target the
+    /// instance is not approved for (another file, a copy, the target of an edited settings file
+    /// after the tray restarted) is refused by the server at its start, never served; editing the
+    /// settings revokes nothing either: the approved target still runs. Another instance id with
+    /// the approved file is not approved by it.
     #[test]
-    fn the_tray_of_this_slice_cannot_start_a_server_without_an_instance() {
+    fn only_the_target_the_instance_is_approved_for_is_ever_served_whatever_the_settings_say() {
         let env = Env::new();
         env.seed();
-        let port = free_port();
-        for settings in [
-            settings_on(port),
-            Settings {
-                listen_port: port,
-                vault_mode: VaultMode::Pinned,
-                pinned_vault_path: Some(env.vault.to_string_lossy().into_owned()),
-                ..Settings::default()
-            },
-        ] {
-            let supervisor = supervise_with(bare_launcher(&env), settings);
+        let other = env.dir.join("other.sqlite3");
+        fs::copy(&env.vault, &other).unwrap();
+        for (id, vault) in [(INSTANCE, other.as_path()), (SECOND, env.vault.as_path())] {
+            let port = free_port();
+            let supervisor = supervise(&env, instance_for(id, vault, port));
             supervisor.send(Order::Start);
             let end = wait_for(&supervisor, "error", |s| {
                 matches!(s.state, ServerState::Error(_))
             });
-            assert!(
-                matches!(end.state, ServerState::Error(ErrorKind::StartRefused(_))),
-                "{:?}",
-                end.state
+            assert_eq!(
+                end.state,
+                ServerState::Error(ErrorKind::VaultRefused("vault_publication_pending".into())),
+                "{id} {vault:?}"
             );
-            assert_eq!(end.pid, None);
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                matches!(supervisor.snapshot().state, ServerState::Error(_)),
+                "a refusal is not retried"
+            );
+            assert!(
+                TcpStream::connect(("127.0.0.1", port)).is_err(),
+                "never listened"
+            );
             supervisor.shutdown();
         }
         assert!(
-            TcpStream::connect(("127.0.0.1", port)).is_err(),
-            "never listened"
+            !token_path(&env.app, SECOND).exists(),
+            "no token for an instance without an approval"
         );
-        assert!(
-            !env.app.join("mcp").exists(),
-            "no token, no instance directory"
-        );
-    }
-
-    #[test]
-    fn a_pinned_vault_does_not_widen_what_the_server_may_read() {
-        let env = Env::new();
-        env.seed();
-        // Only the instance comes from the launcher here; the target from the tray's settings.
-        let instance_only = || {
-            let mut launcher = bare_launcher(&env);
-            launcher.extra_args = vec!["--instance".into(), INSTANCE.into()];
-            launcher
-        };
-        // The pinned file is the instance's approved target: it runs.
+        // The approved target, unchanged by any of that, still runs.
         let port = free_port();
-        let supervisor = supervise_with(
-            instance_only(),
-            Settings {
-                listen_port: port,
-                vault_mode: VaultMode::Pinned,
-                pinned_vault_path: Some(env.vault.to_string_lossy().into_owned()),
-                ..Settings::default()
-            },
-        );
+        let supervisor = supervise(&env, instance_on(&env, port));
         supervisor.send(Order::Start);
         wait_for(&supervisor, "running", |s| s.state == ServerState::Running);
+        assert_eq!(reads(port, &env.token()), 200);
         supervisor.shutdown();
+    }
 
-        // Another file (a copy) is not approved, however it is pinned.
-        let other = env.dir.join("other.sqlite3");
-        fs::copy(&env.vault, &other).unwrap();
-        let supervisor = supervise_with(
-            instance_only(),
-            Settings {
-                listen_port: free_port(),
-                vault_mode: VaultMode::Pinned,
-                pinned_vault_path: Some(other.to_string_lossy().into_owned()),
-                ..Settings::default()
-            },
-        );
+    /// The tray's arguments reach the server intact: a target whose path has a space and Japanese
+    /// letters, a name and a description of the same kind, an extra Host name.
+    #[test]
+    fn a_target_path_with_spaces_and_japanese_reaches_the_server_as_it_is() {
+        let env = Env::new();
+        env.seed();
+        let folder = env.dir.join("My Vaults").join("日本語 フォルダ");
+        fs::create_dir_all(&folder).unwrap();
+        let vault = folder.join("個人 vault.sqlite3");
+        fs::copy(&env.vault, &vault).unwrap();
+        approve_for(&env.app, SECOND, &vault);
+        let port = free_port();
+        let supervisor = supervise(&env, instance_for(SECOND, &vault, port));
         supervisor.send(Order::Start);
-        let end = wait_for(&supervisor, "error", |s| {
-            matches!(s.state, ServerState::Error(_))
+        let up = wait_for(&supervisor, "running", |s| s.state == ServerState::Running);
+        assert_eq!(up.port, Some(port));
+        assert_eq!(reads(port, &env.token_of(SECOND)), 200);
+        // The extra Host name was taken as an argument: it is accepted, another one is not.
+        let through = |host: &str| {
+            raw(
+                port,
+                "POST",
+                "/mcp",
+                &[
+                    ("Host", host),
+                    ("Authorization", &format!("Bearer {}", env.token_of(SECOND))),
+                    ("MCP-Protocol-Version", LEGACY),
+                ],
+                &call_body(1, "memocampus_get_domain_stats", &json!({"limit": 1})).to_string(),
+            )
+            .status
+        };
+        assert_eq!(through("muse.example.ts.net:443"), 200);
+        assert_eq!(through("other.example.net:443"), 403);
+        supervisor.shutdown();
+    }
+
+    /// Two instances, as the tray runs them: two supervisors, two servers, two ports, two tokens.
+    /// Stopping one leaves the other serving.
+    #[test]
+    fn two_instances_run_side_by_side_and_stop_independently() {
+        let env = Env::new();
+        env.seed();
+        // The same vault may be approved for two instances: each has its own approval and token.
+        approve_for(&env.app, SECOND, &env.vault);
+        let (one, two) = (free_port(), free_port());
+        let first = supervise(&env, instance_for(INSTANCE, &env.vault, one));
+        let second = supervise(&env, instance_for(SECOND, &env.vault, two));
+        first.send(Order::Start);
+        second.send(Order::Start);
+        let a = wait_for(&first, "the first running", |s| {
+            s.state == ServerState::Running
         });
-        assert_eq!(
-            end.state,
-            ServerState::Error(ErrorKind::VaultRefused("vault_publication_pending".into()))
-        );
+        let b = wait_for(&second, "the second running", |s| {
+            s.state == ServerState::Running
+        });
+        assert_ne!(a.pid, b.pid);
+        assert_ne!(env.token_of(INSTANCE), env.token_of(SECOND));
+        assert_eq!(reads(one, &env.token_of(INSTANCE)), 200);
+        assert_eq!(reads(two, &env.token_of(SECOND)), 200);
+        // Each token is its own instance's only.
+        assert_eq!(reads(one, &env.token_of(SECOND)), 401);
+        first.send(Order::Stop);
+        wait_for(&first, "the first stopped", |s| {
+            s.state == ServerState::Stopped
+        });
+        assert!(TcpStream::connect(("127.0.0.1", one)).is_err());
+        assert_eq!(second.snapshot().state, ServerState::Running);
+        assert_eq!(second.snapshot().pid, b.pid);
+        assert_eq!(reads(two, &env.token_of(SECOND)), 200);
+        second.shutdown();
+        first.shutdown();
     }
 
     #[test]
@@ -2671,7 +2719,7 @@ mod management {
         env.seed();
         let holder = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = holder.local_addr().unwrap().port();
-        let supervisor = supervise(&env, settings_on(port));
+        let supervisor = supervise(&env, instance_on(&env, port));
         supervisor.send(Order::Start);
         let end = wait_for(&supervisor, "error", |s| {
             matches!(s.state, ServerState::Error(_))
@@ -2703,7 +2751,7 @@ mod management {
         // Another server of the same program holds the port (this is "the user's own" server).
         let outsider = Server::start(&env, "127.0.0.1:0");
         let port = outsider.port;
-        let supervisor = supervise(&env, settings_on(port));
+        let supervisor = supervise(&env, instance_on(&env, port));
         supervisor.send(Order::Start);
         let end = wait_for(&supervisor, "error", |s| {
             matches!(s.state, ServerState::Error(_))
@@ -2745,16 +2793,14 @@ mod management {
             ("LOCALAPPDATA".into(), Some(local.into())),
             ("MEMOCAMPUS_DB".into(), None),
         ];
-        launcher.extra_args = vec![
-            "--instance".into(),
-            INSTANCE.into(),
-            "--vault".into(),
-            vault.into(),
-        ];
-        let settings = settings_on(port.parse().unwrap());
+        let instance = instance_for(INSTANCE, Path::new(&vault), port.parse().unwrap());
         let supervisor = Supervisor::spawn(
             Box::new(launcher),
-            Box::new(move || Ok(settings.clone())),
+            Box::new(move || {
+                Ok(LaunchSpec {
+                    args: instance.server_args(),
+                })
+            }),
             Timings::standard(),
             RestartPolicy::standard(),
             Box::new(|_| {}),

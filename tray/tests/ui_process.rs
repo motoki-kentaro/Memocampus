@@ -210,6 +210,55 @@ fn real_run_value() -> Option<String> {
     WinRegistry::user().run_value().unwrap()
 }
 
+const A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const B: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+/// An isolated application directory whose settings name two instances, "Alpha" (A) and "Beta" (B),
+/// both starting with the tray unless `b_autostart` is off. Their targets are files that need not
+/// exist: the stand-in server reads nothing.
+fn app_with_two(dir: &Temp, b_autostart: bool) -> PathBuf {
+    let app = dir.0.join("app");
+    fs::create_dir_all(&app).unwrap();
+    let instance = |id: &str, name: &str, port: u16, server_autostart: bool| settings::Instance {
+        id: id.into(),
+        name: name.into(),
+        description: None,
+        vault_path: dir
+            .0
+            .join(format!("{name}.sqlite3"))
+            .to_string_lossy()
+            .into_owned(),
+        listen_port: port,
+        allow_hosts: Vec::new(),
+        server_autostart,
+    };
+    settings::save(
+        &app,
+        &settings::Settings {
+            instances: vec![
+                instance(A, "Alpha", 8765, true),
+                instance(B, "Beta", 8766, b_autostart),
+            ],
+            ..settings::Settings::default()
+        },
+    )
+    .unwrap();
+    app
+}
+
+/// The instance each start of the stand-in was for.
+fn started_instances(run: &Run) -> Vec<String> {
+    fs::read_to_string(&run.starts)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            line.split_whitespace()
+                .find_map(|word| word.strip_prefix("instance="))
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
 #[test]
 #[cfg_attr(
     feature = "no-desktop",
@@ -223,26 +272,35 @@ fn the_scripted_menu_actions_drive_the_server_and_the_settings_and_the_tray_quit
         .registry
         .put_other("SomeOtherApp", "\"C:\\Other\\other.exe\" --flag")
         .unwrap();
-    let mut run = tray("serve", &registry, &["--selftest"], None);
+    let apps = Temp::new("selftest-app");
+    let app = app_with_two(&apps, true);
+    let mut run = tray("serve", &registry, &["--selftest"], Some(&app));
     require_icon(&run);
     let status = run.child.0.wait().unwrap();
     let log = run.log();
     assert_eq!(status.code(), Some(0), "{log}");
     for step in [
-        "running_after_start",
-        "stop",
+        "both_running_after_start",
+        "stop_one_leaves_the_other",
         "stays_stopped_after_manual_stop",
-        "start",
-        "restart_new_process",
-        "toggle_autostart",
-        "toggle_autostart_back",
-        "toggle_server_autostart",
+        "start_one",
+        "restart_one_new_process",
         "restart_notice_after_edit",
         "restart_applies_edit_and_clears_notice",
+        "target_change_holds_and_stops",
+        "held_instance_does_not_start",
+        "stop_all",
+        "start_all_skips_the_held_instance",
+        "toggle_autostart",
+        "toggle_autostart_back",
+        "menu_loop_seen_by_the_tray",
+        "rebuild_deferred_while_the_menu_is_open",
+        "rebuild_done_once_the_menu_closed",
         "icon_loss_injected",
         "refused_update_is_not_counted_as_drawn",
         "retries_are_bounded_then_wait",
         "latest_state_is_drawn_after_taskbar_created",
+        "running_before_quit",
     ] {
         assert!(
             log.contains(&format!("selftest step={step} ok")),
@@ -250,6 +308,30 @@ fn the_scripted_menu_actions_drive_the_server_and_the_settings_and_the_tray_quit
         );
     }
     assert!(!log.contains("FAIL"), "{log}");
+    // F-08: the tray watched the menu's modal loop through the icon's window, deferred the rebuild
+    // while the menu was open, and built the new menu only after it had closed.
+    let watched = log
+        .find("menu_loop_watch=true")
+        .expect("the loop is watched");
+    let deferred = log
+        .find("menu_rebuild_deferred menu_open=true")
+        .unwrap_or_else(|| panic!("no deferred rebuild: {log}"));
+    let closed = log[deferred..]
+        .find("menu_closed")
+        .map(|at| deferred + at)
+        .unwrap_or_else(|| panic!("the menu never closed: {log}"));
+    let rebuilt = log[closed..]
+        .find("menu_built build=")
+        .map(|at| closed + at)
+        .unwrap_or_else(|| panic!("no rebuild after the menu closed: {log}"));
+    assert!(
+        watched < deferred && deferred < closed && closed < rebuilt,
+        "{log}"
+    );
+    assert!(
+        !log[deferred..closed].contains("menu_built"),
+        "nothing was rebuilt while the menu was open: {log}"
+    );
     // The tray took its language from this user's Windows UI language (Issue #78): there is no way
     // to choose it, so the run shows what this machine is set to.
     let language = memocampus_tray::i18n::Lang::detect().code();
@@ -277,15 +359,31 @@ fn the_scripted_menu_actions_drive_the_server_and_the_settings_and_the_tray_quit
     }
     let views: Vec<&str> = log.lines().filter(|l| l.starts_with("view ")).collect();
     let find = |text: &str| views.iter().any(|v| v.contains(text));
+    assert!(find("icon=Running") && find("icon=Stopped"), "{views:?}");
+    assert!(find("icon=Starting"), "{views:?}");
+    // The held instance makes the icon red; each instance's items follow its own state.
+    assert!(find("icon=Error"), "{views:?}");
+    let items: Vec<&str> = log
+        .lines()
+        .filter(|l| l.starts_with("view_instance "))
+        .collect();
+    let item = |id: &str, text: &str| items.iter().any(|v| v.contains(id) && v.contains(text));
+    assert!(item(A, "start=false stop=true restart=true"), "{items:?}");
+    assert!(item(A, "start=true stop=false restart=false"), "{items:?}");
     assert!(
-        find("icon=Running") && find("start=false stop=true restart=true"),
-        "{views:?}"
+        item(B, "start=false stop=false restart=false note=\"Target"),
+        "the held instance offers no start: {items:?}"
+    );
+    // Both instances were started with their own ids; B never on its moved target.
+    let started = started_instances(&run);
+    assert!(
+        started.iter().any(|id| id == A) && started.iter().any(|id| id == B),
+        "{started:?}"
     );
     assert!(
-        find("icon=Stopped") && find("start=true stop=false restart=false"),
-        "{views:?}"
+        !fs::read_to_string(&run.starts).unwrap().contains(".moved"),
+        "never started on the changed target"
     );
-    assert!(find("icon=Starting") && find("icon=Stopping"), "{views:?}");
 
     // The icon is in the notification area, and comes back when the shell announces a new taskbar.
     assert!(
@@ -300,8 +398,12 @@ fn the_scripted_menu_actions_drive_the_server_and_the_settings_and_the_tray_quit
         .unwrap_or_else(|| panic!("the icon was not removed: {log}"));
     assert!(log[lost..].contains("icon_rect_after=false"), "{log}");
     let after_loss = &log[lost..];
-    let refused = after_loss
-        .find("icon_update_failed")
+    // With an instance held for its changed target the icon stays red through the stop, so the
+    // update the shell refuses may be the tooltip's alone.
+    let refused = ["icon_update_failed", "tooltip_update_failed"]
+        .iter()
+        .filter_map(|line| after_loss.find(line))
+        .min()
         .unwrap_or_else(|| panic!("no refused update after the loss: {log}"));
     let recovered = after_loss
         .find("taskbar_created")
@@ -341,25 +443,38 @@ fn the_scripted_menu_actions_drive_the_server_and_the_settings_and_the_tray_quit
         "{log}"
     );
     assert!(
-        log.contains("selftest quit_with_write_in_flight expect_server_autostart=Some(true)"),
+        log.contains("selftest quit_with_write_in_flight expect_autostart=Some(false)"),
         "{log}"
     );
     for pid in server_pids(&run) {
         wait_until("the stand-in server to be gone", || !alive(pid));
     }
 
+    // The tray made no approval, no token and no instance directory (Issue #105, Slice 2B): what is
+    // in the application directory is its own settings file, and the log folder at most.
+    let mut made: Vec<String> = fs::read_dir(&run.app)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    made.sort();
+    made.retain(|name| name != "logs");
+    assert_eq!(made, [settings::FILE_NAME], "{made:?}");
     // The toggles went to the file, and the registry is the isolated copy: the first toggle turned
-    // auto-start off, the second on again, so the entry exists, for this executable only.
+    // auto-start off, the second on again, and the one in flight when Quit came off again.
     let saved = settings::load(&run.app).unwrap();
-    assert!(saved.autostart, "toggled twice");
     assert!(
-        saved.server_autostart,
-        "toggled off, then on by the write that was in flight when Quit came"
+        !saved.autostart,
+        "toggled three times, the last one finished before the quit"
+    );
+    assert_eq!(
+        saved.instances.len(),
+        2,
+        "the instances the self-test wrote are kept"
     );
     let exe = Path::new(TRAY).canonicalize().unwrap();
     assert_eq!(
         autostart::status(&registry.registry, &exe),
-        Autostart::Registered(Approval::Enabled)
+        Autostart::NotRegistered
     );
     assert_eq!(
         registry.registry.other("SomeOtherApp").unwrap().as_deref(),
@@ -400,29 +515,20 @@ fn a_test_run_never_registers_the_logon_entry_by_itself() {
     feature = "no-desktop",
     ignore = "needs a desktop with a notification area"
 )]
-fn the_server_does_not_start_when_server_autostart_is_off() {
+fn only_the_instances_whose_server_autostart_is_on_start_with_the_tray() {
     let registry = Isolated::new("serverauto");
-    // Off in the file: the tray runs, the server does not start.
+    // B is off in the file: the tray runs, A starts, B does not.
     let off = Temp::new("off");
-    let app = off.0.join("app");
-    fs::create_dir_all(&app).unwrap();
-    settings::save(
-        &app,
-        &settings::Settings {
-            server_autostart: false,
-            ..settings::Settings::default()
-        },
-    )
-    .unwrap();
+    let app = app_with_two(&off, false);
     let mut run = tray("serve", &registry, &["--run-seconds", "3"], Some(&app));
     require_icon(&run);
     assert_eq!(run.child.0.wait().unwrap().code(), Some(0), "{}", run.log());
+    assert_eq!(started_instances(&run), [A], "{}", run.log());
     assert!(
-        server_pids(&run).is_empty(),
-        "no server was started: {}",
+        !run.log().contains(&format!("state=Starting instance={B}")),
+        "{}",
         run.log()
     );
-    assert!(!run.log().contains("state=Starting"), "{}", run.log());
 }
 
 #[test]
@@ -435,21 +541,26 @@ fn an_invalid_settings_file_shows_an_error_and_starts_nothing_and_is_not_overwri
     let dir = Temp::new("invalidapp");
     let app = dir.0.join("app");
     fs::create_dir_all(&app).unwrap();
-    fs::write(settings::path(&app), "{\"version\":2}").unwrap();
-    let mut run = tray("serve", &registry, &["--run-seconds", "3"], Some(&app));
-    require_icon(&run);
-    assert_eq!(run.child.0.wait().unwrap().code(), Some(0), "{}", run.log());
-    let log = run.log();
-    assert!(log.contains("settings_unknown_version"), "{log}");
-    assert!(
-        log.contains("icon=Error"),
-        "the icon shows the error: {log}"
-    );
-    assert!(server_pids(&run).is_empty());
-    assert_eq!(
-        fs::read_to_string(settings::path(&app)).unwrap(),
-        "{\"version\":2}"
-    );
+    for (text, code) in [
+        ("{\"version\":3}", "settings_unknown_version"),
+        (
+            r#"{"version":1,"autostart":true,"server_autostart":true,"listen_port":8765,"allow_hosts":[],"vault_mode":"follow_active","pinned_vault_path":null}"#,
+            "settings_v1_needs_update",
+        ),
+    ] {
+        fs::write(settings::path(&app), text).unwrap();
+        let mut run = tray("serve", &registry, &["--run-seconds", "3"], Some(&app));
+        require_icon(&run);
+        assert_eq!(run.child.0.wait().unwrap().code(), Some(0), "{}", run.log());
+        let log = run.log();
+        assert!(log.contains(&format!("settings_error={code}")), "{log}");
+        assert!(
+            log.contains("icon=Error"),
+            "the icon shows the error: {log}"
+        );
+        assert!(server_pids(&run).is_empty());
+        assert_eq!(fs::read_to_string(settings::path(&app)).unwrap(), text);
+    }
 }
 
 #[test]
@@ -463,17 +574,21 @@ fn a_taken_port_and_a_refusing_vault_are_shown_as_errors_and_not_retried() {
         ("refuse-vault", "VaultRefused"),
     ] {
         let registry = Isolated::new(mode);
-        let mut run = tray(mode, &registry, &["--run-seconds", "4"], None);
+        let apps = Temp::new(mode);
+        let app = app_with_two(&apps, false);
+        let mut run = tray(mode, &registry, &["--run-seconds", "4"], Some(&app));
         require_icon(&run);
         assert_eq!(run.child.0.wait().unwrap().code(), Some(0), "{}", run.log());
         let log = run.log();
         assert!(log.contains(&format!("state=Error({expected}")), "{log}");
         assert!(log.contains("icon=Error"), "{log}");
         assert_eq!(server_pids(&run).len(), 1, "not retried: {log}");
-        // After the error the retry is offered (Start is enabled), a stop is not.
+        // After the error the retry is offered (Start is enabled); a stop is not, and neither is a
+        // restart, which is only for a server that runs (review round 1, F-09).
         assert!(
-            log.lines().any(|l| l.starts_with("view icon=Error")
-                && l.contains("start=true stop=false restart=true")),
+            log.lines().any(|l| l.starts_with("view_instance")
+                && l.contains(A)
+                && l.contains("start=true stop=false restart=false")),
             "{log}"
         );
     }
@@ -486,14 +601,22 @@ fn a_taken_port_and_a_refusing_vault_are_shown_as_errors_and_not_retried() {
 )]
 fn killing_the_tray_leaves_no_server_behind_in_ui_mode_too() {
     let registry = Isolated::new("kill");
-    let mut run = tray("hang", &registry, &[], None);
+    let apps = Temp::new("kill-app");
+    let app = app_with_two(&apps, true);
+    let mut run = tray("hang", &registry, &[], Some(&app));
     require_icon(&run);
-    wait_until("the server to run", || run.log().contains("state=Running"));
-    let server = server_pids(&run)[0];
-    assert!(alive(server));
+    wait_until("both servers to run", || {
+        run.log().contains(&format!("state=Running instance={A}"))
+            && run.log().contains(&format!("state=Running instance={B}"))
+    });
+    let servers = server_pids(&run);
+    assert_eq!(servers.len(), 2);
+    assert!(servers.iter().all(|pid| alive(*pid)));
     run.child.0.kill().unwrap();
     let _ = run.child.0.wait();
-    wait_until("the job object to end the server", || !alive(server));
+    for server in servers {
+        wait_until("the job object to end every server", || !alive(server));
+    }
 }
 
 #[test]
@@ -858,9 +981,14 @@ fn tray_window(pid: u32) -> HWND {
 )]
 fn wm_close_is_the_orderly_quit_and_asking_twice_is_harmless() {
     let registry = Isolated::new("wmclose");
-    let mut run = tray("serve", &registry, &[], None);
+    let apps = Temp::new("wmclose-app");
+    let app = app_with_two(&apps, true);
+    let mut run = tray("serve", &registry, &[], Some(&app));
     require_icon(&run);
-    wait_until("the server to run", || run.log().contains("state=Running"));
+    wait_until("both servers to run", || {
+        run.log().contains(&format!("state=Running instance={A}"))
+            && run.log().contains(&format!("state=Running instance={B}"))
+    });
     let pids = server_pids(&run);
     assert!(!pids.is_empty());
     let window = tray_window(run.child.0.id());
