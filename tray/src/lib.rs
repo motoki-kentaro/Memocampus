@@ -19,6 +19,7 @@
 pub mod autostart;
 pub mod classify;
 pub mod controller;
+pub mod fault;
 pub mod i18n;
 pub mod instance;
 pub mod manager;
@@ -34,6 +35,8 @@ pub mod wake;
 
 #[cfg(windows)]
 pub mod cmdline;
+#[cfg(windows)]
+pub mod dialog;
 #[cfg(windows)]
 pub mod ui;
 #[cfg(windows)]
@@ -53,11 +56,13 @@ mod boundary {
             .join("\n")
     }
 
-    const SOURCES: [(&str, &str); 19] = [
+    const SOURCES: [(&str, &str); 21] = [
         ("autostart.rs", include_str!("autostart.rs")),
         ("classify.rs", include_str!("classify.rs")),
         ("cmdline.rs", include_str!("cmdline.rs")),
         ("controller.rs", include_str!("controller.rs")),
+        ("dialog.rs", include_str!("dialog.rs")),
+        ("fault.rs", include_str!("fault.rs")),
         ("i18n.rs", include_str!("i18n.rs")),
         ("instance.rs", include_str!("instance.rs")),
         ("main.rs", include_str!("main.rs")),

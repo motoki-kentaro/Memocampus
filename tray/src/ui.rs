@@ -43,34 +43,89 @@
 //! the icon goes and the window is destroyed. Whatever might still run when the process ends is
 //! ended by its job object.
 //!
+//! The settings dialog (Issue #105, Slice 2C-2; its window in `dialog`, its phases in
+//! `uiflow::DialogFlow`). Modeless, in this thread's own message loop (`IsDialogMessageW`), owned by
+//! the hidden window; modal for the user:
+//! - from the moment a request to show it is accepted until its window is seen destroyed, every
+//!   user operation (each instance's items, Start / Stop All, the logon toggle and repair, the
+//!   settings file, reload, logs, the copies, Quit, another dialog) is shown disabled and is
+//!   **refused when it is handled** (`Ui::refused_for_dialog`), whatever menu, build or script it
+//!   came from. What is not a user operation goes on: the supervisors' reports, crash restarts,
+//!   the controller's reports, `Msg::Quit`, `WM_CLOSE` and the session's end;
+//! - it is made only once no menu loop runs (after `on_menu_closed`, like a deferred rebuild) and
+//!   once every operation the operations thread accepted before has finished: nothing accepted is
+//!   interrupted, and nothing is accepted while it is shown;
+//! - the UI decides under its borrow, and the window is made, destroyed and raised by posted
+//!   messages handled outside it (`WM_DIALOG_*`), because Windows calls the dialog procedure from
+//!   inside those calls. The procedure borrows nothing and only posts back, with the dialog's
+//!   generation, so an event of an earlier dialog never changes a later one. A message that finds
+//!   the UI borrowed is posted again, never dropped (`with_ui`, `post_again`; `WM_WAKE` too);
+//! - the quit drops a waiting request, destroys a shown dialog (posted, so the supervisors' stop
+//!   is not held up), and `finish_now` destroys whatever is left before the window goes. The quit's
+//!   contract (the menu wait, the abandon, its exit codes) is unchanged.
+//!
+//! Notifications are reasons to look, not proof (Slice 2C-2, review round 1). A posted message can
+//! be refused or lost, so nothing here depends on one arriving:
+//! - what is real is read where it is kept: whether the dialog's window of a generation exists and
+//!   what became of its creation (`dialog::seen`), how the operations thread ended (`done`), the
+//!   quit's report (in the channel). `Ui::reconcile_dialog` puts `DialogFlow` in line with it
+//!   before and after every message the UI handles, and before every operation;
+//! - a watch timer (`WATCH_TIMER`, every `WATCH_INTERVAL_MS`) runs while the dialog is asked for,
+//!   shown or closing, and while the quit runs: it drains the channel and reconciles without any
+//!   other message, so a lost wake-up or report never leaves the dialog, the operations or the quit
+//!   waiting. Its `SetTimer` may fail: it is tried again at the next change, and the quit has a
+//!   second way that needs no timer (the quit thread wakes the window again until the gate closes);
+//! - the operations thread says when it ended, whatever the way (`Msg::ControllerEnded`, sent by a
+//!   guard dropped at its end), and the start of that thread (the first run, the first reading)
+//!   counts as an operation the dialog waits for;
+//! - operations stay refused while a window of the dialog exists, whatever was reported.
+//!
+//! The borrow contract. The UI state is a `RefCell`: a message that arrives while it is borrowed
+//! (sent to the window by a call made inside a handler) cannot be handled then. So no handler that
+//! holds the borrow ever enters a nested modal loop (`TrackPopupMenu`, `MessageBox`, `DialogBox`, a
+//! wait that pumps messages): the menu is shown by `tray-icon` outside our borrow, the self-test's
+//! menu outside it too, and the dialog is modeless. A message that finds the borrow taken anyway is
+//! not posted again at once (in a nested loop that would spin the CPU, flood the queue and starve
+//! `WM_TIMER`, and with it the quit's deadlines): it is kept (once) and posted when the outermost
+//! borrow ends (`with_ui`). Timer messages that find it taken are dropped: their timers repeat.
+//!
 //! No console appears at any point: this is a GUI-subsystem program, the servers are started with
 //! `DETACHED_PROCESS` (Slice 1), and files and folders are opened through `ShellExecuteW`, never
 //! through a shell.
 
 use crate::autostart::WinRegistry;
 use crate::controller::{Controller, ControllerState, Opener};
+use crate::dialog::{
+    self, EVENT_CLOSE, EVENT_CREATED, EVENT_CREATE_FAILED, EVENT_DESTROYED, WM_DIALOG_EVENT,
+};
+use crate::fault::{self, Fault};
 use crate::i18n::{t, Key, Lang};
 use crate::manager::{finish_all, Incarnation, InstanceManager, Spawner, Status};
-use crate::quit::{await_quit, serve, ControllerEnd, ControllerExit, Op, QuitReport};
+use crate::quit::{
+    await_quit, ended_receiver, serve, ControllerEnd, ControllerExit, Op, QuitReport, ReportReceipt,
+};
 use crate::render::{Drawing, Renderer, Timer, TrayPort};
 use crate::settings::{self, Settings};
 use crate::state::{RestartPolicy, ServerState, Snapshot};
 use crate::supervisor::{SpecSource, Supervisor, Timings};
-use crate::uiflow::{controller_step, MenuStage, QuitGate, QuitStep};
+use crate::uiflow::{
+    controller_step, DialogCreated, DialogFix, DialogFlow, DialogPhase, DialogQuit, DialogRequest,
+    DialogSeen, MenuCloseWatch, MenuStage, QuitGate, QuitStep,
+};
 use crate::view::{
     click, icon_rgba, instance_item_id, menu_label, view, Action, Click, IconKind, Inputs,
     InstanceOp, InstanceView, SettingsNote, View, ICON_SIZE,
 };
 use crate::wake::{Gate, Kind, Poster};
 use crate::winproc::WinLauncher;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{
@@ -90,10 +145,11 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EndMenu, GetCursorPos,
-    GetMessageW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SendMessageW, SetTimer, TrackPopupMenu, TranslateMessage, MSG,
-    SW_SHOWNORMAL, TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_ENTERMENULOOP,
-    WM_EXITMENULOOP, WM_NCDESTROY, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    GetDlgItem, GetMessageW, IsDialogMessageW, KillTimer, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetTimer, TrackPopupMenu,
+    TranslateMessage, MSG, SW_SHOWNORMAL, TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_ENDSESSION, WM_ENTERMENULOOP, WM_EXITMENULOOP, WM_KEYDOWN, WM_NCDESTROY, WM_QUERYENDSESSION,
+    WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 const WM_WAKE: u32 = WM_APP + 1;
@@ -101,6 +157,13 @@ const WM_WAKE: u32 = WM_APP + 1;
 const WM_MENU_CLOSED: u32 = WM_APP + 2;
 /// Self-test: open the current menu through `TrackPopupMenu`, as a click on the icon does.
 const WM_PROBE_MENU: u32 = WM_APP + 3;
+/// The settings dialog (Slice 2C-2). Each carries the dialog's generation in `wparam`, and each is
+/// handled outside the UI's borrow, because what it calls makes Windows call the dialog procedure:
+/// make the dialog once the UI says it is still due (`Ui::dialog_create_due`), destroy it, bring it
+/// to the front. (`dialog::WM_DIALOG_EVENT` is the dialog's report to the UI.)
+const WM_DIALOG_CREATE: u32 = WM_APP + 4;
+const WM_DIALOG_DESTROY: u32 = WM_APP + 5;
+const WM_DIALOG_FRONT: u32 = WM_APP + 6;
 /// The id of the tray's subclass of the icon's window (muda's own ids are 200 and 202).
 const MENU_LOOP_SUBCLASS_ID: usize = 0x4D43;
 /// Where the menu's modal loop is (`uiflow::MenuStage` as a number): set by the icon window's
@@ -112,6 +175,27 @@ static SUBCLASSED: AtomicBool = AtomicBool::new(false);
 /// How long the quit waits for an open menu to close before it ends the process as it is.
 const MENU_CLOSE_TIMER: usize = 3;
 const MENU_CLOSE_WAIT_MS: u32 = 3000;
+/// The watch timer (review round 1): while the dialog is not closed, and while the quit runs, the
+/// channel is drained and the dialog reconciled this often, whatever was or was not posted. A
+/// `WM_TIMER` is made only when no posted message waits, so a tick also tells that nothing posted
+/// is still on its way.
+const WATCH_TIMER: usize = 4;
+const WATCH_INTERVAL_MS: u32 = 500;
+/// After its report, the quit thread wakes the window again at this interval, until the gate closes
+/// (the UI finished or gave up) or `QUIT_NUDGES` were made: a lost wake-up never holds the quit.
+const QUIT_NUDGE_INTERVAL: Duration = Duration::from_millis(250);
+const QUIT_NUDGES: u32 = 40;
+/// The watch over a menu loop's end (review round 2, R2-F1): set on our window by the icon window's
+/// subclass when a loop ends, killed once that end is handled. While the loop's end is not handled
+/// (its hops lost), it settles it (`uiflow::MenuCloseWatch`).
+const MENU_WATCH_TIMER: usize = 5;
+const MENU_WATCH_INTERVAL_MS: u32 = 500;
+/// The latest loop's end: its notice could not be posted; its watch timer could not be set. Both
+/// together: nothing can confirm that end, and a dialog request waiting for it is dropped.
+static MENU_HOP_FAILED: AtomicBool = AtomicBool::new(false);
+static MENU_WATCH_FAILED: AtomicBool = AtomicBool::new(false);
+/// How often a lost menu notice was made up for (the self-test reads it).
+static MENU_RECOVERIES: AtomicU64 = AtomicU64::new(0);
 
 fn menu_stage() -> MenuStage {
     MenuStage::from_u8(MENU_STAGE.load(Ordering::SeqCst))
@@ -159,12 +243,19 @@ pub enum Msg {
         incarnation: Incarnation,
         snapshot: Snapshot,
     },
-    Controller(ControllerState),
+    /// A state of the operations thread, and how many operations it had finished when it published
+    /// it (each operation is followed by exactly one publication, after the first one at its start).
+    Controller(ControllerState, u64),
+    /// The operations thread ended, however (sent by a guard dropped at its end, after it said how
+    /// on `done`; also when it could not be started). Not a user operation: delivered while quitting.
+    ControllerEnded,
     Menu(String),
     Act(Action),
     /// For the self-test: an instance's operation, as a click on its current menu item sends it.
     InstanceAct(String, InstanceOp),
-    /// Ask to quit (from the menu, a timer, or the session ending).
+    /// A quit asked for by the tray itself (`--run-seconds`, the self-test), never by a click: the
+    /// menu's Quit is `Action::Quit` and is a user operation (refused while the settings dialog is
+    /// shown); this one, like `WM_CLOSE` and the session's end, is always carried out.
     Quit,
     /// The quit thread is finished: how the supervisors and the operations thread ended.
     QuitDone(QuitReport),
@@ -182,6 +273,9 @@ pub enum Msg {
     OpenMenuProbe,
     /// For the self-test: close the open menu.
     CloseMenuProbe,
+    /// For the self-test: send this message to our own window from inside a UI handler (while the
+    /// UI is borrowed), then try an operation in the same handler (review round 2, R2-F3).
+    SendWhileBusy(u32, WPARAM, LPARAM),
 }
 
 impl Kind for Msg {
@@ -198,6 +292,7 @@ impl Kind for Msg {
                 | Msg::ProbeRect
                 | Msg::OpenMenuProbe
                 | Msg::CloseMenuProbe
+                | Msg::SendWhileBusy(..)
         )
     }
 }
@@ -210,6 +305,9 @@ struct WindowPoster;
 
 impl Poster for WindowPoster {
     fn post(&self, window: usize) {
+        if fault::take(Fault::WakeLost) {
+            return; // self-test: the wake-up is lost, the message stays in the channel
+        }
         // SAFETY: the gate holds the handle only while the window exists, and closes before the
         // window is destroyed; the call posts a message and never waits.
         unsafe { PostMessageW(window as HWND, WM_WAKE, 0, 0) };
@@ -226,6 +324,46 @@ pub struct UiConfig {
     pub log: Option<PathBuf>,
     pub run_seconds: Option<u64>,
     pub selftest: bool,
+    /// Which self-test runs (with `selftest` only).
+    pub scenario: Scenario,
+}
+
+/// The self-test's scenarios (`--selftest-scenario`, verification only). The faults they inject
+/// are armed by the self-test's own code (`fault`), never from outside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scenario {
+    /// The scripted run through the menu's actions (or, with `--run-seconds`, the quit while the
+    /// settings dialog is shown).
+    Standard,
+    /// The operations thread's start is slow and then panics: the dialog asked for meanwhile waits
+    /// for it and is shown once it ended, with no other message.
+    Start,
+    /// An operation's thread panics while the dialog waits for it; then the quit's wake-up is lost
+    /// while the watch timer cannot be set.
+    Operations,
+    /// The notices of a menu loop's end are lost (R2-F1).
+    Menu,
+    /// The quit's report is never taken: the quit ends as incomplete after its bound (R2-F2).
+    Unresponsive,
+    /// `WM_CLOSE` arrives while the UI is borrowed (R2-F3).
+    CloseWhileBusy,
+    /// `WM_ENDSESSION` arrives while the UI is borrowed (R2-F3).
+    SessionEndWhileBusy,
+}
+
+impl Scenario {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "standard" => Some(Self::Standard),
+            "start" => Some(Self::Start),
+            "operations" => Some(Self::Operations),
+            "menu" => Some(Self::Menu),
+            "unresponsive" => Some(Self::Unresponsive),
+            "close-while-busy" => Some(Self::CloseWhileBusy),
+            "session-end-while-busy" => Some(Self::SessionEndWhileBusy),
+            _ => None,
+        }
+    }
 }
 
 /// One instance's items in its submenu.
@@ -255,6 +393,7 @@ pub struct Items {
     autostart: CheckMenuItem,
     autostart_note: MenuItem,
     repair: MenuItem,
+    settings_dialog: MenuItem,
     settings_note: MenuItem,
     open_settings: MenuItem,
     reload: MenuItem,
@@ -279,6 +418,9 @@ impl Items {
         self.autostart_note
             .set_text(menu_label(&view.autostart_note));
         self.repair.set_enabled(view.repair_enabled);
+        self.settings_dialog
+            .set_text(menu_label(&view.settings_dialog_label));
+        self.settings_dialog.set_enabled(view.settings_dialog);
         self.settings_note.set_text(menu_label(&view.settings_note));
         self.open_settings.set_enabled(view.open_settings);
         self.reload.set_enabled(view.reload);
@@ -366,6 +508,34 @@ struct Probes {
     /// The number of the menu now shown, and how many rebuilds were deferred for an open menu.
     build: AtomicU64,
     deferred: AtomicU64,
+    /// The settings dialog's phase (`dialog_phase_code`), the operations refused because of it,
+    /// and whether the quit began.
+    dialog_phase: AtomicU8,
+    refused: AtomicU64,
+    quitting: AtomicBool,
+    /// The hidden window (the self-test posts stale dialog reports to it).
+    window: AtomicUsize,
+    /// What a requested dialog waits for now (`WAIT_*`).
+    dialog_wait: AtomicU8,
+}
+
+const WAIT_NONE: u8 = 0;
+const WAIT_MENU: u8 = 1;
+const WAIT_OPERATIONS: u8 = 2;
+
+/// The dialog's phase as a number, for the self-test.
+const DIALOG_CLOSED: u8 = 0;
+const DIALOG_REQUESTED: u8 = 1;
+const DIALOG_OPEN: u8 = 2;
+const DIALOG_CLOSING: u8 = 3;
+
+fn dialog_phase_code(phase: DialogPhase) -> u8 {
+    match phase {
+        DialogPhase::Closed => DIALOG_CLOSED,
+        DialogPhase::Requested { .. } => DIALOG_REQUESTED,
+        DialogPhase::Open { .. } => DIALOG_OPEN,
+        DialogPhase::Closing { .. } => DIALOG_CLOSING,
+    }
 }
 
 struct Ui {
@@ -396,6 +566,30 @@ struct Ui {
     ops: Option<Sender<Op>>,
     /// The operations thread reports here how it ended; handed to the quit thread.
     controller_done: Option<Receiver<ControllerExit>>,
+    /// How the operations thread ended, when that was seen before the quit (it ended early: a
+    /// panic, or it never ran). `Err`: it ended without saying how. Handed on to the quit as it is.
+    controller_ended: Option<Result<ControllerExit, ()>>,
+    /// Operations handed to the operations thread, and finished by it: the settings dialog is not
+    /// shown while one it accepted before the request is still running (Slice 2C-2). The thread's
+    /// start (the first run and the first reading) is the first: `ops_sent` starts at 1, and each
+    /// report says how many it has finished, the start included.
+    ops_sent: u64,
+    ops_done: u64,
+    /// The settings dialog (Slice 2C-2). Its window's own state is in `dialog`, never here.
+    dialog: DialogFlow,
+    /// What the dialog waited for when that was last logged (a wait is logged once, not each tick).
+    last_wait: Option<(bool, bool)>,
+    /// The watch timer is set; its `SetTimer` failed (logged once until it is set again).
+    watch_armed: bool,
+    watch_failed: bool,
+    /// What made the UI drain its channel now (for the log of the quit's report).
+    draining: &'static str,
+    /// The watch over a menu loop's end whose notice may be lost (R2-F1).
+    menu_watch: MenuCloseWatch,
+    /// Whether the quit's report was taken (shared with the quit thread's bound, R2-F2).
+    quit_receipt: Arc<ReportReceipt>,
+    /// The session's end was handled (once only, R2-F3).
+    session_ended: bool,
     quit_report: Option<QuitReport>,
     controller: Option<ControllerState>,
     /// The settings revision last handed to the manager (0: none yet; the controller's start at 1).
@@ -438,10 +632,20 @@ impl Ui {
         append_log(&self.log, text);
     }
 
+    /// Handles what is in the channel. The dialog is reconciled with its window first, before every
+    /// operation (an operation is never refused for a dialog whose window is already gone, and
+    /// never accepted while one exists), and last.
     fn drain(&mut self) {
+        self.reconcile_dialog(false);
         while let Ok(msg) = self.rx.try_recv() {
+            if msg.is_operation() {
+                self.reconcile_dialog(false);
+            }
             self.handle(msg);
         }
+        self.reconcile_dialog(false);
+        // A watch timer that could not be set is tried again whenever the UI runs (R2-F4).
+        self.update_watch();
     }
 
     fn handle(&mut self, msg: Msg) {
@@ -458,7 +662,17 @@ impl Ui {
                 }
                 self.refresh();
             }
-            Msg::Controller(state) => self.on_controller(state),
+            Msg::Controller(state, done) => {
+                self.ops_done = self.ops_done.max(done);
+                self.on_controller(state);
+                // An operation that held back the settings dialog may have finished.
+                self.try_open_dialog();
+            }
+            Msg::ControllerEnded => {
+                // It will finish nothing more: whatever the dialog waited for is over.
+                self.take_controller_end();
+                self.try_open_dialog();
+            }
             Msg::Menu(id) => match click(&id, self.build) {
                 Click::Tray(action) => self.act(action),
                 Click::Instance(id, op) => self.instance_act(&id, op),
@@ -468,7 +682,12 @@ impl Ui {
             Msg::Act(action) => self.act(action),
             Msg::InstanceAct(id, op) => self.instance_act(&id, op),
             Msg::Quit => self.begin_quit(),
-            Msg::QuitDone(report) => self.finish(report),
+            Msg::QuitDone(report) => {
+                // Taken: from now on the quit thread's bound does nothing (R2-F2).
+                self.quit_receipt.take();
+                self.log(&format!("quit_done_via={}", self.draining));
+                self.finish(report)
+            }
             Msg::Probe => self.probe(),
             Msg::InjectIconLoss => self.inject_icon_loss(),
             Msg::SimulateTaskbarCreated => self.simulate_taskbar_created(),
@@ -487,7 +706,23 @@ impl Ui {
                 // SAFETY: closes the menu shown by this thread, if any.
                 unsafe { EndMenu() };
             }
+            Msg::SendWhileBusy(message, wparam, lparam) => {
+                self.log(&format!(
+                    "probe send_while_busy message={message:#x} wparam={wparam}"
+                ));
+                // SAFETY: a message sent to our own window, from inside this handler: it finds the
+                // UI borrowed, as one sent by Windows meanwhile would.
+                unsafe { SendMessageW(self.hwnd, message, wparam, lparam) };
+                // An operation handled after it, in the same handler: refused once a quit was asked.
+                self.act(Action::StartAll);
+            }
         }
+    }
+
+    /// A quit was asked for (by a close or the session's end that came while the UI was borrowed)
+    /// or has begun: from then on no operation and no start (R2-F3).
+    fn quit_asked(&self) -> bool {
+        self.quitting || QUIT_ASKED.with(Cell::get)
     }
 
     /// A menu's modal loop ended (two hops ago): the deferred rebuild for the latest state, and a
@@ -497,17 +732,28 @@ impl Ui {
     /// names is still the one shown (the stage is still `Closing`, so nothing is rebuilt meanwhile);
     /// then the loop counts as ended; then a quit that waited for it finishes, or the rebuild that
     /// waited is done. A loop that began again meanwhile keeps everything waiting.
-    fn on_menu_closed(&mut self) {
-        self.log("menu_closed");
+    ///
+    /// `exit`: which ended loop this is for (R2-F1): the notice of an earlier loop settles nothing
+    /// (the latest loop's own notice, or the watch, does).
+    fn on_menu_closed(&mut self, exit: u64) {
+        self.log(&format!("menu_closed exit={exit}"));
         self.drain();
         if self.tray.is_none() {
             return; // finished meanwhile
+        }
+        let exited = MENU_LOOPS_EXITED.load(Ordering::SeqCst);
+        if !MenuCloseWatch::notice_is_current(exit, exited) {
+            self.log(&format!(
+                "menu_closed ignored=earlier_loop exit={exit} latest={exited}"
+            ));
+            return;
         }
         let stage = menu_stage().settled();
         set_menu_stage(stage);
         if !stage.may_rebuild() {
             return;
         }
+        self.stop_timer(MENU_WATCH_TIMER);
         if let QuitStep::Finish(report) = self.quit_gate.menu_closed() {
             self.stop_timer(MENU_CLOSE_TIMER);
             self.finish_now(report);
@@ -515,6 +761,68 @@ impl Ui {
         }
         if self.rebuild_deferred {
             self.refresh();
+        }
+        // A settings dialog asked for from the menu is made only now: no menu loop runs, and the
+        // click that asked for it (and any other the loop posted) has been handled.
+        self.try_open_dialog();
+    }
+
+    /// The watch over a menu loop's end (R2-F1; its own timer, or the dialog's watch timer): the
+    /// latest loop's end, seen `Closing` on enough ticks in a row with no loop begun since, is
+    /// handled as if its notice had come. Never a loop that runs (`Open`).
+    fn check_menu_close(&mut self) {
+        let stage = menu_stage();
+        let entered = MENU_LOOPS_ENTERED.load(Ordering::SeqCst);
+        let exited = MENU_LOOPS_EXITED.load(Ordering::SeqCst);
+        let due = self.menu_watch.tick(stage, entered, exited);
+        if stage != MenuStage::Closing {
+            self.stop_timer(MENU_WATCH_TIMER); // nothing to watch (a new end sets it again)
+            return;
+        }
+        if due {
+            MENU_RECOVERIES.fetch_add(1, Ordering::SeqCst);
+            self.log(&format!("menu_closed_recovered exit={exited}"));
+            self.on_menu_closed(exited);
+        }
+    }
+
+    /// Whether nothing can confirm the latest menu loop's end: its notice could not be posted, the
+    /// watch over it could not be set, and the dialog's watch timer is not set either (R2-F1).
+    fn menu_end_unconfirmable(&self) -> bool {
+        menu_stage() == MenuStage::Closing
+            && MENU_HOP_FAILED.load(Ordering::SeqCst)
+            && MENU_WATCH_FAILED.load(Ordering::SeqCst)
+            && !self.watch_armed
+    }
+
+    /// The latest loop's end can be confirmed by nothing: a settings dialog request that waits for
+    /// it is dropped (operations accepted again). The menu is left as it is: it settles with the
+    /// next loop's end; its handles are never dropped without one.
+    fn menu_close_unconfirmed(&mut self) {
+        self.log("menu_close_unconfirmed hop_failed=true watch_failed=true");
+        if self.menu_end_unconfirmable() && self.dialog.drop_waiting() {
+            self.log("dialog_request_dropped reason=menu_close_unconfirmed");
+            self.refresh();
+        }
+    }
+
+    /// A message kept while the UI was borrowed could not be posted (R2-F3): what makes up for it.
+    fn on_deferred_lost(&mut self, message: u32) {
+        self.log(&format!("deferred_post_failed message={message:#x}"));
+        match message {
+            // The end of a menu loop: its watch (set again here) settles it.
+            WM_MENU_CLOSED => {
+                MENU_HOP_FAILED.store(true, Ordering::SeqCst);
+                if !arm_menu_watch(self.hwnd) {
+                    self.menu_close_unconfirmed();
+                }
+            }
+            // The dialog's own messages: what they would have done is found by the reconciliation
+            // (a creation not run, a window gone or made), now and on the watch timer.
+            _ => {
+                self.reconcile_dialog(false);
+                self.update_watch();
+            }
         }
     }
 
@@ -587,7 +895,7 @@ impl Ui {
         }
         *self.probes.controller.lock().expect("controller") = Some(state.clone());
         self.controller = Some(state);
-        if !self.started_automatically {
+        if !self.started_automatically && !self.quit_asked() {
             self.started_automatically = true;
             let started = self.manager.autostart();
             self.log(&format!("autostart instances={}", started.len()));
@@ -599,8 +907,18 @@ impl Ui {
     /// state report. After the check item the mark is put back to what the settings say (the control
     /// flips itself on click).
     fn act(&mut self, action: Action) {
-        if self.quitting || !self.quit_gate.accepts_operations() {
-            return; // no operation is accepted while quitting
+        if self.quit_asked() || !self.quit_gate.accepts_operations() {
+            if !self.quitting {
+                self.log(&format!("refused=quit_asked action={action:?}"));
+            }
+            return; // no operation is accepted while quitting (or once a quit was asked)
+        }
+        if action == Action::OpenSettingsDialog {
+            return self.request_dialog();
+        }
+        // Decided now, when it is carried out, never by what the menu showed when it was clicked.
+        if self.refused_for_dialog(&format!("action={action:?}")) {
+            return;
         }
         self.log(&format!("action={action:?}"));
         self.copy_failed = false;
@@ -614,18 +932,360 @@ impl Ui {
                 self.log(&format!("stop_all instances={}", stopped.len()));
             }
             Action::Quit => self.begin_quit(),
+            Action::OpenSettingsDialog => {}
             other => {
                 if let Some(ops) = &self.ops {
-                    let _ = ops.send(Op::Act(other));
+                    if ops.send(Op::Act(other)).is_ok() {
+                        self.ops_sent += 1;
+                    }
                 }
             }
         }
         self.refresh();
     }
 
+    /// A user operation arrived while the settings dialog is asked for, shown or closing: refused
+    /// (and logged), whatever menu or script it came from.
+    fn refused_for_dialog(&mut self, what: &str) -> bool {
+        if !self.dialog.blocks_operations() {
+            return false;
+        }
+        self.log(&format!(
+            "refused=dialog_{} {what}",
+            match self.dialog.phase() {
+                DialogPhase::Closed => "closed",
+                DialogPhase::Requested { .. } => "requested",
+                DialogPhase::Open { .. } => "open",
+                DialogPhase::Closing { .. } => "closing",
+            }
+        ));
+        self.probes.refused.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// The menu's "MCP server settings…" (Slice 2C-2).
+    fn request_dialog(&mut self) {
+        match self.dialog.request() {
+            DialogRequest::Accepted => {
+                self.log("dialog_requested");
+                self.refresh(); // every operation is shown disabled from now on
+                self.try_open_dialog();
+            }
+            DialogRequest::Front(generation) => {
+                self.log(&format!("dialog_front generation={generation}"));
+                self.post(WM_DIALOG_FRONT, generation as WPARAM);
+            }
+            DialogRequest::Pending => self.log("dialog_request ignored=pending"),
+            DialogRequest::Quitting => self.log("dialog_request ignored=quitting"),
+        }
+    }
+
+    /// Whether every operation handed to the operations thread has finished (or the thread has
+    /// ended and will finish none). Peeks at how the thread ended without losing it for the quit.
+    fn operations_idle(&mut self) -> bool {
+        if self.ops_sent <= self.ops_done {
+            return true;
+        }
+        self.take_controller_end();
+        self.controller_ended.is_some()
+    }
+
+    /// Reads how the operations thread ended, if it did (before the quit, so early: a panic, or it
+    /// never ran), without losing it: it is kept and handed on to the quit as it is. Nothing once
+    /// the quit has the receiver.
+    fn take_controller_end(&mut self) {
+        if self.controller_ended.is_some() {
+            return;
+        }
+        let Some(done) = &self.controller_done else {
+            return;
+        };
+        let ended = match done.try_recv() {
+            Ok(exit) => Ok(exit),
+            Err(TryRecvError::Disconnected) => Err(()),
+            Err(TryRecvError::Empty) => return,
+        };
+        self.controller_ended = Some(ended);
+        self.log(&format!(
+            "operations_thread_ended early=true exit={} sent={} done={}",
+            match ended {
+                Ok(ControllerExit::Completed) => "completed",
+                Ok(ControllerExit::Panicked) => "panicked",
+                Err(()) => "lost",
+            },
+            self.ops_sent,
+            self.ops_done
+        ));
+    }
+
+    /// Posts the creation of a requested dialog once nothing stands in the way: no menu loop, no
+    /// operation in flight, no quit (`DialogFlow::begin_create`). Called whenever one of these may
+    /// have changed: the request, the end of a menu loop, a controller report.
+    fn try_open_dialog(&mut self) {
+        if self.dialog.phase() != (DialogPhase::Requested { scheduled: None }) {
+            return;
+        }
+        let menu_closed = menu_stage().may_rebuild();
+        let idle = self.operations_idle();
+        match self.dialog.begin_create(menu_closed, idle) {
+            Some(generation) => {
+                self.probes.dialog_wait.store(WAIT_NONE, Ordering::SeqCst);
+                self.last_wait = None;
+                self.log(&format!("dialog_create_posted generation={generation}"));
+                let posted = if fault::take(Fault::CreatePostLost) {
+                    true // self-test: "posted", and never arrives
+                } else if fault::take(Fault::CreatePostFail) {
+                    false
+                } else {
+                    self.post(WM_DIALOG_CREATE, generation as WPARAM)
+                };
+                if !posted {
+                    // Not given up at once, not retried at once: the watch timer schedules it again.
+                    let fix = self.dialog.create_lost(generation);
+                    self.log(&format!(
+                        "dialog_create_lost generation={generation} reason=post fix={fix:?}"
+                    ));
+                    self.refresh();
+                }
+            }
+            None => {
+                self.probes.dialog_wait.store(
+                    if !idle {
+                        WAIT_OPERATIONS
+                    } else if !menu_closed {
+                        WAIT_MENU
+                    } else {
+                        WAIT_NONE
+                    },
+                    Ordering::SeqCst,
+                );
+                if !menu_closed && self.menu_end_unconfirmable() {
+                    self.menu_close_unconfirmed();
+                    self.store_dialog_probe();
+                    return;
+                }
+                if self.last_wait != Some((menu_closed, idle)) {
+                    self.last_wait = Some((menu_closed, idle));
+                    self.log(&format!(
+                        "dialog_waits menu_closed={menu_closed} operations_idle={idle}"
+                    ));
+                }
+            }
+        }
+        self.store_dialog_probe();
+    }
+
+    /// The posted creation of `generation` is about to run (outside the UI's borrow): the language
+    /// to make it in, or `None` when it is not due any more (the quit came, or a menu was opened in
+    /// between: then it waits for that menu to close).
+    fn dialog_create_due(&mut self, generation: u64) -> Option<Lang> {
+        let due = self
+            .dialog
+            .create_due(generation, menu_stage().may_rebuild());
+        if !due {
+            self.log(&format!(
+                "dialog_create_skipped generation={generation} phase={:?}",
+                self.dialog.phase()
+            ));
+        }
+        self.store_dialog_probe();
+        due.then_some(self.lang)
+    }
+
+    /// What the dialog's window reported (`dialog::EVENT_*`), for the dialog of `generation`. An
+    /// event of another generation than the current one changes nothing.
+    fn on_dialog_event(&mut self, generation: u64, event: isize) {
+        match event {
+            EVENT_CREATED => match self.dialog.created(generation) {
+                DialogCreated::Open => self.log(&format!("dialog_opened generation={generation}")),
+                DialogCreated::Known => self.log(&format!(
+                    "dialog_created_report late generation={generation}"
+                )),
+                DialogCreated::Destroy => {
+                    self.log(&format!(
+                        "dialog_destroy reason=not_expected generation={generation}"
+                    ));
+                    self.destroy_dialog(generation);
+                }
+            },
+            EVENT_CREATE_FAILED => {
+                if self.dialog.create_failed(generation) {
+                    self.log(&format!("dialog_create_failed generation={generation}"));
+                }
+            }
+            EVENT_CLOSE => {
+                if self.dialog.close_asked(generation) {
+                    // OK, Cancel, Esc and the close button alike: closed, nothing saved.
+                    self.log(&format!("dialog_close generation={generation}"));
+                    self.destroy_dialog(generation);
+                } else {
+                    self.log(&format!("dialog_close ignored generation={generation}"));
+                }
+            }
+            EVENT_DESTROYED => {
+                if self.dialog.destroyed(generation) {
+                    self.log(&format!("dialog_destroyed generation={generation}"));
+                } else {
+                    self.log(&format!("dialog_destroyed ignored generation={generation}"));
+                }
+            }
+            _ => {}
+        }
+        self.refresh();
+    }
+
+    /// Asks for the dialog of `generation` to be destroyed: posted, so that its procedure runs
+    /// outside the UI's borrow. If the post fails it is destroyed here (the procedure borrows
+    /// nothing, `dialog`), and what became of the window is looked at at once: a report of its end
+    /// may not come. A posted destruction that is lost, or a `DestroyWindow` that fails, is seen by
+    /// the watch timer (the window still there while closing) and done again.
+    fn destroy_dialog(&mut self, generation: u64) {
+        if self.post_destroy(generation) {
+            return;
+        }
+        let done = dialog::destroy(generation);
+        self.log(&format!(
+            "dialog_destroy_direct generation={generation} ok={done} alive={}",
+            dialog::is_alive(generation)
+        ));
+        self.reconcile_dialog(false);
+    }
+
+    /// Posts the destruction of the dialog of `generation`. False when the post failed.
+    fn post_destroy(&self, generation: u64) -> bool {
+        if fault::take(Fault::DestroyPostLost) {
+            true // self-test: "posted", and never arrives
+        } else if fault::take(Fault::DestroyPostFail) {
+            false
+        } else {
+            self.post(WM_DIALOG_DESTROY, generation as WPARAM)
+        }
+    }
+
+    /// Puts the dialog's phase in line with its window (see the module notes): a window that is
+    /// gone counts as destroyed, one that exists as made, whatever was reported; a creation lost on
+    /// its way is scheduled again; a window that stays while closing is destroyed again. `tick`:
+    /// the watch timer's call (only it decides that something posted is lost). Operations are never
+    /// accepted again while a window of the dialog exists.
+    fn reconcile_dialog(&mut self, tick: bool) {
+        if self.tray.is_none() || dialog::creating() {
+            return; // finished; or a creation runs and its window is not to be judged yet
+        }
+        // A window the phase is not about (made for a request that is gone): destroyed, and
+        // operations wait for it like for any other dialog window.
+        let mut changed = false;
+        if let Some(window) = dialog::current_generation() {
+            let phase = self.dialog.phase();
+            if self.dialog.stray(window) {
+                changed = self.dialog.phase() != phase; // adopted as closing: drawn below
+                self.log(&format!("dialog_destroy reason=stray generation={window}"));
+                // The same request as any destruction (posted; R2-F3), never this function again:
+                // if even the post fails it is destroyed here once, and looked at on the next pass.
+                if !self.post_destroy(window) {
+                    dialog::destroy(window);
+                }
+            }
+        }
+        let Some(generation) = self.dialog.generation() else {
+            if changed {
+                self.refresh();
+            }
+            return;
+        };
+        let seen = match self.dialog.phase() {
+            DialogPhase::Requested { .. } => dialog::seen(generation),
+            _ if dialog::is_alive(generation) => DialogSeen::Alive,
+            _ => DialogSeen::Gone,
+        };
+        match self.dialog.reconcile(seen, tick) {
+            DialogFix::Nothing => {
+                if changed {
+                    self.refresh();
+                }
+                return;
+            }
+            DialogFix::Opened(g) => self.log(&format!(
+                "dialog_opened generation={g} recovered=report_lost"
+            )),
+            DialogFix::Closed(g) => self.log(&format!("dialog_gone generation={g} seen={seen:?}")),
+            DialogFix::Rescheduled(g) => {
+                self.log(&format!("dialog_create_lost generation={g} reason=not_run"))
+            }
+            DialogFix::Dropped(g) => self.log(&format!(
+                "dialog_request_dropped generation={g} reason=create_lost"
+            )),
+            DialogFix::DestroyAgain(g) => {
+                self.log(&format!("dialog_destroy_retry generation={g}"));
+                self.destroy_dialog(g);
+            }
+            DialogFix::BackToOpen(g) => self.log(&format!(
+                "dialog_close_failed generation={g} shown_open=true"
+            )),
+        }
+        self.refresh();
+    }
+
+    /// Sets or kills the watch timer as needed: while the dialog is not closed, and while the quit
+    /// runs. A `SetTimer` that fails is tried again at the next change (the quit does not depend on
+    /// it: the quit thread wakes the window again by itself).
+    fn update_watch(&mut self) {
+        let wanted =
+            self.tray.is_some() && (self.dialog.phase() != DialogPhase::Closed || self.quitting);
+        if wanted == self.watch_armed {
+            return;
+        }
+        if !wanted {
+            self.stop_timer(WATCH_TIMER);
+            self.watch_armed = false;
+            return;
+        }
+        let armed =
+            !fault::take(Fault::WatchTimerFail) && self.start_timer(WATCH_TIMER, WATCH_INTERVAL_MS);
+        if armed {
+            self.watch_armed = true;
+            self.watch_failed = false;
+        } else if !self.watch_failed {
+            self.watch_failed = true;
+            self.log("watch_timer_failed");
+        }
+    }
+
+    /// The watch timer: everything in the channel is handled (whether or not its wake-up came), the
+    /// dialog is reconciled as a tick, and a request that waits is looked at again.
+    fn on_watch_tick(&mut self) {
+        self.draining = "watch_timer";
+        self.drain();
+        self.draining = "wake";
+        if self.tray.is_none() {
+            return;
+        }
+        self.check_menu_close();
+        if self.tray.is_none() {
+            return;
+        }
+        self.reconcile_dialog(true);
+        self.try_open_dialog();
+        self.update_watch();
+    }
+
+    fn store_dialog_probe(&self) {
+        self.probes
+            .dialog_phase
+            .store(dialog_phase_code(self.dialog.phase()), Ordering::SeqCst);
+    }
+
+    /// Posts one of our own messages to our window. False when Windows refused it.
+    fn post(&self, message: u32, wparam: WPARAM) -> bool {
+        // SAFETY: a message to our own window; never waits.
+        unsafe { PostMessageW(self.hwnd, message, wparam, 0) != 0 }
+    }
+
     /// A click on one of an instance's items (already known to be of the menu now shown).
     fn instance_act(&mut self, id: &str, op: InstanceOp) {
-        if self.quitting || !self.quit_gate.accepts_operations() {
+        if self.quit_asked() || !self.quit_gate.accepts_operations() {
+            return;
+        }
+        if self.refused_for_dialog(&format!("action={op:?} instance={id}")) {
             return;
         }
         self.log(&format!("action={op:?} instance={id}"));
@@ -687,6 +1347,7 @@ impl Ui {
             last_error: controller.and_then(|c| c.last_error),
             copy_failed: self.copy_failed,
             quitting: self.quitting,
+            dialog: self.dialog.shown(),
             app_dir: self.app_dir.clone(),
         }
     }
@@ -737,6 +1398,7 @@ impl Ui {
     }
 
     fn refresh(&mut self) {
+        self.store_dialog_probe();
         let view = view(&self.inputs(), self.lang);
         *self.probes.statuses.lock().expect("statuses") = self.manager.statuses();
         self.rebuild_if_needed(&view);
@@ -746,13 +1408,15 @@ impl Ui {
         } else {
             self.items.apply(&view);
             self.log(&format!(
-                "view icon={:?} tooltip={:?} start_all={} stop_all={} autostart_checked={} note={:?}",
+                "view icon={:?} tooltip={:?} start_all={} stop_all={} autostart_checked={} note={:?} quit={} settings_dialog={}",
                 view.icon,
                 view.tooltip,
                 view.start_all,
                 view.stop_all,
                 view.autostart_checked,
-                view.autostart_note
+                view.autostart_note,
+                view.quit,
+                view.settings_dialog
             ));
             for instance in &view.instances {
                 let before = self
@@ -773,6 +1437,7 @@ impl Ui {
         // The icon and tooltip are drawn (or drawn again) whether or not the view changed: an
         // earlier draw may have been refused by the shell.
         self.draw(false);
+        self.update_watch();
     }
 
     /// Draws what the latest view asks for and is not yet drawn, and sets the retry timer as the
@@ -876,8 +1541,22 @@ impl Ui {
             return;
         }
         self.quitting = true;
+        self.probes.quitting.store(true, Ordering::SeqCst);
         // From here no click or script is delivered to this thread any more (the sender refuses).
         self.wake.gate().quitting();
+        // The settings dialog (Slice 2C-2): a request that waits is dropped, a dialog that is shown
+        // goes (nothing of it is saved), and none is shown again. Its destruction is posted, so the
+        // supervisors' stop below is not held up by it; `finish_now` destroys whatever is left.
+        match self.dialog.quit() {
+            DialogQuit::Nothing => {}
+            DialogQuit::Cancelled => self.log("dialog_request_cancelled reason=quit"),
+            DialogQuit::Destroy(generation) => {
+                self.log(&format!(
+                    "dialog_destroy reason=quit generation={generation}"
+                ));
+                self.destroy_dialog(generation);
+            }
+        }
         if menu_open() {
             // A menu left open would offer what no longer applies.
             // SAFETY: closes the menu shown by this thread, if any.
@@ -892,11 +1571,17 @@ impl Ui {
         let supervisors = self.manager.begin_quit();
         self.log(&format!("quit_supervisors count={}", supervisors.len()));
         self.refresh();
-        let done = self
-            .controller_done
-            .take()
-            .unwrap_or_else(|| mpsc::channel().1);
-        let wake = self.wake.clone();
+        let done = match self.controller_ended.take() {
+            // Its end was already seen (while the settings dialog waited for it): handed on as it
+            // was, so the quit reports it exactly as it would have.
+            Some(ended) => ended_receiver(ended),
+            None => self
+                .controller_done
+                .take()
+                .unwrap_or_else(|| mpsc::channel().1),
+        };
+        let (wake, log) = (self.wake.clone(), self.log.clone());
+        let receipt = Arc::clone(&self.quit_receipt);
         let spawned = std::thread::Builder::new()
             .name("quit".into())
             .spawn(move || {
@@ -905,7 +1590,41 @@ impl Ui {
                     &done,
                     crate::quit::CONTROLLER_WAIT,
                 );
+                if fault::take(Fault::QuitDoneWakeLost) {
+                    fault::arm(Fault::WakeLost, fault::QUIT_WAKES_LOST);
+                    append_log(&log, "quit_done_wake_lost injected=true");
+                }
+                if fault::take(Fault::QuitDoneWakesAllLost) {
+                    // Self-test: the wake-ups already posted (the operations thread's end) are
+                    // handled first, so that the report is the one whose wake-ups are all lost.
+                    std::thread::sleep(Duration::from_millis(500));
+                    fault::arm(Fault::WakeLost, fault::ALWAYS);
+                    append_log(&log, "quit_done_wakes_all_lost injected=true");
+                }
                 wake.send(Msg::QuitDone(report));
+                // F-05: the report is in the channel; its wake-up may be lost. The window is woken
+                // again until the UI has taken the report, a bounded number of times, with no timer
+                // needed. A wake-up with nothing new to handle is harmless; none after the close.
+                for _ in 0..QUIT_NUDGES {
+                    std::thread::sleep(QUIT_NUDGE_INTERVAL);
+                    if receipt.taken() {
+                        return;
+                    }
+                    if !wake.gate().nudge() {
+                        return; // the window is going: whatever closed it ends the process
+                    }
+                }
+                // R2-F2: the UI never took the report. The quit ends here, as an incomplete one:
+                // nothing is destroyed from this thread (a menu's or a window's handles may be in
+                // use); the process ends, and the job objects end whatever still runs. Decided
+                // under the receipt's lock, so the UI can neither have taken the report nor take
+                // it meanwhile.
+                receipt.unless_taken(|| {
+                    append_log(&log, &format!("quit_done {}", report.describe()));
+                    append_log(&log, "quit_incomplete reason=ui_unresponsive");
+                    append_log(&log, "exit=incomplete");
+                    std::process::exit(EXIT_QUIT_INCOMPLETE);
+                });
             });
         if spawned.is_err() {
             // The supervisors went down with the closure (each one's `Drop` stops it); the
@@ -951,6 +1670,15 @@ impl Ui {
         self.quit_report = Some(report);
         // The senders' handle goes first: nothing can post to this window once it is destroyed.
         self.wake.gate().close();
+        self.stop_timer(WATCH_TIMER);
+        self.stop_timer(MENU_WATCH_TIMER);
+        self.watch_armed = false;
+        // A settings dialog whose posted destruction has not run yet (the session's end pumps no
+        // window messages) goes now, before its owner: no menu loop runs (that is why we are
+        // here), and its procedure borrows nothing, so destroying it under this borrow is safe.
+        if dialog::destroy_current() {
+            self.log("dialog_destroyed_at_finish");
+        }
         if let Some(tray) = &self.tray {
             if SUBCLASSED.swap(false, Ordering::SeqCst) {
                 // SAFETY: removes our own subclass from the icon's window, which still exists
@@ -969,16 +1697,26 @@ impl Ui {
         unsafe { DestroyWindow(self.hwnd) };
     }
 
-    /// Logoff or shutdown: try the same orderly quit, but never wait longer than `SESSION_END_WAIT`.
-    fn end_session(&mut self) {
+    /// Logoff or shutdown: try the same orderly quit, but never wait longer than `SESSION_END_WAIT`
+    /// counted from `received`, when the session's end was first announced (one handled late,
+    /// after a borrow, gets no more time: R2-F3). Once only.
+    fn end_session(&mut self, received: Instant) {
+        if self.session_ended {
+            return;
+        }
+        self.session_ended = true;
         self.begin_quit();
-        let until = Instant::now() + SESSION_END_WAIT;
+        self.draining = "session_end";
+        let until = received + SESSION_END_WAIT;
         while self.tray.is_some() && Instant::now() < until {
             if let Ok(msg) = self.rx.recv_timeout(Duration::from_millis(50)) {
                 self.handle(msg);
             }
         }
-        self.log("session_end_done");
+        self.log(&format!(
+            "session_end_done waited_ms={}",
+            received.elapsed().as_millis()
+        ));
         // Still waiting for a menu that was not seen to close: the session's bound is the
         // deadline (no further message pump here).
         if let QuitStep::Abandon(report) = self.quit_gate.deadline() {
@@ -1128,29 +1866,79 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match msg {
         WM_WAKE => {
-            UI.with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut() {
-                    if let Some(ui) = slot.as_mut() {
-                        ui.drain();
-                    }
-                }
-            });
+            // Inside another of the UI's handlers (a message Windows sent while it ran): asked
+            // again once that has returned, so nothing stays in the queue unhandled (Slice 2C-2).
+            if with_ui(Ui::drain).is_err() {
+                post_again(hwnd, msg, wparam, lparam);
+            }
             0
         }
         WM_MENU_CLOSED => {
+            // `lparam`: which ended loop it is for (R2-F1).
             if wparam == 0 {
                 // One hop more: behind whatever the ended loop posted (a click's command).
-                // SAFETY: a message to our own window.
-                unsafe { PostMessageW(hwnd, WM_MENU_CLOSED, 1, 0) };
-                return 0;
-            }
-            UI.with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut() {
-                    if let Some(ui) = slot.as_mut() {
-                        ui.on_menu_closed();
+                let posted = if fault::take(Fault::MenuHop1Lost) {
+                    true // self-test: "posted", and never arrives
+                } else if fault::take(Fault::MenuHop1Fail) {
+                    false
+                } else {
+                    // SAFETY: a message to our own window.
+                    unsafe { PostMessageW(hwnd, WM_MENU_CLOSED, 1, lparam) != 0 }
+                };
+                if !posted {
+                    // The watch over this end settles it (set again if it could not be set).
+                    MENU_HOP_FAILED.store(true, Ordering::SeqCst);
+                    if !arm_menu_watch(hwnd) {
+                        menu_close_unconfirmed_now_or_later();
                     }
                 }
-            });
+                return 0;
+            }
+            if with_ui(|ui| ui.on_menu_closed(lparam as u64)).is_err() {
+                post_again(hwnd, msg, wparam, lparam);
+            }
+            0
+        }
+        // The settings dialog (Slice 2C-2). The UI decides under its borrow; the window is made,
+        // destroyed or raised after the borrow ended, because Windows calls the dialog procedure
+        // from inside those calls.
+        WM_DIALOG_CREATE => {
+            let generation = wparam as u64;
+            match with_ui(|ui| ui.dialog_create_due(generation)) {
+                Err(()) => post_again(hwnd, msg, wparam, lparam),
+                Ok(Some(Some(lang))) => {
+                    // SAFETY: our own window, which destroys the dialog before itself
+                    // (`finish_now`); no borrow is held here.
+                    let made = unsafe { dialog::create(hwnd, generation, lang) };
+                    // Self-test: the report is lost; what became of the window is in `dialog`.
+                    let lost = fault::take(if made {
+                        Fault::CreatedEventLost
+                    } else {
+                        Fault::CreateFailedEventLost
+                    });
+                    if !lost {
+                        let event = if made {
+                            EVENT_CREATED
+                        } else {
+                            EVENT_CREATE_FAILED
+                        };
+                        deliver_dialog_event(hwnd, generation, event);
+                    }
+                }
+                Ok(_) => {}
+            }
+            0
+        }
+        WM_DIALOG_DESTROY => {
+            dialog::destroy(wparam as u64);
+            0
+        }
+        WM_DIALOG_FRONT => {
+            dialog::front(wparam as u64);
+            0
+        }
+        WM_DIALOG_EVENT => {
+            deliver_dialog_event(hwnd, wparam as u64, lparam);
             0
         }
         WM_PROBE_MENU => {
@@ -1158,60 +1946,42 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_TIMER => {
-            UI.with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut() {
-                    if let Some(ui) = slot.as_mut() {
-                        match wparam {
-                            RETRY_TIMER => ui.on_retry_timer(),
-                            SETTLE_TIMER => ui.on_settle_timer(),
-                            MENU_CLOSE_TIMER => ui.on_menu_close_deadline(),
-                            _ => {}
-                        }
-                    }
-                }
+            // Inside another handler it is dropped: every one of these timers fires again.
+            let _ = with_ui(|ui| match wparam {
+                RETRY_TIMER => ui.on_retry_timer(),
+                SETTLE_TIMER => ui.on_settle_timer(),
+                MENU_CLOSE_TIMER => ui.on_menu_close_deadline(),
+                WATCH_TIMER => ui.on_watch_tick(),
+                MENU_WATCH_TIMER => ui.check_menu_close(),
+                _ => {}
             });
             0
         }
         message if message != 0 && message == TASKBAR_CREATED.load(Ordering::SeqCst) => {
-            UI.with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut() {
-                    if let Some(ui) = slot.as_mut() {
-                        ui.on_taskbar_created();
-                    }
-                }
-            });
+            let _ = with_ui(Ui::on_taskbar_created);
             0
         }
         // A close request (Alt+F4 sent to the window, a task manager's polite close, a program
         // sending `WM_CLOSE`) is the same orderly quit as the menu's, never the default handling
         // (that destroys the window while the gate is still open). Asking twice is harmless.
         WM_CLOSE => {
-            let handled = UI.with(|cell| match cell.try_borrow_mut() {
-                Ok(mut slot) => {
-                    if let Some(ui) = slot.as_mut() {
-                        ui.begin_quit();
-                    }
-                    true
-                }
-                Err(_) => false,
-            });
-            if !handled {
-                // Inside another handler: ask again once it has returned.
-                // SAFETY: a message to our own window.
-                unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            if with_ui(Ui::begin_quit).is_err() {
+                // Inside another handler (R2-F3): kept, and carried out directly once the borrow
+                // ended (`with_ui`), never left to a post that could fail.
+                ask_quit_later(None);
             }
             0
         }
         WM_QUERYENDSESSION => 1,
         WM_ENDSESSION => {
+            // `wparam` 0: the session's end was called off; nothing to do.
             if wparam != 0 {
-                UI.with(|cell| {
-                    if let Ok(mut slot) = cell.try_borrow_mut() {
-                        if let Some(ui) = slot.as_mut() {
-                            ui.end_session();
-                        }
-                    }
-                });
+                let received = Instant::now();
+                if with_ui(|ui| ui.end_session(received)).is_err() {
+                    // Inside another handler (R2-F3): kept with the time it came, and carried out
+                    // first once the borrow ended, within the same bound from that time.
+                    ask_quit_later(Some(received));
+                }
             }
             0
         }
@@ -1233,6 +2003,173 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+/// Runs `f` on the UI. `Err` while the UI is borrowed (this message was sent to us from inside one
+/// of its handlers): the caller keeps its message (`post_again`), and it is posted once the
+/// outermost borrow has ended, here. `Ok(None)`: the UI is gone (after the loop).
+fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Result<Option<R>, ()> {
+    let result = UI.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut slot) => Ok(slot.as_mut().map(f)),
+        Err(_) => Err(()),
+    });
+    if result.is_ok() {
+        run_pending_quit();
+        flush_deferred();
+    }
+    result
+}
+
+thread_local! {
+    /// Messages that found the UI borrowed, each kept once, posted when the borrow ends.
+    static DEFERRED: RefCell<Vec<(usize, u32, WPARAM, LPARAM)>> = const { RefCell::new(Vec::new()) };
+    /// A menu loop's end that nothing can confirm, seen while the UI was borrowed (R2-F1).
+    static PENDING_MENU_UNCONFIRMED: Cell<bool> = const { Cell::new(false) };
+    /// A close that found the UI borrowed, to carry out when the borrow ends (R2-F3).
+    static PENDING_CLOSE: Cell<bool> = const { Cell::new(false) };
+    /// The session's end that found the UI borrowed: when it was first announced.
+    static PENDING_SESSION_END: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// A quit was asked for: from then on no operation and no start, whatever is handled before
+    /// the quit itself begins. Never reset.
+    static QUIT_ASKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A close (`None`) or the session's end (when it came) that found the UI borrowed: recorded, the
+/// senders refuse operations from now on, and it is carried out as soon as the borrow ends.
+fn ask_quit_later(session_end: Option<Instant>) {
+    QUIT_ASKED.with(|asked| asked.set(true));
+    match session_end {
+        Some(received) => PENDING_SESSION_END.with(|pending| {
+            // The first announcement counts: a repeated one gets no more time.
+            if pending.get().is_none() {
+                pending.set(Some(received));
+            }
+        }),
+        None => PENDING_CLOSE.with(|pending| pending.set(true)),
+    }
+    GATE.with(|gate| {
+        if let Ok(gate) = gate.try_borrow() {
+            if let Some(gate) = gate.as_ref() {
+                gate.quitting();
+            }
+        }
+    });
+}
+
+/// Tells the UI that nothing can confirm the latest menu loop's end: now, or (if the UI is
+/// borrowed) as soon as the borrow ends, never dropped.
+fn menu_close_unconfirmed_now_or_later() {
+    if with_ui(Ui::menu_close_unconfirmed).is_err() {
+        PENDING_MENU_UNCONFIRMED.with(|pending| pending.set(true));
+    }
+}
+
+/// Carries out a quit kept while the UI was borrowed: the session's end first (it has a bound),
+/// else the close. Each once (`begin_quit` and `end_session` are once only as well).
+fn run_pending_quit() {
+    if PENDING_MENU_UNCONFIRMED.with(Cell::take) {
+        let _ = with_ui(Ui::menu_close_unconfirmed);
+    }
+    if let Some(received) = PENDING_SESSION_END.with(Cell::take) {
+        PENDING_CLOSE.with(|pending| pending.set(false));
+        let _ = with_ui(|ui| {
+            ui.log("session_end_deferred");
+            ui.end_session(received)
+        });
+    } else if PENDING_CLOSE.with(Cell::take) {
+        let _ = with_ui(|ui| {
+            ui.log("close_deferred");
+            ui.begin_quit()
+        });
+    }
+}
+
+/// Keeps a message to our own window that found the UI borrowed. It is posted again only once the
+/// borrow has ended (`with_ui`), never at once: in a nested loop under the borrow (which the borrow
+/// contract forbids) posting at once would spin, flood the queue and starve the timers.
+fn post_again(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    let entry = (hwnd as usize, msg, wparam, lparam);
+    DEFERRED.with(|deferred| {
+        if let Ok(mut deferred) = deferred.try_borrow_mut() {
+            if !deferred.contains(&entry) {
+                deferred.push(entry);
+            }
+        }
+    });
+}
+
+/// Hands on the kept messages once the borrow ended, unless the window is closing (its gate closed:
+/// nothing may post to it any more). Each is posted once, never again in a loop; what makes up for
+/// one whose post fails (R2-F3):
+/// - `WM_WAKE`: not posted at all, the channel is drained here directly (no order to keep);
+/// - `WM_MENU_CLOSED`: the watch over that loop's end (set again; if it cannot be, a dialog request
+///   waiting for it is dropped, `Ui::menu_close_unconfirmed`); the menu's own lifetime rules stay;
+/// - the dialog's messages (`WM_DIALOG_*`): the reconciliation and the watch timer (a creation not
+///   run is scheduled again, a window gone or made is seen);
+/// - `WM_CLOSE` and `WM_ENDSESSION` are never kept here: they are carried out directly
+///   (`run_pending_quit`); the quit's own report has the quit thread's nudges and bound.
+fn flush_deferred() {
+    let pending = DEFERRED.with(|deferred| {
+        deferred
+            .try_borrow_mut()
+            .map(|mut deferred| std::mem::take(&mut *deferred))
+            .unwrap_or_default()
+    });
+    if pending.is_empty() {
+        return;
+    }
+    let open = GATE.with(|gate| {
+        gate.try_borrow()
+            .ok()
+            .and_then(|gate| gate.as_ref().map(|gate| !gate.is_closed()))
+            .unwrap_or(false)
+    });
+    if !open {
+        return;
+    }
+    let mut drain_now = false;
+    let mut lost = Vec::new();
+    for (hwnd, msg, wparam, lparam) in pending {
+        if msg == WM_WAKE {
+            drain_now = true;
+            continue;
+        }
+        // SAFETY: our own window, alive while its gate is open (the gate closes before it goes,
+        // on this thread); never waits.
+        let posted = !fault::take(Fault::DeferredPostFail)
+            && unsafe { PostMessageW(hwnd as HWND, msg, wparam, lparam) } != 0;
+        if !posted {
+            lost.push(msg);
+        }
+    }
+    if drain_now || !lost.is_empty() {
+        let _ = with_ui(|ui| {
+            for message in lost {
+                ui.on_deferred_lost(message);
+            }
+            if drain_now {
+                ui.drain();
+            }
+        });
+    }
+}
+
+/// Sets the watch over the latest menu loop's end on our window (R2-F1). False when `SetTimer`
+/// failed (recorded: with a lost notice too, nothing can confirm that end).
+fn arm_menu_watch(owner: HWND) -> bool {
+    // SAFETY: a timer on our own window; setting it again replaces it.
+    let armed = !fault::take(Fault::MenuWatchTimerFail)
+        && unsafe { SetTimer(owner, MENU_WATCH_TIMER, MENU_WATCH_INTERVAL_MS, None) } != 0;
+    MENU_WATCH_FAILED.store(!armed, Ordering::SeqCst);
+    armed
+}
+
+/// Hands a report of the dialog's window to the UI, now or (if the UI is borrowed) once its
+/// handler has returned: never dropped.
+fn deliver_dialog_event(hwnd: HWND, generation: u64, event: isize) {
+    if with_ui(|ui| ui.on_dialog_event(generation, event)).is_err() {
+        post_again(hwnd, WM_DIALOG_EVENT, generation as WPARAM, event);
+    }
+}
+
 /// The tray's subclass of the icon's window: `TrackPopupMenu` (called by `tray-icon` for a click
 /// on the icon) sends its owner `WM_ENTERMENULOOP` when its modal loop begins and
 /// `WM_EXITMENULOOP` when it ends. `data` is our own window's handle.
@@ -1250,10 +2187,26 @@ unsafe extern "system" fn menu_loop_proc(
             MENU_LOOPS_ENTERED.fetch_add(1, Ordering::SeqCst);
         }
         WM_EXITMENULOOP => {
+            // The loop's own end: the only proof that it ended (R2-F1). Its notice names it, and
+            // a watch is set in case the notice is lost.
             set_menu_stage(menu_stage().exited());
-            MENU_LOOPS_EXITED.fetch_add(1, Ordering::SeqCst);
-            // SAFETY: a message to our own window, which outlives this subclass (`Ui::finish`).
-            unsafe { PostMessageW(data as HWND, WM_MENU_CLOSED, 0, 0) };
+            let exit = MENU_LOOPS_EXITED.fetch_add(1, Ordering::SeqCst) + 1;
+            let owner = data as HWND;
+            let watched = arm_menu_watch(owner);
+            let posted = if fault::take(Fault::MenuHop0Lost) {
+                true // self-test: "posted", and never arrives
+            } else if fault::take(Fault::MenuHop0Fail) {
+                false
+            } else {
+                // SAFETY: a message to our own window, which outlives this subclass (`Ui::finish`).
+                unsafe { PostMessageW(owner, WM_MENU_CLOSED, 0, exit as LPARAM) != 0 }
+            };
+            MENU_HOP_FAILED.store(!posted, Ordering::SeqCst);
+            if !posted && !watched {
+                // Nothing can confirm this end: a dialog request waiting for it is not left
+                // waiting. (Outside the UI's borrow: the menu loop runs outside it.)
+                menu_close_unconfirmed_now_or_later();
+            }
         }
         WM_NCDESTROY => {
             // The icon's window goes (whatever destroyed it): our subclass goes with it, once,
@@ -1312,6 +2265,23 @@ fn probe_menu_loop() {
             menu_open()
         ),
     );
+}
+
+/// Dropped when the operations thread ends (or with its closure, when it cannot be started): tells
+/// the UI (F-01). It holds the thread's `done` sender until `serve` takes it, and drops it (if
+/// still held) before it tells: so `done` has said how the thread ended, or is disconnected, before
+/// the notice is sent, whatever the order its owner's fields are dropped in (R2-F4). Sent through
+/// the same channel as the thread's reports, so it comes after them.
+struct EndNotice {
+    wake: Wake,
+    done: Option<Sender<ControllerExit>>,
+}
+
+impl Drop for EndNotice {
+    fn drop(&mut self) {
+        drop(self.done.take());
+        self.wake.send(Msg::ControllerEnded);
+    }
 }
 
 fn create_window() -> io::Result<HWND> {
@@ -1448,6 +2418,7 @@ pub fn build_menu(lang: Lang, instances: &[InstanceView], build: u64) -> io::Res
         ),
         autostart_note: item("autostart_note", Key::AutostartChecking, false),
         repair: item("repair_autostart", Key::RepairAutostart, false),
+        settings_dialog: item("settings_dialog", Key::SettingsDialogMenu, false),
         settings_note: item("settings_note", Key::SettingsChecking, false),
         open_settings: item("open_settings", Key::OpenSettings, false),
         reload: item("reload", Key::ReloadSettings, false),
@@ -1470,6 +2441,7 @@ pub fn build_menu(lang: Lang, instances: &[InstanceView], build: u64) -> io::Res
     menu.append(&items.autostart_note).map_err(other)?;
     menu.append(&items.repair).map_err(other)?;
     menu.append(&separator()).map_err(other)?;
+    menu.append(&items.settings_dialog).map_err(other)?;
     menu.append(&items.settings_note).map_err(other)?;
     menu.append(&items.open_settings).map_err(other)?;
     menu.append(&items.reload).map_err(other)?;
@@ -1529,6 +2501,7 @@ pub fn run(config: UiConfig) -> i32 {
             last_error: None,
             copy_failed: false,
             quitting: false,
+            dialog: crate::view::DialogShown::None,
             app_dir: config.app_dir.clone(),
         },
         lang,
@@ -1587,23 +2560,64 @@ pub fn run(config: UiConfig) -> i32 {
         Box::new(config.registry.clone()),
         Box::new(ShellOpener),
     );
+    // Faults are possible only in a self-test run, and only its own code arms them (`fault`).
+    if config.selftest {
+        fault::enable();
+        if config.scenario == Scenario::Start {
+            fault::arm(Fault::StartSlow, 1);
+            fault::hold(Fault::StartSlow); // released by the self-test (a latch, not a sleep)
+            fault::arm(Fault::StartPanic, 1);
+        }
+    }
     let (ops_tx, ops_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
     let ops_wake = wake.clone();
     let product = config.product;
-    // If this thread cannot be started its end of `done` is dropped with the closure, and the quit
-    // reports the controller as lost rather than as finished.
+    // Says that the operations thread ended, whatever the way (F-01): dropped at the end of the
+    // thread, after `serve` said how on `done`, or with the closure if the thread cannot be started
+    // (then `done` is dropped too, and the quit reports the controller as lost, not as finished).
+    let ended = EndNotice {
+        wake: wake.clone(),
+        done: Some(done_tx),
+    };
     let _ = std::thread::Builder::new()
         .name("operations".into())
         .spawn(move || {
+            let mut ended = ended;
+            let done_tx = ended
+                .done
+                .take()
+                .expect("the operations thread's done sender");
             // SAFETY: COM for `ShellExecuteW` on this thread.
             unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+            if fault::take(Fault::StartSlow) {
+                // Self-test: a slow first run, until the self-test lets it go.
+                fault::pause_while_held(Fault::StartSlow, Duration::from_secs(20));
+            }
+            // `serve` publishes once after its start (the first run and the first reading) and
+            // once after each operation: each publication says how many of these it has finished,
+            // the start included (F-03).
+            let mut published = 0u64;
             serve(
                 controller,
                 product,
                 ops_rx,
                 move |state| {
-                    ops_wake.send(Msg::Controller(state));
+                    published += 1;
+                    let fail = if published == 1 {
+                        Fault::StartPanic
+                    } else {
+                        Fault::OperationPanic
+                    };
+                    if fault::take(fail) {
+                        if fail == Fault::OperationPanic {
+                            // A slow operation: whatever is asked for meanwhile waits for it,
+                            // until the self-test lets it go.
+                            fault::pause_while_held(Fault::OperationPanic, Duration::from_secs(20));
+                        }
+                        panic!("self-test: the operations thread fails"); // caught by `serve`
+                    }
+                    ops_wake.send(Msg::Controller(state, published));
                 },
                 done_tx,
             );
@@ -1612,6 +2626,7 @@ pub fn run(config: UiConfig) -> i32 {
     let probes = Arc::new(Probes {
         render_ok: AtomicBool::new(true),
         icon_loss: AtomicU8::new(ICON_LOSS_NONE),
+        window: AtomicUsize::new(hwnd as usize),
         ..Probes::default()
     });
     let ui = Ui {
@@ -1635,6 +2650,18 @@ pub fn run(config: UiConfig) -> i32 {
         manager,
         ops: Some(ops_tx),
         controller_done: Some(done_rx),
+        controller_ended: None,
+        // The operations thread's start is the first thing it does (F-03).
+        ops_sent: 1,
+        ops_done: 0,
+        dialog: DialogFlow::default(),
+        last_wait: None,
+        watch_armed: false,
+        watch_failed: false,
+        draining: "wake",
+        menu_watch: MenuCloseWatch::default(),
+        quit_receipt: Arc::new(ReportReceipt::default()),
+        session_ended: false,
         quit_report: None,
         controller: None,
         seen_revision: 0,
@@ -1654,21 +2681,49 @@ pub fn run(config: UiConfig) -> i32 {
             timer.send(Msg::Quit);
         });
     }
+    // With `--run-seconds` the self-test is the short one around the settings dialog at the quit.
+    let dialog_at_quit = config.run_seconds.is_some();
+    let scenario = config.scenario;
     let selftest = config.selftest.then(|| {
         let (wake, log) = (wake.clone(), log.clone());
         let app_dir = config.app_dir.clone();
-        std::thread::spawn(move || selftest(wake, log, app_dir, probes))
+        std::thread::spawn(move || match scenario {
+            Scenario::Start => selftest_start(wake, log, probes),
+            Scenario::Operations => selftest_operations(wake, log, probes),
+            Scenario::Menu => selftest_menu(wake, log, probes),
+            Scenario::Unresponsive => selftest_unresponsive(wake, log),
+            Scenario::CloseWhileBusy => selftest_while_busy(wake, log, WM_CLOSE, 0),
+            Scenario::SessionEndWhileBusy => selftest_while_busy(wake, log, WM_ENDSESSION, 1),
+            Scenario::Standard if dialog_at_quit => selftest_dialog_at_quit(wake, log, probes),
+            Scenario::Standard => selftest(wake, log, app_dir, probes),
+        })
     });
 
-    // The message loop. It ends when the window is destroyed (`finish`).
-    // SAFETY: a standard loop on the thread that owns the window and the tray icon.
+    // The message loop. It ends when the window is destroyed (`finish`). The settings dialog is
+    // modeless and lives in this same loop: its keyboard (Tab, Enter, Esc) goes through
+    // `IsDialogMessageW`, which handles the message itself when it is the dialog's.
+    // SAFETY: a standard loop on the thread that owns the window, the tray icon and the dialog.
     unsafe {
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+            let settings_dialog = dialog::current();
+            if !settings_dialog.is_null() && IsDialogMessageW(settings_dialog, &message) != 0 {
+                continue;
+            }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
+    // Every dialog window was destroyed with or before its owner (`finish_now`).
+    append_log(
+        &log,
+        &format!(
+            "dialog_windows made={} alive={} peak={}",
+            dialog::windows_made(),
+            dialog::windows_alive(),
+            dialog::windows_peak()
+        ),
+    );
     // Whether the quit ended cleanly: every supervisor stopped and the operations thread finished.
     let clean = UI.with(
         |cell| match cell.borrow().as_ref().and_then(|ui| ui.quit_report) {
@@ -1693,6 +2748,435 @@ pub fn run(config: UiConfig) -> i32 {
         },
         None => quit_code,
     }
+}
+
+/// Self-test only: ends a stand-in server of this tray the way a crash would.
+fn terminate(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    // SAFETY: a process this tray started (its pid as its supervisor reported it); the handle is
+    // closed.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let done = TerminateProcess(handle, 1) != 0;
+        CloseHandle(handle);
+        done
+    }
+}
+
+/// The self-test with `--run-seconds` (Slice 2C-2): the settings dialog is shown when the run's own
+/// timer quits the tray. A Quit clicked in the menu is refused while the dialog is shown; the quit
+/// the tray asks for itself is carried out, and the dialog goes with it.
+fn selftest_dialog_at_quit(wake: Wake, log: Option<PathBuf>, probes: Arc<Probes>) -> bool {
+    let mut ok = true;
+    let mut step = |name: &str, passed: bool| {
+        append_log(
+            &log,
+            &format!(
+                "selftest step={name} {}",
+                if passed { "ok" } else { "FAIL" }
+            ),
+        );
+        ok &= passed;
+    };
+    let wait_flag = |want: &dyn Fn() -> bool, seconds: u64| {
+        let until = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < until {
+            if want() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    };
+    let running = || {
+        let all = probes.statuses.lock().unwrap().clone();
+        !all.is_empty() && all.iter().all(|s| s.snapshot.state == ServerState::Running)
+    };
+    let dialog_open = || {
+        probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_OPEN && !dialog::current().is_null()
+    };
+    step("servers_running", wait_flag(&running, 25));
+    wake.send(Msg::Act(Action::OpenSettingsDialog));
+    step("dialog_open_before_quit", wait_flag(&dialog_open, 10));
+    let refused_before = probes.refused.load(Ordering::SeqCst);
+    wake.send(Msg::Act(Action::Quit));
+    wake.send(Msg::Menu("quit".into()));
+    std::thread::sleep(Duration::from_millis(500));
+    step(
+        "user_quit_refused_while_dialog_open",
+        probes.refused.load(Ordering::SeqCst) == refused_before + 2
+            && !probes.quitting.load(Ordering::SeqCst)
+            && dialog_open(),
+    );
+    // Review round 1 (F-05): from now on every wake-up of the UI thread is lost, the quit thread's
+    // too. The run's own quit, the servers' reports and the quit's report stay in the channel: only
+    // the watch timer finds them, and the quit must still finish in order.
+    fault::arm(Fault::WakeLost, fault::ALWAYS);
+    step(
+        "internal_quit_while_dialog_open",
+        wait_flag(&|| probes.quitting.load(Ordering::SeqCst), 30),
+    );
+    // The fault really happened: the quit itself came without its wake-up (R2-F4).
+    step("wake_ups_were_lost", fault::taken(Fault::WakeLost) > 0);
+    ok
+}
+
+/// Posts a message to the settings dialog's window now, as a click or a key would (self-test).
+fn post_to_dialog(msg: u32, wparam: WPARAM) -> bool {
+    let shown = dialog::current();
+    // SAFETY: a message posted to the dialog's own window (none: refused by Windows); nothing waits.
+    !shown.is_null() && unsafe { PostMessageW(shown, msg, wparam, 0) } != 0
+}
+
+/// Waits until `want` holds, at most `seconds` (self-test).
+fn wait_until(want: &dyn Fn() -> bool, seconds: u64) -> bool {
+    let until = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < until {
+        if want() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
+}
+
+/// The step logger of the scenario self-tests.
+fn stepper(log: Option<PathBuf>) -> impl FnMut(&str, bool) -> bool {
+    move |name: &str, passed: bool| {
+        append_log(
+            &log,
+            &format!(
+                "selftest step={name} {}",
+                if passed { "ok" } else { "FAIL" }
+            ),
+        );
+        passed
+    }
+}
+
+/// `--selftest-scenario start` (review round 1, F-01 and F-03): the operations thread's start (the
+/// first run, the first reading) is held, then panics. The dialog asked for meanwhile waits for it
+/// (every user operation refused while it is asked for), and is made once the thread ended, with
+/// no other message: the watch timer cannot be set in this run, so only the thread's own end
+/// notice can bring it. The start is held by a latch the self-test releases (R2-F4), not a sleep.
+fn selftest_start(wake: Wake, log: Option<PathBuf>, probes: Arc<Probes>) -> bool {
+    let mut step = stepper(log);
+    let mut ok = true;
+    fault::arm(Fault::WatchTimerFail, fault::ALWAYS);
+    let phase = || probes.dialog_phase.load(Ordering::SeqCst);
+    let dialog_open = || phase() == DIALOG_OPEN && !dialog::current().is_null();
+    wake.send(Msg::Act(Action::OpenSettingsDialog));
+    let waiting = wait_until(
+        &|| {
+            phase() == DIALOG_REQUESTED
+                && probes.dialog_wait.load(Ordering::SeqCst) == WAIT_OPERATIONS
+        },
+        10,
+    );
+    ok &= step(
+        "dialog_waits_for_the_start",
+        waiting
+            && dialog::current().is_null()
+            && dialog::windows_made() == 0
+            && fault::taken(Fault::StartPanic) == 0,
+    );
+    // Requested: every user operation is refused, Quit included (R2-F4).
+    let refused_before = probes.refused.load(Ordering::SeqCst);
+    let blocked = [
+        Msg::Act(Action::StopAll),
+        Msg::Act(Action::StartAll),
+        Msg::Act(Action::Reload),
+        Msg::Act(Action::ToggleAutostart),
+        Msg::Act(Action::Quit),
+        Msg::Menu("quit".into()),
+    ];
+    let count = blocked.len() as u64;
+    for msg in blocked {
+        wake.send(msg);
+    }
+    ok &= step(
+        "operations_refused_while_the_dialog_is_asked_for",
+        wait_until(
+            &|| probes.refused.load(Ordering::SeqCst) == refused_before + count,
+            10,
+        ) && phase() == DIALOG_REQUESTED
+            && !probes.quitting.load(Ordering::SeqCst),
+    );
+    fault::release(Fault::StartSlow);
+    ok &= step(
+        "dialog_opens_once_the_start_ended_without_another_message",
+        wait_until(&dialog_open, 20) && fault::taken(Fault::StartPanic) == 1,
+    );
+    ok &= step(
+        "dialog_closes",
+        post_to_dialog(WM_COMMAND, dialog::IDOK)
+            && wait_until(
+                &|| phase() == DIALOG_CLOSED && dialog::current().is_null(),
+                10,
+            ),
+    );
+    wake.send(Msg::Quit);
+    ok
+}
+
+/// `--selftest-scenario operations` (review round 1, F-01 and F-05): an operation's thread panics
+/// while the dialog waits for it (the operation held by a latch until the dialog is seen waiting);
+/// the dialog is made once the thread ended, with no other message (no watch timer in this run).
+/// Then the quit's report and the next nudges lose their wake-ups, still with no watch timer: a
+/// later nudge of the quit thread brings it (R2-F2: a finite run of failures is recovered from).
+fn selftest_operations(wake: Wake, log: Option<PathBuf>, probes: Arc<Probes>) -> bool {
+    let mut step = stepper(log);
+    let mut ok = true;
+    fault::arm(Fault::WatchTimerFail, fault::ALWAYS);
+    let phase = || probes.dialog_phase.load(Ordering::SeqCst);
+    let dialog_open = || phase() == DIALOG_OPEN && !dialog::current().is_null();
+    ok &= step(
+        "operations_thread_started",
+        wait_until(&|| probes.controller.lock().unwrap().is_some(), 15),
+    );
+    fault::arm(Fault::OperationPanic, 1);
+    fault::hold(Fault::OperationPanic);
+    wake.send(Msg::Act(Action::Reload));
+    wake.send(Msg::Act(Action::OpenSettingsDialog));
+    ok &= step(
+        "dialog_waits_for_the_operation",
+        wait_until(
+            &|| {
+                phase() == DIALOG_REQUESTED
+                    && probes.dialog_wait.load(Ordering::SeqCst) == WAIT_OPERATIONS
+            },
+            10,
+        ) && dialog::current().is_null(),
+    );
+    fault::release(Fault::OperationPanic);
+    ok &= step(
+        "dialog_opens_once_the_operations_thread_ended_without_another_message",
+        wait_until(&dialog_open, 20) && fault::taken(Fault::OperationPanic) == 1,
+    );
+    ok &= step(
+        "dialog_closes",
+        post_to_dialog(WM_COMMAND, dialog::IDOK)
+            && wait_until(
+                &|| phase() == DIALOG_CLOSED && dialog::current().is_null(),
+                10,
+            ),
+    );
+    fault::arm(Fault::QuitDoneWakeLost, 1);
+    wake.send(Msg::Quit);
+    ok
+}
+
+/// `--selftest-scenario menu` (review round 2, R2-F1): the notices of a menu loop's end are lost
+/// or cannot be posted. The menu is opened exactly as a click on the icon opens it; the faults
+/// hit the product's own hops. Each time the end is settled by its watch (never while a loop
+/// runs, never by an earlier loop's notice), the dialog that waited for it is made, and when
+/// nothing can confirm the end the request is dropped instead of waiting for ever. Last, the quit
+/// comes with a menu open whose notice is lost: it finishes in order, not by its deadline.
+fn selftest_menu(wake: Wake, log: Option<PathBuf>, probes: Arc<Probes>) -> bool {
+    let mut step = stepper(log.clone());
+    let mut ok = true;
+    let phase = || probes.dialog_phase.load(Ordering::SeqCst);
+    let dialog_open = || phase() == DIALOG_OPEN && !dialog::current().is_null();
+    let waiting_for_menu =
+        || phase() == DIALOG_REQUESTED && probes.dialog_wait.load(Ordering::SeqCst) == WAIT_MENU;
+    let settled = || menu_stage() == MenuStage::Closed;
+    let revision = || {
+        probes
+            .controller
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.revision)
+    };
+    // A menu can be closed by the desktop before anything is done with it: tried again.
+    let open_menu = || {
+        for attempt in 1..=3 {
+            if !wait_until(&settled, 5) {
+                return false;
+            }
+            wake.send(Msg::OpenMenuProbe);
+            if wait_until(&menu_open, 5) {
+                return true;
+            }
+            append_log(&log, &format!("selftest menu_attempt={attempt} not_opened"));
+        }
+        false
+    };
+    let close_menu = || {
+        wake.send(Msg::CloseMenuProbe);
+        wait_until(&|| !menu_open(), 5)
+    };
+    let close_dialog = || {
+        post_to_dialog(WM_COMMAND, dialog::IDOK)
+            && wait_until(
+                &|| phase() == DIALOG_CLOSED && dialog::current().is_null(),
+                10,
+            )
+    };
+    ok &= step(
+        "operations_thread_started",
+        wait_until(&|| probes.controller.lock().unwrap().is_some(), 15),
+    );
+    // The first hop lost, the second lost, the second not posted: the dialog asked for while the
+    // menu was open is made once the watch settled the loop's end.
+    for (name, fault) in [
+        (
+            "dialog_is_made_although_the_first_notice_was_lost",
+            Fault::MenuHop0Lost,
+        ),
+        (
+            "dialog_is_made_although_the_second_notice_was_lost",
+            Fault::MenuHop1Lost,
+        ),
+        (
+            "dialog_is_made_although_the_second_notice_was_not_posted",
+            Fault::MenuHop1Fail,
+        ),
+    ] {
+        let recoveries = MENU_RECOVERIES.load(Ordering::SeqCst);
+        let opened = open_menu();
+        fault::arm(fault, 1);
+        wake.send(Msg::Act(Action::OpenSettingsDialog));
+        let waited = wait_until(&waiting_for_menu, 5);
+        let closed = close_menu();
+        let shown = wait_until(&dialog_open, 10);
+        ok &= step(
+            name,
+            opened
+                && waited
+                && closed
+                && shown
+                && fault::taken(fault) == 1
+                && MENU_RECOVERIES.load(Ordering::SeqCst) > recoveries
+                && settled(),
+        );
+        ok &= close_dialog();
+    }
+    // The first notice cannot be posted and no watch can be set (neither the menu's nor the
+    // dialog's): nothing can confirm the end, so the request is dropped and operations are
+    // accepted again. The menu is not settled by guess: the next loop's end settles it.
+    fault::arm(Fault::WatchTimerFail, fault::ALWAYS);
+    let opened = open_menu();
+    fault::arm(Fault::MenuWatchTimerFail, 1);
+    fault::arm(Fault::MenuHop0Fail, 1);
+    wake.send(Msg::Act(Action::OpenSettingsDialog));
+    let waited = wait_until(&waiting_for_menu, 5);
+    let closed = close_menu();
+    let dropped = wait_until(&|| phase() == DIALOG_CLOSED, 10);
+    let still_closing = menu_stage() == MenuStage::Closing;
+    let (refused, before) = (probes.refused.load(Ordering::SeqCst), revision());
+    wake.send(Msg::Act(Action::Reload));
+    let accepted =
+        wait_until(&|| revision() > before, 10) && probes.refused.load(Ordering::SeqCst) == refused;
+    fault::clear(Fault::WatchTimerFail);
+    ok &= step(
+        "dialog_request_is_dropped_when_nothing_can_confirm_the_menu_end",
+        opened
+            && waited
+            && closed
+            && dropped
+            && dialog::current().is_null()
+            && still_closing
+            && accepted,
+    );
+    let reopened = open_menu_from_closing(&wake, &log);
+    ok &= step(
+        "the_menu_settles_with_the_next_loop_end",
+        reopened && close_menu() && wait_until(&settled, 5),
+    );
+    // Lost and not watched: the menu stays closing. It is opened again before anything settled
+    // it, the dialog's watch ticks meanwhile: a loop that runs is never settled. Its own end then
+    // settles it, and the dialog asked for meanwhile is made.
+    let opened = open_menu();
+    fault::arm(Fault::MenuHop0Lost, 1);
+    fault::arm(Fault::MenuWatchTimerFail, 1);
+    let closed = close_menu();
+    let stuck = menu_stage() == MenuStage::Closing;
+    let reopened = open_menu_from_closing(&wake, &log);
+    let recoveries = MENU_RECOVERIES.load(Ordering::SeqCst);
+    wake.send(Msg::Act(Action::OpenSettingsDialog));
+    let waited = wait_until(&waiting_for_menu, 5);
+    // The watch ticks every 500 ms: three of them while the menu runs.
+    std::thread::sleep(Duration::from_millis(1600));
+    let held = menu_open()
+        && MENU_RECOVERIES.load(Ordering::SeqCst) == recoveries
+        && phase() == DIALOG_REQUESTED;
+    let closed_again = close_menu();
+    let shown = wait_until(&dialog_open, 10);
+    ok &= step(
+        "a_menu_opened_again_is_never_settled_by_the_watch",
+        opened && closed && stuck && reopened && waited && held && closed_again && shown,
+    );
+    ok &= close_dialog() && wait_until(&settled, 5);
+    // Lost and not watched again: an earlier loop's notice arriving late settles nothing; the
+    // latest loop's own notice, kept while the UI was borrowed and then not posted, is made up for
+    // by the watch set again for it.
+    let opened = open_menu();
+    fault::arm(Fault::MenuHop0Lost, 1);
+    fault::arm(Fault::MenuWatchTimerFail, 1);
+    let closed = close_menu();
+    let exit = MENU_LOOPS_EXITED.load(Ordering::SeqCst);
+    let owner = probes.window.load(Ordering::SeqCst) as HWND;
+    // SAFETY: a message posted to the tray's own hidden window; nothing waits.
+    unsafe { PostMessageW(owner, WM_MENU_CLOSED, 1, (exit - 1) as LPARAM) };
+    std::thread::sleep(Duration::from_millis(700));
+    ok &= step(
+        "an_earlier_loops_notice_settles_nothing",
+        opened && closed && menu_stage() == MenuStage::Closing,
+    );
+    fault::arm(Fault::DeferredPostFail, 1);
+    wake.send(Msg::SendWhileBusy(WM_MENU_CLOSED, 1, exit as LPARAM));
+    ok &= step(
+        "a_kept_notice_that_cannot_be_posted_is_made_up_for_by_the_watch",
+        wait_until(&settled, 10) && fault::taken(Fault::DeferredPostFail) == 1,
+    );
+    // The quit, with a menu open whose end's first notice is lost.
+    let opened = open_menu();
+    fault::arm(Fault::MenuHop0Lost, 1);
+    ok &= step("quit_with_the_menu_open", opened);
+    wake.send(Msg::Quit);
+    ok
+}
+
+/// Opens the menu while the stage may still be `Closing` (a loop's end not settled): a new loop
+/// may begin whatever the stage (self-test of R2-F1).
+fn open_menu_from_closing(wake: &Wake, log: &Option<PathBuf>) -> bool {
+    for attempt in 1..=3 {
+        wake.send(Msg::OpenMenuProbe);
+        if wait_until(&menu_open, 5) {
+            return true;
+        }
+        append_log(log, &format!("selftest menu_attempt={attempt} not_opened"));
+    }
+    false
+}
+
+/// `--selftest-scenario unresponsive` (review round 2, R2-F2): the quit's report and every wake-up
+/// after it are lost and the watch timer cannot be set: the UI never takes the report. The quit
+/// thread ends the process after its bound, as an incomplete quit (exit 7), destroying nothing.
+fn selftest_unresponsive(wake: Wake, log: Option<PathBuf>) -> bool {
+    let mut step = stepper(log);
+    fault::arm(Fault::WatchTimerFail, fault::ALWAYS);
+    fault::arm(Fault::QuitDoneWakesAllLost, 1);
+    wake.send(Msg::Quit);
+    step("quit_asked", true)
+}
+
+/// `--selftest-scenario close-while-busy` / `session-end-while-busy` (review round 2, R2-F3):
+/// `message` reaches the window while the UI is borrowed. It is kept, an operation handled after
+/// it in the same handler is refused, and the quit is carried out as soon as the borrow ends. For
+/// the session's end, one that is called off (`wparam` 0) comes first and changes nothing.
+fn selftest_while_busy(wake: Wake, log: Option<PathBuf>, message: u32, wparam: WPARAM) -> bool {
+    let mut step = stepper(log);
+    if message == WM_ENDSESSION {
+        wake.send(Msg::SendWhileBusy(WM_ENDSESSION, 0, 0));
+    }
+    wake.send(Msg::SendWhileBusy(message, wparam, 0));
+    step("sent_while_busy", true)
 }
 
 /// Outcomes of the self-test's icon-loss injection.
@@ -1939,6 +3423,244 @@ fn selftest(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Arc<Prob
     let (held_back, rebuilt_after) = menu_steps.unwrap_or((false, false));
     step("rebuild_deferred_while_the_menu_is_open", held_back);
     step("rebuild_done_once_the_menu_closed", rebuilt_after);
+    // Slice 2C-2: the settings dialog. Shown once however often it is asked for; while it is shown
+    // every user operation is refused when it arrives (a click of the menu now shown included);
+    // the servers go on being watched and restarted; OK, Cancel, Esc and WM_CLOSE close it, and
+    // opening and closing it changes no file.
+    let file_before = std::fs::read(settings::path(&app_dir)).ok();
+    let made_before = dialog::windows_made();
+    let phase = || probes.dialog_phase.load(Ordering::SeqCst);
+    let dialog_open = || phase() == DIALOG_OPEN && !dialog::current().is_null();
+    let dialog_gone =
+        || phase() == DIALOG_CLOSED && dialog::current().is_null() && dialog::windows_alive() == 0;
+    let open_dialog = || {
+        wake.send(Msg::Act(Action::OpenSettingsDialog));
+        wait_flag(&dialog_open, 10)
+    };
+    let revision = || {
+        probes
+            .controller
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.revision)
+    };
+    step("dialog_opens", open_dialog());
+    wake.send(Msg::Act(Action::OpenSettingsDialog));
+    wake.send(Msg::Menu("settings_dialog".into()));
+    std::thread::sleep(Duration::from_millis(500));
+    step(
+        "dialog_not_doubled",
+        dialog_open() && dialog::windows_made() == made_before + 1 && dialog::windows_alive() == 1,
+    );
+    let refused_before = probes.refused.load(Ordering::SeqCst);
+    let (a_pid, revision_before) = (pid(a), revision());
+    let build = probes.build.load(Ordering::SeqCst);
+    let blocked = [
+        Msg::Menu(instance_item_id(build, InstanceOp::Stop, a)),
+        Msg::InstanceAct(a.into(), InstanceOp::Restart),
+        Msg::InstanceAct(a.into(), InstanceOp::CopyId),
+        Msg::Act(Action::StopAll),
+        Msg::Act(Action::Reload),
+        Msg::Act(Action::ToggleAutostart),
+        Msg::Menu("quit".into()),
+    ];
+    let count = blocked.len() as u64;
+    for msg in blocked {
+        wake.send(msg);
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    step(
+        "operations_refused_while_dialog_open",
+        probes.refused.load(Ordering::SeqCst) == refused_before + count
+            && running(&statuses(), a)
+            && pid(a) == a_pid
+            && revision() == revision_before
+            && !probes.quitting.load(Ordering::SeqCst)
+            && dialog_open(),
+    );
+    // A server that crashes while the dialog is shown is seen and restarted as ever.
+    let crashed = a_pid.is_some_and(terminate);
+    step(
+        "crash_restarts_while_dialog_open",
+        crashed
+            && wait(&|all| running(all, a) && of(all, a).and_then(|s| s.snapshot.pid) != a_pid)
+            && dialog_open(),
+    );
+    let close = |how: &str| {
+        let shown = dialog::current();
+        // SAFETY: messages posted to the dialog's own window (or its OK button), as a click, a key
+        // or the close button would; nothing waits.
+        let posted = unsafe {
+            match how {
+                "ok" => PostMessageW(shown, WM_COMMAND, dialog::IDOK, 0),
+                "cancel" => PostMessageW(shown, WM_COMMAND, dialog::IDCANCEL, 0),
+                // The key goes to the focused button; `IsDialogMessageW` makes it IDCANCEL.
+                "escape" => PostMessageW(
+                    GetDlgItem(shown, dialog::IDOK as i32),
+                    WM_KEYDOWN,
+                    0x1B, // VK_ESCAPE
+                    0,
+                ),
+                _ => PostMessageW(shown, WM_CLOSE, 0, 0),
+            }
+        } != 0;
+        posted && wait_flag(&dialog_gone, 10)
+    };
+    step("dialog_closes_with_ok", close("ok"));
+    let before_reload = revision();
+    wake.send(Msg::Act(Action::Reload));
+    step(
+        "operations_accepted_after_dialog_closed",
+        wait_controller(&|c| Some(c.revision) > before_reload),
+    );
+    for how in ["cancel", "escape", "wm_close"] {
+        let closed = open_dialog() && close(how);
+        step(&format!("dialog_closes_with_{how}"), closed);
+    }
+    step(
+        "dialog_changes_no_file",
+        file_before.is_some() && std::fs::read(settings::path(&app_dir)).ok() == file_before,
+    );
+    step(
+        "one_dialog_window_each_time_none_left",
+        dialog::windows_made() == made_before + 4 && dialog::windows_alive() == 0,
+    );
+    // Review round 1: the dialog's messages and reports are refused or lost, its window cannot be
+    // made or destroyed. Each time the tray finds what is real by itself (the self-test sends no
+    // other message), refuses operations while a window of the dialog exists, and accepts the first
+    // one as soon as none does.
+    let made_before_faults = dialog::windows_made();
+    let accepted_now = || {
+        let (refused, before) = (probes.refused.load(Ordering::SeqCst), revision());
+        wake.send(Msg::Act(Action::Reload));
+        wait_controller(&|c| Some(c.revision) > before)
+            && probes.refused.load(Ordering::SeqCst) == refused
+    };
+    fault::arm(Fault::CreatePostFail, 1);
+    step(
+        "dialog_creation_post_failure_is_scheduled_again",
+        open_dialog() && fault::taken(Fault::CreatePostFail) == 1 && close("ok"),
+    );
+    fault::arm(Fault::CreatePostLost, 1);
+    step(
+        "dialog_creation_lost_on_its_way_is_scheduled_again",
+        open_dialog() && fault::taken(Fault::CreatePostLost) == 1 && close("ok"),
+    );
+    fault::arm(Fault::CreatedEventLost, 1);
+    step(
+        "dialog_made_without_its_report_is_seen_open",
+        open_dialog() && fault::taken(Fault::CreatedEventLost) == 1 && close("ok"),
+    );
+    fault::arm(Fault::CreateWindowFail, 1);
+    fault::arm(Fault::CreateFailedEventLost, 1);
+    wake.send(Msg::Act(Action::OpenSettingsDialog));
+    let failed_unreported = wait_flag(
+        &|| fault::taken(Fault::CreateFailedEventLost) == 1 && phase() == DIALOG_CLOSED,
+        10,
+    );
+    step(
+        "dialog_failed_without_its_report_is_closed_and_operations_accepted",
+        failed_unreported && dialog::current().is_null() && accepted_now(),
+    );
+    // The destruction's post is refused and its report is lost, and there is no watch timer: it is
+    // destroyed at once and seen gone at once, with no other message.
+    fault::arm(Fault::WatchTimerFail, fault::ALWAYS);
+    let shown = open_dialog();
+    fault::arm(Fault::DestroyPostFail, 1);
+    fault::arm(Fault::DestroyedEventLost, 1);
+    let closed = shown && close("ok");
+    fault::clear(Fault::WatchTimerFail);
+    step(
+        "dialog_destruction_post_failure_closes_at_once",
+        closed
+            && fault::taken(Fault::DestroyPostFail) == 1
+            && fault::taken(Fault::DestroyedEventLost) == 1
+            && accepted_now(),
+    );
+    // The destruction is lost on its way and its report too: the watch timer destroys it again
+    // and sees it gone.
+    let shown = open_dialog();
+    fault::arm(Fault::DestroyPostLost, 1);
+    fault::arm(Fault::DestroyedEventLost, 1);
+    step(
+        "dialog_destruction_and_its_report_lost_still_close",
+        shown
+            && close("ok")
+            && fault::taken(Fault::DestroyPostLost) == 1
+            && fault::taken(Fault::DestroyedEventLost) == 2
+            && accepted_now(),
+    );
+    // The window goes and its report is lost, and there is no watch timer: the very first
+    // operation after it is accepted (it is looked at before the operation is decided).
+    fault::arm(Fault::WatchTimerFail, fault::ALWAYS);
+    let shown = open_dialog();
+    fault::arm(Fault::DestroyedEventLost, 1);
+    let gone = shown
+        && post_to_dialog(WM_COMMAND, dialog::IDOK)
+        && wait_flag(&|| dialog::current().is_null(), 10);
+    let first_accepted = gone && accepted_now();
+    fault::clear(Fault::WatchTimerFail);
+    step(
+        "first_operation_after_an_unreported_end_is_accepted",
+        first_accepted && fault::taken(Fault::DestroyedEventLost) == 3 && dialog_gone(),
+    );
+    // DestroyWindow fails: destroyed again, then shown open again; operations stay refused all
+    // along, and it closes normally once it can be destroyed.
+    let shown = open_dialog();
+    let fails = 1 + u32::from(crate::uiflow::DESTROY_RETRIES);
+    fault::arm(Fault::DestroyWindowFail, fails);
+    let back_open = shown
+        && post_to_dialog(WM_COMMAND, dialog::IDOK)
+        && wait_flag(
+            &|| fault::taken(Fault::DestroyWindowFail) == fails && phase() == DIALOG_OPEN,
+            10,
+        )
+        && dialog_open();
+    let (refused_before, revision_before) = (probes.refused.load(Ordering::SeqCst), revision());
+    wake.send(Msg::Act(Action::Reload));
+    std::thread::sleep(Duration::from_millis(700));
+    step(
+        "dialog_that_cannot_be_destroyed_keeps_operations_refused_and_is_shown_open_again",
+        back_open
+            && probes.refused.load(Ordering::SeqCst) == refused_before + 1
+            && revision() == revision_before
+            && dialog_open()
+            && close("ok"),
+    );
+    // Reports of an earlier dialog, and other notifications of the buttons, change nothing.
+    let shown = open_dialog();
+    let current = dialog::current_generation().unwrap_or(0);
+    let owner = probes.window.load(Ordering::SeqCst) as HWND;
+    for event in [
+        EVENT_DESTROYED,
+        EVENT_CLOSE,
+        EVENT_CREATED,
+        EVENT_CREATE_FAILED,
+    ] {
+        // SAFETY: a message posted to the tray's own hidden window; nothing waits.
+        unsafe { PostMessageW(owner, WM_DIALOG_EVENT, (current - 1) as WPARAM, event) };
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    step(
+        "reports_of_an_earlier_dialog_change_nothing",
+        shown && dialog_open() && dialog::current_generation() == Some(current),
+    );
+    for code in [1usize, 5, 6, 7] {
+        post_to_dialog(WM_COMMAND, dialog::IDOK | (code << 16));
+        post_to_dialog(WM_COMMAND, dialog::IDCANCEL | (code << 16));
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    step(
+        "other_button_notifications_do_not_close",
+        dialog_open() && dialog::current_generation() == Some(current) && close("ok"),
+    );
+    step(
+        "one_window_at_most_none_left_after_the_faults",
+        dialog::windows_made() == made_before_faults + 8
+            && dialog::windows_alive() == 0
+            && dialog::windows_peak() == 1,
+    );
     // The shell loses the icon behind the tray's back (NIM_DELETE): the next updates are refused
     // and must not count as drawn. When the shell then announces a new taskbar, the latest state
     // is drawn again.

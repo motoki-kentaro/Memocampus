@@ -103,6 +103,53 @@ impl QuitReport {
     }
 }
 
+/// Whether the UI has taken the quit's report (review round 2, R2-F2). The quit thread wakes the UI
+/// until then, a bounded number of times; if the report is still not taken it ends the process as
+/// an incomplete quit (`unless_taken`). Taking the report and that decision share one lock, so
+/// they never both happen: either the UI took it (and finishes the quit itself; the quit thread
+/// does nothing more), or the process ends before the UI could start finishing.
+#[derive(Debug, Default)]
+pub struct ReportReceipt(std::sync::Mutex<bool>);
+
+impl ReportReceipt {
+    fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The UI took the report.
+    pub fn take(&self) {
+        *self.lock() = true;
+    }
+
+    pub fn taken(&self) -> bool {
+        *self.lock()
+    }
+
+    /// Runs `abandon` (which ends the process) unless the report was taken, under the lock, so the
+    /// UI cannot take it meanwhile. Whether `abandon` ran (a test's `abandon` returns).
+    pub fn unless_taken(&self, abandon: impl FnOnce()) -> bool {
+        let taken = self.lock();
+        if *taken {
+            return false;
+        }
+        abandon();
+        true
+    }
+}
+
+/// How the operations thread ended, once the UI has taken it from `done` before the quit (it ended
+/// early, and the settings dialog waited for it): handed to `await_quit` as a receiver again, so the
+/// quit reports exactly what it would have read itself. `Err`: it ended without saying how (`Lost`).
+pub fn ended_receiver(ended: Result<ControllerExit, ()>) -> Receiver<ControllerExit> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Ok(exit) = ended {
+        let _ = tx.send(exit);
+    }
+    rx
+}
+
 /// Stops the supervisors (`stop_supervisors` says whether every one ended in time) and waits (at
 /// most `wait`, counted from the start) for the operations thread to report. The two proceed
 /// independently: the supervisors' stop never waits for the controller and the controller never
@@ -470,6 +517,57 @@ mod tests {
         assert!(!report.is_clean());
         latch.open(); // let the thread end
         run.thread.join().unwrap();
+    }
+
+    #[test]
+    fn an_end_taken_before_the_quit_is_reported_by_the_quit_exactly_as_it_was() {
+        // What the operations thread said (or did not say), read by the UI before the quit and
+        // handed on: the quit reports the same as if it had read it itself, and does not wait.
+        for (ended, expected) in [
+            (Ok(ControllerExit::Completed), ControllerEnd::Completed),
+            (Ok(ControllerExit::Panicked), ControllerEnd::Panicked),
+            (Err(()), ControllerEnd::Lost),
+        ] {
+            let started = Instant::now();
+            let report = await_quit(|| true, &ended_receiver(ended), Duration::from_secs(20));
+            assert_eq!(report.controller, expected, "{ended:?}");
+            assert_eq!(
+                report.is_clean(),
+                expected == ControllerEnd::Completed,
+                "{ended:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(5), "never waits");
+        }
+    }
+
+    #[test]
+    fn a_report_taken_by_the_ui_is_never_abandoned_and_one_not_taken_is() {
+        let receipt = ReportReceipt::default();
+        assert!(!receipt.taken());
+        let mut ran = false;
+        assert!(receipt.unless_taken(|| ran = true));
+        assert!(ran, "not taken: the quit ends as incomplete");
+        let receipt = ReportReceipt::default();
+        receipt.take();
+        assert!(receipt.taken());
+        assert!(!receipt.unless_taken(|| panic!("taken: never abandoned")));
+        // Racing: the UI takes the report while the deadline decides. Exactly one of them comes
+        // first; while the deadline decides, the UI's take waits (in the tray the process ends).
+        for _ in 0..200 {
+            let receipt = std::sync::Arc::new(ReportReceipt::default());
+            let ui = {
+                let receipt = std::sync::Arc::clone(&receipt);
+                std::thread::spawn(move || receipt.take())
+            };
+            let mut abandoned = false;
+            let decided = receipt.unless_taken(|| {
+                assert!(receipt.0.try_lock().is_err(), "decided under the lock");
+                abandoned = true;
+            });
+            ui.join().unwrap();
+            assert_eq!(decided, abandoned);
+            assert!(receipt.taken());
+        }
     }
 
     #[test]

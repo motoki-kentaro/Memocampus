@@ -24,6 +24,7 @@ use crate::i18n::{fill, t, Key, Lang};
 use crate::manager::{Hold, Previous, Status};
 use crate::settings;
 use crate::state::{ErrorKind, ServerState, VaultStatus};
+pub use crate::uiflow::DialogShown;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
@@ -114,8 +115,19 @@ pub struct Inputs {
     /// operation or controller report.
     pub copy_failed: bool,
     pub quitting: bool,
+    /// The settings dialog (Slice 2C-2): while it is asked for, shown or closing, every tray
+    /// operation is shown disabled (and refused when it arrives anyway: `ui`).
+    pub dialog: DialogShown,
     /// The application directory, for the token file's location (a path, never its content).
     pub app_dir: std::path::PathBuf,
+}
+
+impl Inputs {
+    /// Whether the tray's operations are offered at all: not while quitting, not while the
+    /// settings dialog is asked for, shown or closing.
+    fn live(&self) -> bool {
+        !self.quitting && self.dialog == DialogShown::None
+    }
 }
 
 /// One instance's submenu.
@@ -162,6 +174,10 @@ pub struct View {
     pub reload: bool,
     pub open_logs: bool,
     pub quit: bool,
+    /// "MCP server settings…", or, while the dialog is shown, the line that says so and brings it
+    /// to the front.
+    pub settings_dialog: bool,
+    pub settings_dialog_label: String,
 }
 
 fn error_key(kind: &ErrorKind) -> Key {
@@ -310,7 +326,7 @@ pub fn counts(instances: &[Status]) -> (usize, usize, usize) {
 }
 
 fn instance_view(status: &Status, inputs: &Inputs, lang: Lang, usable: bool) -> InstanceView {
-    let live = !inputs.quitting;
+    let live = inputs.live();
     let state = &status.snapshot.state;
     let word = instance_word(lang, status);
     let running_port = match (state, status.snapshot.port) {
@@ -408,7 +424,7 @@ fn instance_view(status: &Status, inputs: &Inputs, lang: Lang, usable: bool) -> 
 }
 
 pub fn view(inputs: &Inputs, lang: Lang) -> View {
-    let live = !inputs.quitting;
+    let live = inputs.live();
     let usable = !matches!(inputs.settings_note, SettingsNote::Invalid { .. });
     let instances: Vec<InstanceView> = inputs
         .instances
@@ -488,6 +504,17 @@ pub fn view(inputs: &Inputs, lang: Lang) -> View {
         reload: live,
         open_logs: live,
         quit: live,
+        // While the dialog is shown this item only brings it to the front; while it is asked for
+        // or closing there is no window to bring, and nothing to do.
+        settings_dialog: !inputs.quitting && inputs.dialog != DialogShown::Pending,
+        settings_dialog_label: t(
+            lang,
+            if inputs.dialog == DialogShown::None {
+                Key::SettingsDialogMenu
+            } else {
+                Key::SettingsDialogShown
+            },
+        ),
     }
 }
 
@@ -509,9 +536,11 @@ pub enum Action {
     Reload,
     OpenLogs,
     Quit,
+    /// Show the settings dialog (Slice 2C-2), or bring it to the front while it is shown.
+    OpenSettingsDialog,
 }
 
-pub const ACTION_IDS: [(&str, Action); 8] = [
+pub const ACTION_IDS: [(&str, Action); 9] = [
     ("start_all", Action::StartAll),
     ("stop_all", Action::StopAll),
     ("autostart", Action::ToggleAutostart),
@@ -520,6 +549,7 @@ pub const ACTION_IDS: [(&str, Action); 8] = [
     ("reload", Action::Reload),
     ("open_logs", Action::OpenLogs),
     ("quit", Action::Quit),
+    ("settings_dialog", Action::OpenSettingsDialog),
 ];
 
 pub fn action_for_id(id: &str) -> Option<Action> {

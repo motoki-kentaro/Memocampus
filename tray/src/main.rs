@@ -13,6 +13,8 @@
 //!   --mcp-exe <path>     another server executable (a stand-in); --mcp-arg <arg> adds an argument
 //!   --registry-root <id> use a private copy of the Run key under HKCU\Software\MemocampusTrayTest
 //!   --selftest           run a scripted sequence through the same actions as the menu, then quit
+//!   --selftest-scenario <name>
+//!                        with --selftest only: which scripted sequence (standard, start, operations)
 //!   --headless           Slice 1's host: no icon, no menu, no registration (`--no-autostart`
 //!                        does not start the server)
 //!
@@ -49,7 +51,7 @@ mod host {
     use memocampus_tray::settings;
     use memocampus_tray::state::{RestartPolicy, ServerState, Snapshot};
     use memocampus_tray::supervisor::{SpecSource, Supervisor, Timings};
-    use memocampus_tray::ui::{self, snapshot_line, UiConfig, EXIT_QUIT_INCOMPLETE};
+    use memocampus_tray::ui::{self, snapshot_line, Scenario, UiConfig, EXIT_QUIT_INCOMPLETE};
     use memocampus_tray::winproc::WinLauncher;
     use std::ffi::OsString;
     use std::fs::OpenOptions;
@@ -91,6 +93,7 @@ mod host {
         headless: bool,
         registry_root: Option<String>,
         selftest: bool,
+        scenario: Option<Scenario>,
     }
 
     fn parse() -> Option<Args> {
@@ -103,6 +106,7 @@ mod host {
             headless: false,
             registry_root: None,
             selftest: false,
+            scenario: None,
         };
         let mut it = std::env::args_os().skip(1);
         while let Some(name) = it.next() {
@@ -115,8 +119,15 @@ mod host {
                 "--headless" => args.headless = true,
                 "--selftest" => args.selftest = true,
                 "--registry-root" => args.registry_root = Some(it.next()?.to_str()?.to_owned()),
+                "--selftest-scenario" => {
+                    args.scenario = Some(Scenario::parse(it.next()?.to_str()?)?)
+                }
                 _ => return None,
             }
+        }
+        // A scenario is a self-test's: on its own it is a bad command line.
+        if args.scenario.is_some() && !args.selftest {
+            return None;
         }
         Some(args)
     }
@@ -144,6 +155,7 @@ mod host {
             log: args.log.clone(),
             run_seconds: args.run_seconds,
             selftest: args.selftest,
+            scenario: args.scenario.unwrap_or(Scenario::Standard),
         })
     }
 

@@ -49,8 +49,67 @@ fn inputs(instances: Vec<Status>) -> Inputs {
         last_error: None,
         copy_failed: false,
         quitting: false,
+        dialog: DialogShown::None,
         app_dir: PathBuf::from(r"C:\Users\x\AppData\Local\Memocampus"),
     }
+}
+
+/// Slice 2C-2: from the request on until the dialog is destroyed, every tray operation is shown
+/// disabled, Quit and the copies included; the dialog's own item only brings a shown dialog to the
+/// front, and says that it is shown.
+#[test]
+fn while_the_settings_dialog_is_asked_for_shown_or_closing_no_tray_operation_is_offered() {
+    let base = || {
+        let mut i = inputs(vec![
+            status(A, "Personal", 8765, ServerState::Running),
+            status(B, "Work", 8766, ServerState::Stopped),
+        ]);
+        i.autostart = Autostart::PathMismatch(Approval::Enabled);
+        i
+    };
+    let free = ja(&base());
+    assert!(free.start_all && free.stop_all && free.quit && free.repair_enabled);
+    assert!(free.settings_dialog);
+    assert_eq!(
+        free.settings_dialog_label,
+        t(Lang::Ja, Key::SettingsDialogMenu)
+    );
+    for shown in [DialogShown::Pending, DialogShown::Open] {
+        let mut i = base();
+        i.dialog = shown;
+        for v in [ja(&i), view(&i, Lang::En)] {
+            assert!(
+                !(v.start_all
+                    || v.stop_all
+                    || v.autostart_enabled
+                    || v.repair_enabled
+                    || v.open_settings
+                    || v.reload
+                    || v.open_logs
+                    || v.quit),
+                "{shown:?}: {v:?}"
+            );
+            for instance in &v.instances {
+                assert!(
+                    !(instance.start || instance.stop || instance.restart || instance.copy),
+                    "{shown:?}: {instance:?}"
+                );
+            }
+            assert_eq!(v.settings_dialog, shown == DialogShown::Open, "{shown:?}");
+        }
+        assert_eq!(
+            view(&i, Lang::En).settings_dialog_label,
+            t(Lang::En, Key::SettingsDialogShown)
+        );
+        assert_eq!(
+            ja(&i).settings_dialog_label,
+            t(Lang::Ja, Key::SettingsDialogShown)
+        );
+    }
+    // Quitting: not even the dialog's item.
+    let mut i = base();
+    i.quitting = true;
+    assert!(!ja(&i).settings_dialog);
 }
 
 fn one(state: ServerState) -> Inputs {
@@ -529,6 +588,17 @@ fn every_input() -> Vec<Inputs> {
         all.push(i);
     }
     all.push(inputs(Vec::new()));
+    // The settings dialog asked for, shown or closing, with the tray running or quitting.
+    for dialog in [DialogShown::None, DialogShown::Pending, DialogShown::Open] {
+        for quitting in [false, true] {
+            for state in [ServerState::Running, ServerState::Stopped] {
+                let mut i = one(state);
+                i.dialog = dialog;
+                i.quitting = quitting;
+                all.push(i);
+            }
+        }
+    }
     all
 }
 
@@ -554,6 +624,7 @@ fn texts(v: &View) -> Vec<String> {
         v.summary.clone(),
         v.autostart_note.clone(),
         v.settings_note.clone(),
+        v.settings_dialog_label.clone(),
     ];
     for i in &v.instances {
         all.extend([
@@ -591,6 +662,7 @@ fn the_language_changes_the_words_only_never_what_can_be_done() {
                 v.autostart_enabled,
                 v.repair_enabled,
                 (v.open_settings, v.reload, v.open_logs, v.quit),
+                v.settings_dialog,
                 v.instances
                     .iter()
                     .map(|i| {
@@ -691,9 +763,20 @@ fn every_tray_menu_id_maps_to_one_action_and_nothing_else_does() {
         "shutdown",
         "start_all ",
         "server_autostart",
+        "settings_dialog ",
+        "Settings_dialog",
+        "settings",
+        "dialog",
     ] {
         assert_eq!(menu_target(other), None, "{other:?}");
     }
+    // The settings dialog has its own id, and it is the only one that asks for the dialog.
+    let dialog: Vec<&str> = ACTION_IDS
+        .iter()
+        .filter(|(_, action)| *action == Action::OpenSettingsDialog)
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(dialog, ["settings_dialog"]);
 }
 
 #[test]

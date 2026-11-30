@@ -71,6 +71,20 @@ impl Gate {
         *self.lock() == Phase::Closed
     }
 
+    /// Wakes the UI thread once more without a message (review round 1, F-05): for a sender whose
+    /// message is in the channel but whose wake-up may have been lost. Like a delivery, never after
+    /// `close`. False once the gate is closed (the UI is done: nothing to wake any more).
+    pub fn nudge(&self) -> bool {
+        let phase = self.lock();
+        match *phase {
+            Phase::Open(window) | Phase::Quitting(window) => {
+                self.poster.post(window);
+                true
+            }
+            Phase::Closed => false,
+        }
+    }
+
     fn deliver<M: Kind>(&self, tx: &Sender<M>, msg: M) -> bool {
         let phase = self.lock();
         let window = match *phase {
@@ -184,6 +198,21 @@ mod tests {
         assert_eq!(poster.posts.load(Ordering::SeqCst), 1);
         assert!(matches!(rx.try_recv(), Ok(Test::Internal)));
         assert!(rx.try_recv().is_err(), "the refused one was not queued");
+    }
+
+    #[test]
+    fn a_nudge_wakes_the_window_without_a_message_until_the_gate_is_closed() {
+        let poster = Counting::default();
+        let (wake, rx) = rig(&poster);
+        assert!(wake.gate().nudge());
+        wake.gate().quitting();
+        assert!(wake.gate().nudge(), "the quit still needs its wake-ups");
+        assert_eq!(poster.posts.load(Ordering::SeqCst), 2);
+        assert_eq!(poster.last.load(Ordering::SeqCst), 0x1234);
+        assert!(rx.try_recv().is_err(), "no message comes with it");
+        wake.gate().close();
+        assert!(!wake.gate().nudge(), "nothing after the close");
+        assert_eq!(poster.posts.load(Ordering::SeqCst), 2);
     }
 
     #[test]

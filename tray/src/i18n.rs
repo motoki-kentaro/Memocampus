@@ -246,6 +246,20 @@ catalog! {
     OpLogsOpenFailed { ja: "ログフォルダを開けませんでした", en: "could not open the log folder" }
     OpCopyFailed { ja: "クリップボードにコピーできませんでした", en: "could not copy to the clipboard" }
 
+    // The settings dialog (Issue #105, Slice 2C-2): its menu item, and the dialog itself.
+    SettingsDialogMenu { ja: "MCPサーバー設定…", en: "MCP server settings…" }
+    SettingsDialogShown {
+        ja: "設定ダイアログを表示中（クリックで前面に表示。閉じるまでトレイ操作はできません）",
+        en: "Settings dialog is open (click to bring it to the front; tray actions are unavailable until it is closed)",
+    }
+    DialogTitle { ja: "Memocampus — MCPサーバー設定", en: "Memocampus — MCP Server Settings" }
+    DialogDescription {
+        ja: "MCPサーバーの設定は今後この画面で管理します。現在のバージョンでは、この画面で設定は変更されません。OKまたはキャンセルで閉じてください。",
+        en: "MCP server settings will be managed in this window. In this version nothing is changed here. Close it with OK or Cancel.",
+    }
+    DialogOk { ja: "OK", en: "OK" }
+    DialogCancel { ja: "キャンセル", en: "Cancel" }
+
     // The tooltip. `{state}` is the summary of all instances, or why nothing can run.
     Tooltip { ja: "Memocampus MCP: {state}", en: "Memocampus MCP: {state}" }
     TooltipQuitting { ja: "Memocampus MCP: 終了処理中", en: "Memocampus MCP: Quitting" }
@@ -316,11 +330,12 @@ mod tests {
 
     /// The texts that are the same in both languages on purpose: a product name, an address, and
     /// the frames whose words are filled in from translated keys or from the user's own settings.
-    const SAME_IN_BOTH: [Key; 4] = [
+    const SAME_IN_BOTH: [Key; 5] = [
         Key::Title,
         Key::AddressRunning,
         Key::Tooltip,
         Key::InstanceLabel,
+        Key::DialogOk,
     ];
 
     #[test]

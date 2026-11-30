@@ -295,7 +295,7 @@ impl Controller {
             Action::OpenSettings => self.open_settings(),
             Action::Reload => self.reload(),
             Action::OpenLogs => self.open_logs(),
-            Action::StartAll | Action::StopAll | Action::Quit => {}
+            Action::StartAll | Action::StopAll | Action::Quit | Action::OpenSettingsDialog => {}
         }
     }
 

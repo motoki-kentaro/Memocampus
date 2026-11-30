@@ -170,6 +170,23 @@ fn tray(mode: &str, registry: &Isolated, extra: &[&str], app: Option<&Path>) -> 
     }
 }
 
+/// Waits for the tray to exit, at most `seconds`: a tray that never finishes its quit is a failure
+/// of the test (and is ended), never a test that hangs.
+fn exit_within(run: &mut Run, seconds: u64) -> std::process::ExitStatus {
+    let until = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if let Some(status) = run.child.0.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= until {
+            let _ = run.child.0.kill();
+            let _ = run.child.0.wait();
+            panic!("the tray did not exit within {seconds} s: {}", run.log());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn server_pids(run: &Run) -> Vec<u32> {
     fs::read_to_string(&run.starts)
         .unwrap_or_default()
@@ -276,7 +293,7 @@ fn the_scripted_menu_actions_drive_the_server_and_the_settings_and_the_tray_quit
     let app = app_with_two(&apps, true);
     let mut run = tray("serve", &registry, &["--selftest"], Some(&app));
     require_icon(&run);
-    let status = run.child.0.wait().unwrap();
+    let status = exit_within(&mut run, 240);
     let log = run.log();
     assert_eq!(status.code(), Some(0), "{log}");
     for step in [
@@ -296,6 +313,30 @@ fn the_scripted_menu_actions_drive_the_server_and_the_settings_and_the_tray_quit
         "menu_loop_seen_by_the_tray",
         "rebuild_deferred_while_the_menu_is_open",
         "rebuild_done_once_the_menu_closed",
+        // Slice 2C-2: the settings dialog.
+        "dialog_opens",
+        "dialog_not_doubled",
+        "operations_refused_while_dialog_open",
+        "crash_restarts_while_dialog_open",
+        "dialog_closes_with_ok",
+        "operations_accepted_after_dialog_closed",
+        "dialog_closes_with_cancel",
+        "dialog_closes_with_escape",
+        "dialog_closes_with_wm_close",
+        "dialog_changes_no_file",
+        "one_dialog_window_each_time_none_left",
+        // Review round 1: lost and refused notifications, failing window calls.
+        "dialog_creation_post_failure_is_scheduled_again",
+        "dialog_creation_lost_on_its_way_is_scheduled_again",
+        "dialog_made_without_its_report_is_seen_open",
+        "dialog_failed_without_its_report_is_closed_and_operations_accepted",
+        "dialog_destruction_post_failure_closes_at_once",
+        "dialog_destruction_and_its_report_lost_still_close",
+        "first_operation_after_an_unreported_end_is_accepted",
+        "dialog_that_cannot_be_destroyed_keeps_operations_refused_and_is_shown_open_again",
+        "reports_of_an_earlier_dialog_change_nothing",
+        "other_button_notifications_do_not_close",
+        "one_window_at_most_none_left_after_the_faults",
         "icon_loss_injected",
         "refused_update_is_not_counted_as_drawn",
         "retries_are_bounded_then_wait",
@@ -446,6 +487,63 @@ fn the_scripted_menu_actions_drive_the_server_and_the_settings_and_the_tray_quit
         log.contains("selftest quit_with_write_in_flight expect_autostart=Some(false)"),
         "{log}"
     );
+    // Slice 2C-2: while the dialog was shown, each refused operation was logged as refused and none
+    // was carried out; every dialog window was destroyed, none is left at the exit.
+    let opened = log
+        .find("dialog_opened generation=1")
+        .unwrap_or_else(|| panic!("{log}"));
+    // Its end is seen by its own report or, if another message came first, by the check that
+    // its window is gone: either way only once the window was destroyed.
+    let closed = ["dialog_destroyed generation=1", "dialog_gone generation=1"]
+        .iter()
+        .filter_map(|end| log[opened..].find(end))
+        .min()
+        .map(|at| opened + at)
+        .unwrap_or_else(|| panic!("{log}"));
+    let shown = &log[opened..closed];
+    assert_eq!(shown.matches("refused=dialog_open").count(), 7, "{shown}");
+    for carried_out in [
+        "action=Stop instance=",
+        "action=Restart instance=",
+        "action=CopyId",
+        "action=StopAll",
+        "action=Reload",
+        "action=ToggleAutostart",
+        "action=Quit",
+        "quit_begin",
+    ] {
+        assert!(
+            !shown.lines().any(|line| line.starts_with(carried_out)),
+            "{carried_out} while the dialog was shown: {shown}"
+        );
+    }
+    assert!(
+        log.contains("dialog_windows made=12 alive=0 peak=1"),
+        "{log}"
+    );
+    // Review round 1: each fault was recovered by what the tray saw, not by another message.
+    for recovered in [
+        // A post refused, a creation lost on its way: scheduled again.
+        "dialog_create_lost generation=",
+        // A window made, its report lost.
+        "recovered=report_lost",
+        // A failed creation, its report lost.
+        "seen=Failed",
+        // The destruction's post refused: destroyed at once.
+        "dialog_destroy_direct generation=",
+        // The destruction lost, or DestroyWindow failing: destroyed again...
+        "dialog_destroy_retry generation=",
+        // ...and, while it keeps failing, shown open again.
+        "dialog_close_failed generation=",
+        // A window gone, its report lost.
+        "seen=Gone",
+    ] {
+        assert!(log.contains(recovered), "{recovered}: {log}");
+    }
+    assert!(
+        log.contains("reason=not_run") && log.contains("reason=post"),
+        "a lost and a refused creation, both scheduled again: {log}"
+    );
     for pid in server_pids(&run) {
         wait_until("the stand-in server to be gone", || !alive(pid));
     }
@@ -483,6 +581,406 @@ fn the_scripted_menu_actions_drive_the_server_and_the_settings_and_the_tray_quit
     );
     // And the user's real Run key was not written at all.
     assert_eq!(real_run_value(), real_before, "the real Run key changed");
+}
+
+/// Slice 2C-2: the tray's own quit (the `--run-seconds` timer, as the session's end or WM_CLOSE
+/// would) is carried out while the settings dialog is shown, and the menu's Quit is not: the
+/// dialog goes with the quit, every server is stopped in order, and no dialog window is left.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn the_tray_quits_cleanly_while_the_settings_dialog_is_shown() {
+    let registry = Isolated::new("dialog-quit");
+    let apps = Temp::new("dialog-quit-app");
+    let app = app_with_two(&apps, true);
+    let settings_before = fs::read(settings::path(&app)).unwrap();
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--run-seconds", "10"],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 90);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    for step in [
+        "servers_running",
+        "dialog_open_before_quit",
+        "user_quit_refused_while_dialog_open",
+        "internal_quit_while_dialog_open",
+        "wake_ups_were_lost",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={step} ok")),
+            "{step}: {log}"
+        );
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    assert_eq!(
+        log.matches("refused=dialog_open action=Quit").count(),
+        2,
+        "{log}"
+    );
+    // The quit began with the dialog shown, destroyed it, and finished cleanly.
+    let began = log.find("quit_begin").unwrap_or_else(|| panic!("{log}"));
+    assert!(
+        log[..began].contains("dialog_destroy reason=quit generation=1"),
+        "{log}"
+    );
+    assert!(
+        log.contains("quit_done supervisor=stopped controller=completed")
+            && log.contains("exit=done")
+            && !log.contains("quit_incomplete"),
+        "{log}"
+    );
+    assert!(
+        log.contains("dialog_windows made=1 alive=0 peak=1"),
+        "{log}"
+    );
+    // Review round 1 (F-05): every wake-up was lost from the run's own quit on; the watch timer
+    // alone found the quit, the servers' reports and the quit's report.
+    assert!(log.contains("quit_done_via=watch_timer"), "{log}");
+    for pid in server_pids(&run) {
+        wait_until("the stand-in server to be gone", || !alive(pid));
+    }
+    assert_eq!(
+        fs::read(settings::path(&app)).unwrap(),
+        settings_before,
+        "showing the dialog changed no setting"
+    );
+}
+
+/// Review round 1 (F-01, F-03): the operations thread's start (the first run and the first reading)
+/// is slow and then panics, and the watch timer cannot be set. The dialog asked for meanwhile is
+/// not made while the start runs; it is made once the thread ended, with no other message than the
+/// thread's own end notice; and the quit reports that end exactly as it was (an incomplete quit).
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn a_dialog_asked_for_while_the_operations_thread_starts_waits_for_it_and_opens_once_it_ended() {
+    let registry = Isolated::new("dialog-start");
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "start"],
+        None,
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 90);
+    let log = run.log();
+    assert_eq!(status.code(), Some(7), "the thread panicked: {log}");
+    for step in [
+        "dialog_waits_for_the_start",
+        "operations_refused_while_the_dialog_is_asked_for",
+        "dialog_opens_once_the_start_ended_without_another_message",
+        "dialog_closes",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={step} ok")),
+            "{step}: {log}"
+        );
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    assert!(log.contains("watch_timer_failed"), "{log}");
+    let waited = log
+        .find("dialog_waits menu_closed=true operations_idle=false")
+        .unwrap_or_else(|| panic!("{log}"));
+    let ended = log
+        .find("operations_thread_ended early=true exit=panicked sent=1 done=0")
+        .unwrap_or_else(|| panic!("{log}"));
+    let posted = log
+        .find("dialog_create_posted generation=1")
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(waited < ended && ended < posted, "{log}");
+    assert_eq!(
+        log[..posted].matches("refused=dialog_requested").count(),
+        6,
+        "every user operation refused while asked for: {log}"
+    );
+    assert!(
+        log.contains("quit_done supervisor=stopped controller=panicked")
+            && log.contains("exit=incomplete"),
+        "{log}"
+    );
+    assert!(
+        log.contains("dialog_windows made=1 alive=0 peak=1"),
+        "{log}"
+    );
+}
+
+/// Review round 1 (F-01, F-05): an operation's thread panics while the dialog waits for that
+/// operation, with no watch timer: the dialog is made once the thread ended. Then the quit's
+/// report loses its wake-up, still with no watch timer: the quit thread wakes the window again by
+/// itself, and the quit finishes (reported as incomplete, for the panic).
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn an_operations_thread_that_panics_releases_the_dialog_and_a_lost_quit_wake_up_is_made_up_for() {
+    let registry = Isolated::new("dialog-operations");
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "operations"],
+        None,
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 90);
+    let log = run.log();
+    assert_eq!(status.code(), Some(7), "the thread panicked: {log}");
+    for step in [
+        "operations_thread_started",
+        "dialog_waits_for_the_operation",
+        "dialog_opens_once_the_operations_thread_ended_without_another_message",
+        "dialog_closes",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={step} ok")),
+            "{step}: {log}"
+        );
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    // It waited for the operation in flight, and was made only once the thread had ended.
+    let waited = log
+        .find("dialog_waits menu_closed=true operations_idle=false")
+        .unwrap_or_else(|| panic!("{log}"));
+    let ended = log
+        .find("operations_thread_ended early=true exit=panicked sent=2 done=1")
+        .unwrap_or_else(|| panic!("{log}"));
+    let opened = log
+        .find("dialog_opened generation=1")
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(waited < ended && ended < opened, "{log}");
+    let lost = log
+        .find("quit_done_wake_lost injected=true")
+        .unwrap_or_else(|| panic!("{log}"));
+    let done = log
+        .find("quit_done_via=wake")
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(lost < done, "{log}");
+    assert!(
+        !log.contains("reason=ui_unresponsive"),
+        "a finite run of lost wake-ups is recovered from, the bound never ends it: {log}"
+    );
+    assert!(
+        log.contains("watch_timer_failed")
+            && log.contains("quit_done supervisor=stopped controller=panicked")
+            && log.contains("exit=incomplete"),
+        "{log}"
+    );
+    assert!(
+        log.contains("dialog_windows made=1 alive=0 peak=1"),
+        "{log}"
+    );
+}
+
+/// Review round 2 (R2-F1): the notices of a menu loop's end are lost or cannot be posted. The
+/// watch settles the loop's end (only while closing, never a loop that runs, never by an earlier
+/// loop's notice), the dialog waiting for it is made, a request nothing can confirm the end for is
+/// dropped, and a quit with a menu whose notice is lost finishes in order, not by its deadline.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn a_lost_menu_end_notice_is_made_up_for_and_never_leaves_the_dialog_waiting() {
+    let registry = Isolated::new("dialog-menu");
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "menu"],
+        None,
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 120);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    for step in [
+        "operations_thread_started",
+        "dialog_is_made_although_the_first_notice_was_lost",
+        "dialog_is_made_although_the_second_notice_was_lost",
+        "dialog_is_made_although_the_second_notice_was_not_posted",
+        "dialog_request_is_dropped_when_nothing_can_confirm_the_menu_end",
+        "the_menu_settles_with_the_next_loop_end",
+        "a_menu_opened_again_is_never_settled_by_the_watch",
+        "an_earlier_loops_notice_settles_nothing",
+        "a_kept_notice_that_cannot_be_posted_is_made_up_for_by_the_watch",
+        "quit_with_the_menu_open",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={step} ok")),
+            "{step}: {log}"
+        );
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    for seen in [
+        "menu_closed_recovered exit=",
+        "menu_closed ignored=earlier_loop",
+        "menu_close_unconfirmed",
+        "dialog_request_dropped reason=menu_close_unconfirmed",
+        "deferred_post_failed message=",
+    ] {
+        assert!(log.contains(seen), "{seen}: {log}");
+    }
+    // The quit with the menu open: the lost end was made up for, the quit finished in order.
+    let began = log.find("quit_begin").unwrap_or_else(|| panic!("{log}"));
+    assert!(
+        log[began..].contains("menu_closed_recovered exit="),
+        "{log}"
+    );
+    assert!(
+        log.contains("quit_done supervisor=stopped controller=completed")
+            && log.contains("exit=done")
+            && !log.contains("menu_close_timeout")
+            && !log.contains("quit_incomplete"),
+        "{log}"
+    );
+    assert!(log.contains("alive=0 peak=1"), "{log}");
+}
+
+/// Review round 2 (R2-F2): the quit's report and every wake-up after it are lost, and the watch
+/// timer cannot be set. The UI never takes the report; the quit thread ends the process after its
+/// bound as an incomplete quit (exit 7), and nothing of the UI's finishing ran.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn a_quit_whose_report_is_never_taken_ends_as_incomplete_after_its_bound() {
+    let registry = Isolated::new("dialog-unresponsive");
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "unresponsive"],
+        None,
+    );
+    require_icon(&run);
+    let started = Instant::now();
+    let status = exit_within(&mut run, 60);
+    let log = run.log();
+    assert_eq!(status.code(), Some(7), "{log}");
+    assert!(
+        log.contains("quit_done_wakes_all_lost injected=true")
+            && log.contains("quit_incomplete reason=ui_unresponsive")
+            && log.contains("exit=incomplete"),
+        "{log}"
+    );
+    assert!(
+        !log.contains("quit_done_via=") && !log.contains("exit=done"),
+        "the UI never took the report: {log}"
+    );
+    // About ten seconds of nudges after the report, never unbounded.
+    assert!(started.elapsed() < Duration::from_secs(40), "{log}");
+}
+
+/// Review round 2 (R2-F3): `WM_CLOSE` reaches the window while the UI is borrowed. It is not lost:
+/// an operation handled after it is refused, and the quit is carried out as soon as the borrow
+/// ended, in order.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn a_close_that_comes_while_the_ui_is_busy_is_carried_out_and_nothing_starts_after_it() {
+    let registry = Isolated::new("close-busy");
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "close-while-busy"],
+        None,
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 60);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    let sent = log
+        .find("probe send_while_busy message=0x10")
+        .unwrap_or_else(|| panic!("{log}"));
+    let refused = log
+        .find("refused=quit_asked action=StartAll")
+        .unwrap_or_else(|| panic!("{log}"));
+    let deferred = log
+        .find("close_deferred")
+        .unwrap_or_else(|| panic!("{log}"));
+    let began = log.find("quit_begin").unwrap_or_else(|| panic!("{log}"));
+    assert!(
+        sent < refused && refused < deferred && deferred < began,
+        "{log}"
+    );
+    assert!(
+        !log.lines().any(|line| line.starts_with("action=StartAll")),
+        "nothing carried out after the close: {log}"
+    );
+    assert!(
+        log.contains("quit_done supervisor=stopped controller=completed")
+            && log.contains("exit=done"),
+        "{log}"
+    );
+}
+
+/// Review round 2 (R2-F3): the session's end reaches the window while the UI is borrowed. One that
+/// is called off (`wparam` 0) changes nothing; the real one is kept, an operation after it is
+/// refused, and the session's end is handled as soon as the borrow ended, within the 2.5 s bound
+/// counted from when it came.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn a_session_end_that_comes_while_the_ui_is_busy_is_handled_within_its_bound() {
+    let registry = Isolated::new("session-busy");
+    let mut run = tray(
+        "serve",
+        &registry,
+        &[
+            "--selftest",
+            "--selftest-scenario",
+            "session-end-while-busy",
+        ],
+        None,
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 60);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    // The one called off: no quit, and the operation after it was carried out.
+    let off = log
+        .find("probe send_while_busy message=0x16 wparam=0")
+        .unwrap_or_else(|| panic!("{log}"));
+    let real = log
+        .find("probe send_while_busy message=0x16 wparam=1")
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(log[off..real].contains("action=StartAll"), "{log}");
+    assert!(!log[..real].contains("quit_begin"), "{log}");
+    let refused = log
+        .find("refused=quit_asked action=StartAll")
+        .unwrap_or_else(|| panic!("{log}"));
+    let deferred = log
+        .find("session_end_deferred")
+        .unwrap_or_else(|| panic!("{log}"));
+    let began = log.find("quit_begin").unwrap_or_else(|| panic!("{log}"));
+    assert!(
+        real < refused && refused < deferred && deferred < began,
+        "{log}"
+    );
+    assert_eq!(log.matches("quit_begin").count(), 1, "once: {log}");
+    let waited: u64 = log
+        .split("session_end_done waited_ms=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|ms| ms.parse().ok())
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(
+        waited <= 2600,
+        "bounded from its arrival: {waited} ms: {log}"
+    );
+    assert!(log.contains("exit=done"), "{log}");
 }
 
 #[test]
@@ -780,6 +1278,32 @@ fn the_isolated_registry_cannot_be_pointed_at_the_real_keys_and_cleans_up_after_
     );
     assert_eq!(registry.approved_bytes().unwrap(), None);
     assert_eq!(VALUE_NAME, "MemocampusTray");
+}
+
+/// Review round 1: a self-test scenario is a verification option of `--selftest` only, and an
+/// unknown one is a bad command line; neither starts anything.
+#[test]
+fn a_selftest_scenario_needs_the_selftest_and_must_be_known() {
+    let dir = Temp::new("scenario");
+    for args in [
+        &["--selftest-scenario", "start"][..],
+        &["--selftest", "--selftest-scenario", "anything"],
+        &["--selftest", "--selftest-scenario"],
+    ] {
+        let log = dir.0.join("tray.log");
+        let status = Command::new(TRAY)
+            .args(args)
+            .arg("--log")
+            .arg(&log)
+            .env("MEMOCAMPUS_APP_DIR", dir.0.join("app"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(2), "{args:?}");
+        assert!(!dir.0.join("app").exists(), "{args:?}: nothing was started");
+    }
 }
 
 // ---- S2-01: no verification run can write the user's real Run key ----

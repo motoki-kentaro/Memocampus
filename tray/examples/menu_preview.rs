@@ -133,6 +133,7 @@ mod preview {
             last_error: None,
             copy_failed: false,
             quitting,
+            dialog: memocampus_tray::view::DialogShown::None,
             app_dir: PathBuf::from(r"C:\Users\preview\AppData\Local\Memocampus"),
         })
     }
