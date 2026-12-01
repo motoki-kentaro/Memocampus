@@ -21,9 +21,10 @@
 //!   then the last ones read, not the file's current content.
 
 use crate::dialog_layout::RowKind;
+use crate::draft::{Draft, Field, Problem};
 use crate::i18n::{fill, t, Key, Lang};
 use crate::manager::{AppliedSettings, Status};
-use crate::settings::{endpoint, same_target, Instance};
+use crate::settings::{endpoint, same_target, Conflict, Disk, Instance, SaveOutcome};
 use crate::state::{ServerState, VaultStatus};
 use crate::view::{instance_note, instance_word, settings_file_line, summary_text, SettingsNote};
 
@@ -58,9 +59,162 @@ pub struct DialogSnapshot {
     /// A valid settings file has been taken at least once (an empty list is then "no instance",
     /// not "not read").
     pub loaded: bool,
+    /// What the dialog may edit and save, and its save's state (Slice 2C-4).
+    pub edit: EditSource,
 }
 
-/// The snapshot of what the UI owns, from the same `statuses` its menu is drawn from.
+/// What the dialog's draft is made from and whether it may be saved (Slice 2C-4), made by the UI
+/// thread with the rest of the snapshot, for the dialog of one generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditSource {
+    /// The operations thread's last valid reading (the settings in force) and whether there was a
+    /// file: the basis of a draft. `None` before any valid reading.
+    pub basis: Option<Disk>,
+    pub writable: Writable,
+    /// This dialog's save, if it asked for one.
+    pub save: SaveView,
+}
+
+impl Default for EditSource {
+    fn default() -> Self {
+        Self {
+            basis: None,
+            writable: Writable::Reading,
+            save: SaveView::Idle,
+        }
+    }
+}
+
+/// Whether a save can be asked for now, and why not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Writable {
+    Yes,
+    /// The file has not been read yet.
+    Reading,
+    /// The file cannot be used now (invalid, version 1, an unknown version, unreadable): nothing
+    /// is saved over it; it is fixed outside the tray (Slice 2C-8 will do more).
+    Unusable,
+    /// The operations thread ended: nothing can be saved or read any more.
+    Ended,
+    /// The last save's result is not known (review round 1, S2C4-04): nothing is saved until a
+    /// reload has read a valid file.
+    SaveUnknown,
+    /// The tray quits.
+    Quitting,
+}
+
+/// This dialog's save as the UI thread knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveView {
+    Idle,
+    /// Handed to the operations thread; its result has not come.
+    Saving(u64),
+    /// Its result. `applied`: a save that took was handed to the instance manager.
+    Done {
+        id: u64,
+        outcome: SaveOutcome,
+        applied: bool,
+    },
+    /// The UI did not hand it on (the operations thread is gone, the tray quits, another save
+    /// runs, the dialog is not the one shown): nothing was written.
+    NotSent(u64),
+}
+
+/// What became of the dialog's own save `pending`, as a snapshot says it: nothing yet (it runs, or
+/// the snapshot is about another request: an earlier one's, or none), its result, or that it was
+/// never handed on. Only the request the dialog is waiting for settles it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Settled {
+    Done { outcome: SaveOutcome, applied: bool },
+    NotSent,
+}
+
+/// The save state the UI tells the dialog of `generation`: its save that runs (`running`: the
+/// generation and id in flight), else the last result if it is that generation's (`last`), else
+/// nothing. Another generation's save or result is never told to it.
+pub fn view_for(
+    generation: u64,
+    running: Option<(u64, u64)>,
+    last: Option<(u64, &SaveView)>,
+) -> SaveView {
+    match (running, last) {
+        (Some((of, id)), _) if of == generation => SaveView::Saving(id),
+        (_, Some((of, view))) if of == generation => view.clone(),
+        _ => SaveView::Idle,
+    }
+}
+
+/// The dialog's own save as it follows it (review round 1, S2C4-08): the request it waits for,
+/// and one whose result came as "not known" (its thread ended first) and whose real result may
+/// still come. Only these two ids are ever looked at; each settles once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SaveTrack {
+    pub pending: Option<u64>,
+    pub unknown: Option<u64>,
+}
+
+/// What a snapshot settles for a `SaveTrack`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    /// The result of the request waited for (it may be "not known").
+    Settled(Settled),
+    /// The real result of a request first said to be "not known".
+    Late(Settled),
+}
+
+impl SaveTrack {
+    /// A new request is waited for: an earlier "not known" one is no longer followed (only one
+    /// save at a time, and a new one is asked for only when saving is allowed again).
+    pub fn start(&mut self, id: u64) {
+        self.pending = Some(id);
+        self.unknown = None;
+    }
+
+    pub fn on_view(&mut self, view: &SaveView) -> Option<Resolution> {
+        if let Some(pending) = self.pending {
+            if let Some(settled) = settled(pending, view) {
+                self.pending = None;
+                if matches!(
+                    &settled,
+                    Settled::Done {
+                        outcome: SaveOutcome::Unknown,
+                        ..
+                    }
+                ) {
+                    self.unknown = Some(pending);
+                }
+                return Some(Resolution::Settled(settled));
+            }
+            return None;
+        }
+        let unknown = self.unknown?;
+        match settled(unknown, view) {
+            Some(Settled::Done { outcome, applied }) if outcome != SaveOutcome::Unknown => {
+                self.unknown = None;
+                Some(Resolution::Late(Settled::Done { outcome, applied }))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn settled(pending: u64, view: &SaveView) -> Option<Settled> {
+    match view {
+        SaveView::Done {
+            id,
+            outcome,
+            applied,
+        } if *id == pending => Some(Settled::Done {
+            outcome: outcome.clone(),
+            applied: *applied,
+        }),
+        SaveView::NotSent(id) if *id == pending => Some(Settled::NotSent),
+        _ => None,
+    }
+}
+
+/// The snapshot of what the UI owns, from the same `statuses` its menu is drawn from. Nothing to
+/// edit yet (`EditSource::default`): the UI sets `edit`.
 pub fn snapshot(
     statuses: Vec<Status>,
     settings: SettingsNote,
@@ -75,6 +229,286 @@ pub fn snapshot(
         settings,
         controller,
         loaded,
+        edit: EditSource::default(),
+    }
+}
+
+/// Whether a save may be asked for, from what the UI thread knows (in this order: the quit, the
+/// end of the operations thread, its first reading, the file's state).
+pub fn writable(
+    quitting: bool,
+    controller: ControllerHealth,
+    save_unknown: bool,
+    file_usable: bool,
+    basis: Option<&Disk>,
+) -> Writable {
+    if quitting {
+        Writable::Quitting
+    } else if controller == ControllerHealth::Ended {
+        Writable::Ended
+    } else if controller == ControllerHealth::Reading {
+        Writable::Reading
+    } else if save_unknown {
+        Writable::SaveUnknown
+    } else if !file_usable || basis.is_none() {
+        Writable::Unusable
+    } else {
+        Writable::Yes
+    }
+}
+
+/// A field's name, as its row's label says it.
+pub fn field_key(field: Field) -> Key {
+    match field {
+        Field::Name => Key::FieldName,
+        Field::Description => Key::FieldDescription,
+        Field::TargetVault => Key::FieldTargetVault,
+        Field::ListenPort => Key::FieldListenPort,
+        Field::AllowHosts => Key::FieldAllowHosts,
+        Field::ServerAutostart => Key::FieldServerAutostart,
+    }
+}
+
+/// The page a field is on.
+pub fn field_page(field: Field) -> usize {
+    match field {
+        Field::AllowHosts => 1,
+        _ => 0,
+    }
+}
+
+/// The row of `TABS[field_page(field)]` that edits `field`.
+pub fn field_row(field: Field) -> usize {
+    rows(TABS[field_page(field)].0)
+        .iter()
+        .position(|row| row.edit == Some(field))
+        .expect("every field has its row")
+}
+
+/// An instance's name in the list and in messages: as typed (an empty one said so).
+fn draft_name(lang: Lang, name: &str) -> String {
+    if name.is_empty() {
+        t(lang, Key::DialogNoName)
+    } else {
+        name.to_owned()
+    }
+}
+
+/// The list with a draft: the draft's instances in its order (their names as typed, marked when
+/// they differ from what is saved; a new one's state "new, not saved"), then the instances the
+/// manager still lists that the file no longer has (removed: shown, not editable). Without a draft,
+/// the snapshot's list.
+pub fn edit_rows(snapshot: &DialogSnapshot, draft: Option<&Draft>, lang: Lang) -> Vec<ListRow> {
+    let Some(draft) = draft else {
+        return list_rows(snapshot, lang);
+    };
+    let status_of = |id: &str| {
+        snapshot
+            .instances
+            .iter()
+            .find(|instance| instance.status.id == id)
+    };
+    let mut rows: Vec<ListRow> = draft
+        .instances()
+        .iter()
+        .map(|instance| {
+            let name = draft_name(lang, &instance.name);
+            let changed = !draft.changed(&instance.id).is_empty();
+            ListRow {
+                id: instance.id.clone(),
+                name: if changed {
+                    fill(lang, Key::ListUnsaved, &[("name", &name)])
+                } else {
+                    name
+                },
+                state: match status_of(&instance.id) {
+                    Some(listed) if !draft.is_new(&instance.id) => {
+                        instance_word(lang, &listed.status)
+                    }
+                    _ => t(lang, Key::DialogStateNew),
+                },
+            }
+        })
+        .collect();
+    for listed in &snapshot.instances {
+        if draft.get(&listed.status.id).is_none() {
+            rows.push(ListRow {
+                id: listed.status.id.clone(),
+                name: listed.status.saved.name.clone(),
+                state: instance_word(lang, &listed.status),
+            });
+        }
+    }
+    rows
+}
+
+/// The read-only values of an instance added in the draft (it has no saved settings and no server
+/// yet), in the order of `values`: what would be saved or applied is "not saved".
+pub fn unsaved_values(tab: Tab, id: &str, lang: Lang) -> Vec<String> {
+    let not_saved = || t(lang, Key::ValueNotSaved);
+    let count = value_count(rows(tab));
+    let mut values = vec![not_saved(); count];
+    match tab {
+        Tab::General => {
+            values[8] = id.to_owned();
+            values[12] = t(lang, Key::ValueNone);
+        }
+        Tab::Access => {
+            values[3] = t(lang, Key::ValuePublicationUnknown);
+            values[4] = t(lang, Key::ValueNone);
+        }
+        Tab::Connect => values[2] = id.to_owned(),
+    }
+    values
+}
+
+/// What the draft changes, instance by instance ("name (fields)"; a new one "name (new)").
+pub fn changes_text(draft: &Draft, lang: Lang) -> String {
+    let separator = t(lang, Key::ListSeparator);
+    draft
+        .instances()
+        .iter()
+        .filter_map(|instance| {
+            let changed = draft.changed(&instance.id);
+            if changed.is_empty() {
+                return None;
+            }
+            let fields = if draft.is_new(&instance.id) {
+                t(lang, Key::ValueNewInstance)
+            } else {
+                changed
+                    .into_iter()
+                    .map(|field| t(lang, field_key(field)))
+                    .collect::<Vec<_>>()
+                    .join(&separator)
+            };
+            Some(fill(
+                lang,
+                Key::NoticeChangeOf,
+                &[
+                    ("name", &draft_name(lang, &instance.name)),
+                    ("fields", &fields),
+                ],
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join(" ／ ")
+}
+
+/// Why a draft was not saved, in words: the instance, the field and what the rule asks for.
+pub fn problem_text(problem: &Problem, draft: &Draft, lang: Lang) -> String {
+    let reason = t(
+        lang,
+        match problem.code {
+            "name" => Key::ErrName,
+            "duplicate_name" => Key::ErrDuplicateName,
+            "description" => Key::ErrDescription,
+            "vault_path"
+                if problem
+                    .id
+                    .as_deref()
+                    .and_then(|id| draft.get(id))
+                    .is_some_and(|instance| instance.vault_path.is_empty()) =>
+            {
+                Key::ErrVaultMissing
+            }
+            "vault_path" => Key::ErrVaultPath,
+            "port_not_number" | "listen_port" => Key::ErrPort,
+            "duplicate_port" => Key::ErrDuplicatePort,
+            "allow_hosts" => Key::ErrHosts,
+            "instances" => Key::ErrTooMany,
+            "too_large" => Key::ErrTooLarge,
+            "instance_id" | "duplicate_id" => Key::ErrId,
+            _ => Key::ErrOther,
+        },
+    );
+    let name = problem
+        .id
+        .as_deref()
+        .and_then(|id| draft.get(id))
+        .map(|instance| draft_name(lang, &instance.name));
+    match (name, problem.field) {
+        (Some(name), Some(field)) => fill(
+            lang,
+            Key::NoticeInvalidField,
+            &[
+                ("name", &name),
+                ("field", &t(lang, field_key(field))),
+                ("reason", &reason),
+            ],
+        ),
+        (Some(name), None) => fill(
+            lang,
+            Key::NoticeInvalidInstance,
+            &[("name", &name), ("reason", &reason)],
+        ),
+        (None, _) => fill(lang, Key::NoticeInvalid, &[("reason", &reason)]),
+    }
+}
+
+/// What became of a save, in words. `held`: instances whose target the save changed (they are
+/// stopped and held by the manager; their stop is reported apart, as their state).
+pub fn outcome_text(outcome: &SaveOutcome, applied: bool, held: bool, lang: Lang) -> String {
+    match outcome {
+        SaveOutcome::Saved if !applied => t(lang, Key::NoticeSavedNotApplied),
+        SaveOutcome::Saved if held => t(lang, Key::NoticeSavedTargetHeld),
+        SaveOutcome::Saved => t(lang, Key::NoticeSaved),
+        SaveOutcome::Refused(_) => t(lang, Key::NoticeSaveRefused),
+        SaveOutcome::Conflict(Conflict::Changed) => t(lang, Key::NoticeConflictChanged),
+        SaveOutcome::Conflict(Conflict::Removed) => t(lang, Key::NoticeConflictRemoved),
+        SaveOutcome::Conflict(Conflict::Created) => t(lang, Key::NoticeConflictCreated),
+        SaveOutcome::Conflict(Conflict::Unusable(code)) => {
+            fill(lang, Key::NoticeConflictUnusable, &[("code", code)])
+        }
+        SaveOutcome::Conflict(Conflict::Unreadable) => t(lang, Key::NoticeConflictUnreadable),
+        SaveOutcome::Failed => t(lang, Key::NoticeSaveFailed),
+        SaveOutcome::Unknown => t(lang, Key::NoticeSaveUnknown),
+    }
+}
+
+/// Why the draft cannot be saved now (`None`: it can).
+pub fn read_only_text(writable: Writable, lang: Lang) -> Option<String> {
+    match writable {
+        Writable::Yes => None,
+        Writable::Reading => Some(t(lang, Key::NoticeReadOnlyReading)),
+        Writable::Unusable => Some(t(lang, Key::NoticeReadOnlyUnusable)),
+        Writable::Ended => Some(t(lang, Key::NoticeReadOnlyEnded)),
+        Writable::SaveUnknown => Some(t(lang, Key::NoticeReadOnlySaveUnknown)),
+        Writable::Quitting => Some(t(lang, Key::TooltipQuitting)),
+    }
+}
+
+/// The line of the draft's state: a message (a refusal, a result, the warning before unsaved
+/// changes are thrown away, that the dialog cannot close while it saves); else a save that runs;
+/// else why nothing can be saved; else what the draft changes, or that it changes nothing. (A save
+/// that starts clears the message before it.)
+pub fn notice_text(
+    lang: Lang,
+    saving: bool,
+    message: Option<&str>,
+    writable: Writable,
+    draft: Option<&Draft>,
+) -> String {
+    if let Some(message) = message {
+        return message.to_owned();
+    }
+    if saving {
+        return t(lang, Key::NoticeSaving);
+    }
+    let changes = draft.filter(|draft| draft.dirty());
+    match (read_only_text(writable, lang), changes) {
+        (Some(why), Some(draft)) => fill(
+            lang,
+            Key::NoticeReadOnlyWithChanges,
+            &[("why", &why), ("changes", &changes_text(draft, lang))],
+        ),
+        (Some(why), None) => why,
+        (None, Some(draft)) => fill(
+            lang,
+            Key::NoticeDirty,
+            &[("changes", &changes_text(draft, lang))],
+        ),
+        (None, None) => t(lang, Key::NoticeClean),
     }
 }
 
@@ -110,14 +544,28 @@ pub const TABS: [(Tab, Key); 3] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Row {
     pub kind: RowKind,
-    /// The label; for a note, its text; for the header, nothing (the column titles are fixed).
+    /// The label; for a note, its text; for the header, its first column's title (the second is
+    /// always "applied to the running server").
     pub label: Option<Key>,
+    /// The field its first value edits (Slice 2C-4): that value is then the draft's, typed in an
+    /// editable control, never a value of the snapshot (`values` still gives the saved one there,
+    /// which is not shown).
+    pub edit: Option<Field>,
 }
 
 const fn row(kind: RowKind, label: Key) -> Row {
     Row {
         kind,
         label: Some(label),
+        edit: None,
+    }
+}
+
+const fn edit(kind: RowKind, label: Key, field: Field) -> Row {
+    Row {
+        kind,
+        label: Some(label),
+        edit: Some(field),
     }
 }
 
@@ -126,27 +574,51 @@ const fn row(kind: RowKind, label: Key) -> Row {
 /// gives it more when it needs more (`dialog::lines_needed`).
 pub const NOTE_LINES: u8 = 3;
 
-const HEADER: Row = Row {
+/// The header of a page whose first column is the draft (Slice 2C-4), and of one whose first column
+/// is the saved settings (Connect: read only).
+const HEADER_DRAFT: Row = Row {
     kind: RowKind::Header,
-    label: None,
+    label: Some(Key::DialogColumnDraft),
+    edit: None,
+};
+const HEADER_SAVED: Row = Row {
+    kind: RowKind::Header,
+    label: Some(Key::DialogColumnSaved),
+    edit: None,
 };
 
+/// The Host names' rows, in lines (one Host per line, `settings::MAX_ALLOW_HOSTS` of them at most:
+/// more are scrolled to).
+pub const HOST_LINES: u8 = 4;
+
 pub const GENERAL: [Row; 10] = [
-    HEADER,
-    row(RowKind::Dual, Key::FieldName),
-    row(RowKind::Dual, Key::FieldDescription),
-    row(RowKind::Dual, Key::FieldTargetVault),
-    row(RowKind::Dual, Key::FieldListenPort),
+    HEADER_DRAFT,
+    edit(RowKind::Dual, Key::FieldName, Field::Name),
+    edit(RowKind::Dual, Key::FieldDescription, Field::Description),
+    edit(
+        RowKind::DualButton,
+        Key::FieldTargetVault,
+        Field::TargetVault,
+    ),
+    edit(RowKind::Dual, Key::FieldListenPort, Field::ListenPort),
     row(RowKind::Single, Key::FieldInstanceId),
-    row(RowKind::Single, Key::FieldServerAutostart),
+    edit(
+        RowKind::Single,
+        Key::FieldServerAutostart,
+        Field::ServerAutostart,
+    ),
     row(RowKind::Single, Key::FieldRuntimeStatus),
     row(RowKind::Single, Key::FieldApplied),
     row(RowKind::Single, Key::FieldAttention),
 ];
 
 pub const ACCESS: [Row; 6] = [
-    HEADER,
-    row(RowKind::Dual, Key::FieldAllowHosts),
+    HEADER_DRAFT,
+    edit(
+        RowKind::TallDual(HOST_LINES),
+        Key::FieldAllowHosts,
+        Field::AllowHosts,
+    ),
     row(RowKind::Single, Key::FieldHostsDifference),
     row(RowKind::Note(NOTE_LINES), Key::NoteAllowHostsMeaning),
     row(RowKind::Single, Key::FieldPublication),
@@ -154,7 +626,7 @@ pub const ACCESS: [Row; 6] = [
 ];
 
 pub const CONNECT: [Row; 5] = [
-    HEADER,
+    HEADER_SAVED,
     row(RowKind::Dual, Key::FieldEndpoint),
     row(RowKind::Single, Key::FieldInstanceId),
     row(RowKind::Single, Key::FieldConnectState),
@@ -174,7 +646,7 @@ pub fn value_count(rows: &[Row]) -> usize {
     rows.iter()
         .map(|row| match row.kind {
             RowKind::Single => 1,
-            RowKind::Dual => 2,
+            RowKind::Dual | RowKind::DualButton | RowKind::TallDual(_) => 2,
             RowKind::Header | RowKind::Note(_) => 0,
         })
         .sum()
@@ -693,7 +1165,7 @@ mod tests {
         assert!(list_rows(&empty, Lang::En).is_empty());
         assert_eq!(
             status_line(&empty, Lang::En),
-            "Configuration file: Loaded / MCP instances: none (add them in the configuration file)"
+            "Configuration file: Loaded / MCP instances: none (add them in the settings dialog)"
         );
     }
 
@@ -843,6 +1315,345 @@ mod tests {
                     assert!(!value.contains("http-token"), "{value}");
                 }
             }
+        }
+    }
+
+    // ---- Slice 2C-4: editing ----
+
+    fn draft_of(saved: Vec<Instance>) -> Draft {
+        Draft::new(Disk::Present(crate::settings::Settings {
+            instances: saved,
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn the_list_with_a_draft_shows_names_as_typed_marks_changes_and_new_ones() {
+        let (alpha, beta) = (instance(A, "Alpha", 8765), instance(B, "Beta", 8766));
+        let shot = snapshot(
+            vec![
+                status(alpha.clone(), ServerState::Running, Some(8765)),
+                status(beta.clone(), ServerState::Stopped, None),
+            ],
+            SettingsNote::InForce,
+            ControllerHealth::Live,
+            true,
+        );
+        let mut draft = draft_of(vec![alpha.clone(), beta.clone()]);
+        // Unchanged: the snapshot's list.
+        assert_eq!(
+            edit_rows(&shot, Some(&draft), Lang::En),
+            list_rows(&shot, Lang::En)
+        );
+        assert_eq!(edit_rows(&shot, None, Lang::En), list_rows(&shot, Lang::En));
+        draft.set_text(A, Field::Name, "Alpha 2");
+        let new = "3b241101-e2bb-4255-8caf-4136c566a962";
+        draft.add(new.into(), "New server").unwrap();
+        draft.set_text(new, Field::Name, "");
+        let rows = edit_rows(&shot, Some(&draft), Lang::En);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].name, "Alpha 2 (unsaved)");
+        assert_eq!(
+            rows[0].state,
+            instance_word(Lang::En, &shot.instances[0].status)
+        );
+        assert_eq!(rows[1].name, "Beta");
+        assert_eq!(rows[2].id, new);
+        assert_eq!(rows[2].name, "(no name) (unsaved)");
+        assert_eq!(rows[2].state, t(Lang::En, Key::DialogStateNew));
+        // An instance the manager lists that the file no longer has is shown after, as it is.
+        let removed = draft_of(vec![alpha]);
+        let rows = edit_rows(&shot, Some(&removed), Lang::Ja);
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            [A, B]
+        );
+        assert_eq!(rows[1].name, "Beta");
+    }
+
+    #[test]
+    fn the_line_of_the_draft_says_what_it_changes_and_why_it_cannot_be_saved() {
+        let alpha = instance(A, "Alpha", 8765);
+        let mut draft = draft_of(vec![alpha]);
+        let line = |draft: &Draft, writable, saving, message| {
+            notice_text(Lang::En, saving, message, writable, Some(draft))
+        };
+        assert_eq!(
+            line(&draft, Writable::Yes, false, None),
+            t(Lang::En, Key::NoticeClean)
+        );
+        draft.set_text(A, Field::ListenPort, "9100");
+        draft.set_text(A, Field::Name, "Alpha 2");
+        assert_eq!(
+            line(&draft, Writable::Yes, false, None),
+            "Unsaved changes: Alpha 2 (Instance name, Listen port)"
+        );
+        // A save that runs, unless a message says more (it cannot be closed meanwhile).
+        assert_eq!(
+            line(&draft, Writable::Yes, true, None),
+            t(Lang::En, Key::NoticeSaving)
+        );
+        let busy = t(Lang::En, Key::NoticeCloseWhileSaving);
+        assert_eq!(line(&draft, Writable::Yes, true, Some(&busy)), busy);
+        // Why it cannot be saved, with what would be lost.
+        for (writable, key) in [
+            (Writable::Reading, Key::NoticeReadOnlyReading),
+            (Writable::Unusable, Key::NoticeReadOnlyUnusable),
+            (Writable::Ended, Key::NoticeReadOnlyEnded),
+        ] {
+            let said = line(&draft, writable, false, None);
+            assert!(said.starts_with(&t(Lang::En, key)), "{said}");
+            assert!(
+                said.contains("Alpha 2 (Instance name, Listen port)"),
+                "{said}"
+            );
+        }
+        let new = "3b241101-e2bb-4255-8caf-4136c566a962";
+        draft.add(new.into(), "New server").unwrap();
+        assert!(changes_text(&draft, Lang::Ja).contains("New server 1（新規）"));
+        assert_eq!(
+            notice_text(Lang::Ja, false, None, Writable::Unusable, None),
+            t(Lang::Ja, Key::NoticeReadOnlyUnusable)
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_the_instance_the_field_and_what_the_rule_asks_for() {
+        let mut draft = draft_of(vec![instance(A, "Alpha", 8765), instance(B, "Beta", 8766)]);
+        draft.set_text(B, Field::ListenPort, "8765");
+        let problem = draft.check().unwrap_err();
+        assert_eq!(
+            problem_text(&problem, &draft, Lang::En),
+            format!(
+                "Check the input (Beta, Listen port): {}",
+                t(Lang::En, Key::ErrDuplicatePort)
+            )
+        );
+        draft.set_text(B, Field::ListenPort, "8766");
+        draft.set_text(B, Field::TargetVault, "");
+        let problem = draft.check().unwrap_err();
+        assert!(
+            problem_text(&problem, &draft, Lang::Ja).ends_with(&t(Lang::Ja, Key::ErrVaultMissing))
+        );
+        draft.set_text(B, Field::TargetVault, r"\\server\share\v.sqlite3");
+        let problem = draft.check().unwrap_err();
+        assert!(problem_text(&problem, &draft, Lang::Ja).ends_with(&t(Lang::Ja, Key::ErrVaultPath)));
+        for (code, key) in [
+            ("port_not_number", Key::ErrPort),
+            ("allow_hosts", Key::ErrHosts),
+            ("name", Key::ErrName),
+            ("too_large", Key::ErrTooLarge),
+            ("instances", Key::ErrTooMany),
+        ] {
+            let said = problem_text(
+                &Problem {
+                    id: None,
+                    field: None,
+                    code,
+                },
+                &draft,
+                Lang::En,
+            );
+            assert!(said.ends_with(&t(Lang::En, key)), "{code}: {said}");
+        }
+    }
+
+    #[test]
+    fn each_result_of_a_save_is_said_as_what_it_is() {
+        let say = |outcome, applied, held| outcome_text(&outcome, applied, held, Lang::En);
+        assert_eq!(
+            say(SaveOutcome::Saved, true, false),
+            t(Lang::En, Key::NoticeSaved)
+        );
+        assert_eq!(
+            say(SaveOutcome::Saved, true, true),
+            t(Lang::En, Key::NoticeSavedTargetHeld)
+        );
+        assert_eq!(
+            say(SaveOutcome::Saved, false, false),
+            t(Lang::En, Key::NoticeSavedNotApplied)
+        );
+        for (conflict, key) in [
+            (Conflict::Changed, Key::NoticeConflictChanged),
+            (Conflict::Removed, Key::NoticeConflictRemoved),
+            (Conflict::Created, Key::NoticeConflictCreated),
+            (Conflict::Unreadable, Key::NoticeConflictUnreadable),
+        ] {
+            assert_eq!(
+                say(SaveOutcome::Conflict(conflict), false, false),
+                t(Lang::En, key)
+            );
+        }
+        assert!(say(
+            SaveOutcome::Conflict(Conflict::Unusable("settings_v1_needs_update".into())),
+            false,
+            false
+        )
+        .contains("settings_v1_needs_update"));
+        assert_eq!(
+            say(SaveOutcome::Failed, false, false),
+            t(Lang::En, Key::NoticeSaveFailed)
+        );
+        let unknown = say(SaveOutcome::Unknown, false, false);
+        assert_eq!(unknown, t(Lang::En, Key::NoticeSaveUnknown));
+        // "Not known" is never "not saved" nor "saved".
+        assert!(!unknown.starts_with("Saved") && !unknown.contains("was not changed"));
+        // A save that took and was not applied (the quit) never says it was applied.
+        assert!(!say(SaveOutcome::Saved, false, true).contains("held"));
+    }
+
+    #[test]
+    fn a_save_result_reaches_only_its_own_request_and_generation() {
+        let done = |id| SaveView::Done {
+            id,
+            outcome: SaveOutcome::Saved,
+            applied: true,
+        };
+        // The dialog takes only the result of the request it waits for.
+        assert_eq!(
+            settled(7, &done(7)),
+            Some(Settled::Done {
+                outcome: SaveOutcome::Saved,
+                applied: true
+            })
+        );
+        assert_eq!(settled(7, &done(6)), None, "an earlier request's result");
+        assert_eq!(settled(7, &SaveView::Saving(7)), None);
+        assert_eq!(settled(7, &SaveView::Idle), None);
+        assert_eq!(settled(7, &SaveView::NotSent(7)), Some(Settled::NotSent));
+        assert_eq!(settled(7, &SaveView::NotSent(8)), None);
+        // The UI tells a dialog only its own generation's save.
+        let last = done(3);
+        assert_eq!(
+            view_for(2, Some((2, 4)), Some((2, &last))),
+            SaveView::Saving(4)
+        );
+        assert_eq!(view_for(2, None, Some((2, &last))), last);
+        assert_eq!(view_for(3, Some((2, 4)), Some((2, &last))), SaveView::Idle);
+        assert_eq!(view_for(3, None, Some((2, &last))), SaveView::Idle);
+        assert_eq!(view_for(2, Some((1, 4)), None), SaveView::Idle);
+    }
+
+    #[test]
+    fn a_save_can_be_asked_for_only_while_the_file_is_read_usable_and_the_thread_runs() {
+        let basis = Disk::Missing;
+        assert_eq!(
+            writable(false, ControllerHealth::Live, false, true, Some(&basis)),
+            Writable::Yes
+        );
+        assert_eq!(
+            writable(true, ControllerHealth::Live, false, true, Some(&basis)),
+            Writable::Quitting
+        );
+        assert_eq!(
+            writable(false, ControllerHealth::Ended, false, true, Some(&basis)),
+            Writable::Ended
+        );
+        assert_eq!(
+            writable(false, ControllerHealth::Reading, false, true, Some(&basis)),
+            Writable::Reading
+        );
+        assert_eq!(
+            writable(false, ControllerHealth::Live, false, false, Some(&basis)),
+            Writable::Unusable
+        );
+        assert_eq!(
+            writable(false, ControllerHealth::Live, false, true, None),
+            Writable::Unusable
+        );
+        // Review round 1 (S2C4-04): a save whose result is not known blocks saving, after the
+        // thread's own state (quit, end, first reading).
+        assert_eq!(
+            writable(false, ControllerHealth::Live, true, true, Some(&basis)),
+            Writable::SaveUnknown
+        );
+        assert_eq!(
+            writable(false, ControllerHealth::Ended, true, true, Some(&basis)),
+            Writable::Ended
+        );
+        assert!(read_only_text(Writable::SaveUnknown, Lang::En).is_some());
+        assert_eq!(
+            writable(false, ControllerHealth::Live, false, true, None),
+            Writable::Unusable
+        );
+        assert_eq!(EditSource::default().writable, Writable::Reading);
+    }
+
+    /// Review round 1 (S2C4-08): a result said "not known" first (its thread ended), then the real
+    /// one of the same request: taken once; another request's, a repeated one, a "not known"
+    /// again, never.
+    #[test]
+    fn a_late_result_settles_only_the_request_said_not_known_and_only_once() {
+        let done = |id, outcome| SaveView::Done {
+            id,
+            outcome,
+            applied: true,
+        };
+        let mut track = SaveTrack::default();
+        track.start(5);
+        assert_eq!(track.on_view(&SaveView::Saving(5)), None);
+        assert_eq!(
+            track.on_view(&done(4, SaveOutcome::Saved)),
+            None,
+            "an older request"
+        );
+        assert_eq!(
+            track.on_view(&done(5, SaveOutcome::Unknown)),
+            Some(Resolution::Settled(Settled::Done {
+                outcome: SaveOutcome::Unknown,
+                applied: true
+            }))
+        );
+        assert_eq!(track.unknown, Some(5));
+        // The same "not known" again, and another request's result: nothing.
+        assert_eq!(track.on_view(&done(5, SaveOutcome::Unknown)), None);
+        assert_eq!(track.on_view(&done(6, SaveOutcome::Saved)), None);
+        assert_eq!(track.on_view(&SaveView::NotSent(5)), None);
+        // Its real result: once.
+        for late in [SaveOutcome::Saved, SaveOutcome::Failed] {
+            let mut t = track;
+            assert_eq!(
+                t.on_view(&done(5, late.clone())),
+                Some(Resolution::Late(Settled::Done {
+                    outcome: late.clone(),
+                    applied: true
+                }))
+            );
+            assert_eq!(t.on_view(&done(5, late)), None, "a repeated result");
+            assert_eq!(t, SaveTrack::default());
+        }
+        // A new request no longer follows the earlier one.
+        let mut t = track;
+        t.start(7);
+        assert_eq!(t.on_view(&done(5, SaveOutcome::Saved)), None);
+        // Another generation's views never reach this dialog (`view_for`), so they settle nothing.
+        assert_eq!(
+            view_for(3, None, Some((2, &done(5, SaveOutcome::Saved)))),
+            SaveView::Idle
+        );
+    }
+
+    #[test]
+    fn a_new_instance_has_read_only_values_that_say_not_saved_and_never_a_running_one() {
+        let new = "3b241101-e2bb-4255-8caf-4136c566a962";
+        for lang in [Lang::Ja, Lang::En] {
+            for (tab, _) in TABS {
+                let shown = unsaved_values(tab, new, lang);
+                assert_eq!(shown.len(), value_count(rows(tab)), "{tab:?}");
+                assert!(shown.iter().all(|v| !v.is_empty()));
+                assert!(!shown.iter().any(|v| v.contains("127.0.0.1")), "{shown:?}");
+                assert!(shown.contains(&new.to_owned()) || tab == Tab::Access);
+            }
+        }
+        assert_eq!(
+            unsaved_values(Tab::Access, new, Lang::En)[3],
+            t(Lang::En, Key::ValuePublicationUnknown)
+        );
+        // Every editable field has its row, on the page it is said to be on.
+        for field in crate::draft::FIELDS {
+            let row = rows(TABS[field_page(field)].0)[field_row(field)];
+            assert_eq!(row.edit, Some(field));
+            assert_eq!(row.label, Some(field_key(field)));
         }
     }
 

@@ -16,10 +16,32 @@
 //! changing no instance. Nothing else applies instances.
 
 use crate::autostart::{self, Autostart, RunRegistry};
-use crate::settings::{self, Settings};
+use crate::fault::{self, Fault};
+use crate::settings::{self, Disk, SaveOutcome, Settings};
 use crate::view::Action;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// A save asked for by the settings dialog (Issue #105, Slice 2C-4): the settings to write, and
+/// the file they were edited from (`basis`). `id` is the UI's number for this request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveRequest {
+    pub id: u64,
+    pub basis: Disk,
+    pub next: Settings,
+}
+
+/// The code of a settings file whose last save's result is not known (review round 1, S2C4-04):
+/// handled everywhere like a file that cannot be used, until a reload reads a valid one.
+pub const SAVE_UNKNOWN: &str = "settings_save_unknown";
+
+/// What became of the save `id` (published with the state that follows it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveReport {
+    pub id: u64,
+    pub outcome: SaveOutcome,
+}
 
 /// Opens a file or folder with its default application (Explorer, the user's editor).
 pub trait Opener: Send {
@@ -66,6 +88,11 @@ pub struct ControllerState {
     /// the setting disagree. Cleared by the next change that succeeds.
     pub registry_inconsistent: bool,
     pub last_error: Option<OpError>,
+    /// The last valid reading was of a file that exists (`false`: there was none, and `settings`
+    /// are the defaults). With `settings`, the basis a draft is made from (Slice 2C-4).
+    pub present: bool,
+    /// The last save asked for by the settings dialog, and what became of it.
+    pub save: Option<SaveReport>,
 }
 
 pub struct Controller {
@@ -81,6 +108,8 @@ pub struct Controller {
     autostart: Autostart,
     registry_inconsistent: bool,
     last_error: Option<OpError>,
+    present: bool,
+    save: Option<SaveReport>,
 }
 
 impl Controller {
@@ -101,6 +130,8 @@ impl Controller {
             autostart: Autostart::Unreadable,
             registry_inconsistent: false,
             last_error: None,
+            present: false,
+            save: None,
         };
         controller.load();
         controller.autostart = autostart::status(controller.registry.as_ref(), &controller.exe);
@@ -109,9 +140,10 @@ impl Controller {
 
     fn load(&mut self) {
         self.revision += 1;
-        match settings::load(&self.app_dir) {
-            Ok(settings) => {
-                self.settings = Some(settings);
+        match settings::read(&self.app_dir) {
+            Ok(disk) => {
+                self.present = matches!(disk, Disk::Present(_));
+                self.settings = Some(disk.settings());
                 self.invalid = None;
             }
             // The previous valid settings (or none) stay; the file is not touched.
@@ -131,7 +163,65 @@ impl Controller {
             settings_invalid: self.invalid.clone(),
             registry_inconsistent: self.registry_inconsistent,
             last_error: self.last_error,
+            present: self.present,
+            save: self.save.clone(),
         }
+    }
+
+    /// A save from the settings dialog (Slice 2C-4): `settings::save_over` decides and writes. Only
+    /// a save that took (`Saved`) changes the settings in force: they are then exactly what was
+    /// written, as a new reading (a new `revision`), which the UI hands to the instance manager the
+    /// way it hands a reload. Whatever else became of it changes nothing here: a conflict, a
+    /// refusal, a failure, and a result that is not known (the file is then neither the basis nor
+    /// what was written, and is not taken as either).
+    ///
+    /// Review round 1 (S2C4-04): a save whose result is not known makes the file this controller's
+    /// own "not known" state (`SAVE_UNKNOWN`, a new reading): the settings it last read are no
+    /// longer taken as what is on disk; the UI hands that to the manager like an unusable file
+    /// (nothing starts on the old settings); every save after it, queued already or asked for
+    /// later, is refused here without touching the file, until a reload reads a valid file again.
+    pub fn save(&mut self, request: SaveRequest) {
+        if fault::take(Fault::SaveSlow) {
+            // Self-test: a slow save, until the self-test lets it go.
+            fault::pause_while_held(Fault::SaveSlow, Duration::from_secs(20));
+        }
+        let outcome = match &self.invalid {
+            // The file is not known to be what was last read (or is not usable): nothing is
+            // written over it.
+            Some(code) => SaveOutcome::Conflict(settings::Conflict::Unusable(code.clone())),
+            None => {
+                let outcome = settings::save_over(&self.app_dir, &request.basis, &request.next);
+                if outcome == SaveOutcome::Saved && fault::take(Fault::SaveUnknown) {
+                    // Self-test: written, and then not known to be (as after a rename that
+                    // reported an error and a file that reads as neither).
+                    SaveOutcome::Unknown
+                } else {
+                    outcome
+                }
+            }
+        };
+        self.take_outcome(request, outcome);
+    }
+
+    /// What a save's outcome does to this controller's state.
+    fn take_outcome(&mut self, request: SaveRequest, outcome: SaveOutcome) {
+        match outcome {
+            SaveOutcome::Saved => {
+                self.revision += 1;
+                self.settings = Some(request.next);
+                self.present = true;
+                self.invalid = None;
+            }
+            SaveOutcome::Unknown => {
+                self.revision += 1;
+                self.invalid = Some(SAVE_UNKNOWN.into());
+            }
+            _ => {}
+        }
+        self.save = Some(SaveReport {
+            id: request.id,
+            outcome,
+        });
     }
 
     fn fail(&mut self, error: OpError) {
@@ -985,6 +1075,181 @@ mod tests {
         assert!(!state.autostart_setting);
     }
 
+    fn request(id: u64, basis: Disk, next: Settings) -> SaveRequest {
+        SaveRequest { id, basis, next }
+    }
+
+    /// Slice 2C-4: a save that took is a new reading of exactly what was written; anything else
+    /// changes nothing in force, and each says what became of it under its own id.
+    #[test]
+    fn only_a_save_that_took_changes_the_settings_in_force_as_a_new_reading() {
+        let mut rig = rig("save");
+        write_settings(&rig, &one_instance(9100));
+        rig.controller.reload();
+        let before = rig.controller.state();
+        assert!(before.present && before.save.is_none());
+        rig.controller.save(request(
+            7,
+            Disk::Present(one_instance(9100)),
+            one_instance(9200),
+        ));
+        let saved = rig.controller.state();
+        assert_eq!(
+            saved.save,
+            Some(SaveReport {
+                id: 7,
+                outcome: SaveOutcome::Saved
+            })
+        );
+        assert_eq!(saved.settings, Some(one_instance(9200)));
+        assert!(
+            saved.revision > before.revision,
+            "a new reading for the manager"
+        );
+        assert_eq!(settings::load(&rig.dir).unwrap(), one_instance(9200));
+        // The file changed behind the dialog's back: a conflict, nothing in force changes.
+        write_settings(&rig, &one_instance(9300));
+        rig.controller.save(request(
+            8,
+            Disk::Present(one_instance(9200)),
+            one_instance(9400),
+        ));
+        let conflict = rig.controller.state();
+        assert_eq!(
+            conflict.save,
+            Some(SaveReport {
+                id: 8,
+                outcome: SaveOutcome::Conflict(settings::Conflict::Changed)
+            })
+        );
+        assert_eq!(conflict.settings, Some(one_instance(9200)));
+        assert_eq!(conflict.revision, saved.revision);
+        assert_eq!(settings::load(&rig.dir).unwrap(), one_instance(9300));
+        // A refusal by the rules: nothing written, nothing in force changes.
+        let mut bad = one_instance(9300);
+        bad.instances[0].name = String::new();
+        rig.controller
+            .save(request(9, Disk::Present(one_instance(9300)), bad));
+        let refused = rig.controller.state();
+        assert!(matches!(
+            refused.save,
+            Some(SaveReport {
+                id: 9,
+                outcome: SaveOutcome::Refused(_)
+            })
+        ));
+        assert_eq!(refused.revision, saved.revision);
+        assert_eq!(settings::load(&rig.dir).unwrap(), one_instance(9300));
+        // The logon start and the registry are never touched by a save.
+        assert!(rig.registry.value.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn no_file_is_told_apart_from_an_empty_one_and_the_first_save_makes_it() {
+        let mut rig = rig("save-first");
+        let fresh = rig.controller.state();
+        assert!(!fresh.present, "no file");
+        assert_eq!(fresh.settings, Some(Settings::default()));
+        rig.controller
+            .save(request(1, Disk::Missing, one_instance(9100)));
+        let state = rig.controller.state();
+        assert_eq!(state.save.unwrap().outcome, SaveOutcome::Saved);
+        assert!(state.present);
+        assert_eq!(settings::load(&rig.dir).unwrap(), one_instance(9100));
+        // A save whose basis was "no file", when there is one now: a conflict.
+        rig.controller
+            .save(request(2, Disk::Missing, one_instance(9200)));
+        assert_eq!(
+            rig.controller.state().save.unwrap().outcome,
+            SaveOutcome::Conflict(settings::Conflict::Created)
+        );
+        assert_eq!(settings::load(&rig.dir).unwrap(), one_instance(9100));
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_file_and_the_settings_in_force() {
+        let mut rig = rig("save-fail");
+        write_settings(&rig, &one_instance(9100));
+        rig.controller.reload();
+        let revision = rig.controller.state().revision;
+        break_the_settings_file(&rig);
+        rig.controller.save(request(
+            3,
+            Disk::Present(one_instance(9100)),
+            one_instance(9200),
+        ));
+        mend_the_settings_file(&rig);
+        let state = rig.controller.state();
+        assert_eq!(state.save.unwrap().outcome, SaveOutcome::Failed);
+        assert_eq!(state.revision, revision);
+        assert_eq!(state.settings, Some(one_instance(9100)));
+        assert_eq!(settings::load(&rig.dir).unwrap(), one_instance(9100));
+    }
+
+    /// Review round 1 (S2C4-04, path B): a save whose result is not known, the controller alive.
+    #[test]
+    fn a_save_whose_result_is_not_known_fails_closed_until_a_valid_reading() {
+        let mut rig = rig("save-unknown");
+        write_settings(&rig, &one_instance(9100));
+        rig.controller.reload();
+        let before = rig.controller.state();
+        rig.controller.take_outcome(
+            request(4, Disk::Present(one_instance(9100)), one_instance(9200)),
+            SaveOutcome::Unknown,
+        );
+        let unknown = rig.controller.state();
+        // A new reading that says "not known": the UI hands it to the manager as unusable.
+        assert!(unknown.revision > before.revision);
+        assert_eq!(unknown.settings_invalid.as_deref(), Some(SAVE_UNKNOWN));
+        assert_eq!(unknown.save.as_ref().unwrap().outcome, SaveOutcome::Unknown);
+        // The settings last read are kept for the record, never taken as the file's now.
+        assert_eq!(unknown.settings, Some(one_instance(9100)));
+        // Every save after it is refused here, the file untouched (the dialog's state aside).
+        let file = fs::read(settings::path(&rig.dir)).unwrap();
+        for basis in [Disk::Present(one_instance(9100)), Disk::Missing] {
+            rig.controller.save(request(5, basis, one_instance(9300)));
+            assert_eq!(
+                rig.controller.state().save.unwrap().outcome,
+                SaveOutcome::Conflict(settings::Conflict::Unusable(SAVE_UNKNOWN.into()))
+            );
+        }
+        assert_eq!(fs::read(settings::path(&rig.dir)).unwrap(), file);
+        // A reload that cannot read a valid file does not end it (another code says why).
+        fs::write(settings::path(&rig.dir), "{ not json").unwrap();
+        rig.controller.reload();
+        let still = rig.controller.state();
+        assert!(still.settings_invalid.is_some());
+        rig.controller.save(request(
+            6,
+            Disk::Present(one_instance(9100)),
+            one_instance(9300),
+        ));
+        assert!(matches!(
+            rig.controller.state().save.unwrap().outcome,
+            SaveOutcome::Conflict(settings::Conflict::Unusable(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(settings::path(&rig.dir)).unwrap(),
+            "{ not json"
+        );
+        // Only a valid reading ends it, as a new revision; saving works again.
+        write_settings(&rig, &one_instance(9200));
+        rig.controller.reload();
+        let recovered = rig.controller.state();
+        assert_eq!(recovered.settings_invalid, None);
+        assert!(recovered.revision > still.revision);
+        assert_eq!(recovered.settings, Some(one_instance(9200)));
+        rig.controller.save(request(
+            7,
+            Disk::Present(one_instance(9200)),
+            one_instance(9300),
+        ));
+        assert_eq!(
+            rig.controller.state().save.unwrap().outcome,
+            SaveOutcome::Saved
+        );
+    }
+
     #[test]
     fn a_version_1_file_is_reported_and_never_rewritten_by_any_operation() {
         let mut rig = rig("legacy");
@@ -1000,6 +1265,14 @@ mod tests {
         rig.controller.toggle_autostart();
         rig.controller.open_settings();
         rig.controller.reload();
+        // Nor by a save from the settings dialog (Slice 2C-4), whatever basis it names.
+        for basis in [Disk::Missing, Disk::Present(Settings::default())] {
+            rig.controller.save(request(1, basis, one_instance(9100)));
+            assert!(matches!(
+                rig.controller.state().save.unwrap().outcome,
+                SaveOutcome::Conflict(settings::Conflict::Unusable(_))
+            ));
+        }
         assert_eq!(fs::read_to_string(settings::path(&rig.dir)).unwrap(), v1);
         assert!(rig.registry.value.lock().unwrap().is_none());
     }

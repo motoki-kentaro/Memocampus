@@ -1034,10 +1034,28 @@ fn every_ampersand_of_a_user_text_is_shown_as_itself_in_a_menu() {
     let v = ja(&i);
     assert!(v.instances[0].label.starts_with("R&D — "));
     // No catalog text carries a mnemonic of its own, so doubling a whole line never breaks one.
+    // The settings dialog's own buttons (Slice 2C-4) are the exception: each carries one mnemonic
+    // (Alt + its letter), and none of them is ever a menu's text (the menu's code names none).
+    const DIALOG_BUTTONS: [Key; 4] = [
+        Key::DialogApply,
+        Key::DialogAdd,
+        Key::DialogDiscardNew,
+        Key::DialogBrowse,
+    ];
     for lang in [Lang::Ja, Lang::En] {
         for &key in Key::ALL {
-            assert!(!crate::i18n::text(lang, key).contains('&'), "{key:?}");
+            let text = crate::i18n::text(lang, key);
+            if DIALOG_BUTTONS.contains(&key) {
+                assert_eq!(text.matches('&').count(), 1, "{key:?}: one mnemonic");
+            } else {
+                assert!(!text.contains('&'), "{key:?}");
+            }
         }
+    }
+    for key in DIALOG_BUTTONS {
+        let name = format!("Key::{key:?}");
+        assert!(!include_str!("../view.rs").contains(&name), "{name}");
+        assert!(!include_str!("../ui.rs").contains(&name), "{name}");
     }
 }
 

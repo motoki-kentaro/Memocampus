@@ -88,8 +88,8 @@ catalog! {
 
     // All instances together (Issue #105, Slice 2B).
     NoInstances {
-        ja: "MCPインスタンス: 未設定（設定ファイルで追加します）",
-        en: "MCP instances: none (add them in the configuration file)",
+        ja: "MCPインスタンス: 未設定（設定画面で追加します）",
+        en: "MCP instances: none (add them in the settings dialog)",
     }
     Summary { ja: "稼働中 {running} / 設定済み {configured}", en: "{running} running / {configured} configured" }
     SummaryWithErrors {
@@ -211,6 +211,10 @@ catalog! {
         ja: "設定ファイル: 不正（以前の設定を表示中。起動・再起動はできません）",
         en: "Configuration file: Invalid (showing the previous settings; nothing can be started)",
     }
+    SettingsSaveUnknown {
+        ja: "設定ファイル: 保存結果を確認できません（実行中のサーバーは以前の設定・以前の対象Vaultのまま稼働します。確認できるまで起動・再起動はできません。「設定を再読み込み」で確認してください）",
+        en: "Configuration file: the result of the last save is not known (running servers go on with the previous settings and target vault; nothing can be started or restarted until it is checked: reload the configuration)",
+    }
     SettingsInvalidNothing {
         ja: "設定ファイル: 不正（MCPは起動しません）",
         en: "Configuration file: Invalid (no MCP server is started)",
@@ -301,8 +305,8 @@ catalog! {
     FieldEndpoint { ja: "HTTPエンドポイント", en: "HTTP endpoint" }
     FieldConnectState { ja: "接続情報の適用状態", en: "Connection details applied" }
     NoteAllowHostsMeaning {
-        ja: "許可Hostは、HTTPリクエストのHostヘッダーとして受け付けるホスト名とポートです。接続元IPアドレスの許可リストではありません。",
-        en: "Allowed hosts are the host names and ports accepted in the Host header of an HTTP request. They are not a list of allowed client IP addresses.",
+        ja: "許可Hostは、HTTPリクエストのHostヘッダーとして受け付けるホスト名とポートです。接続元IPアドレスの許可リストではありません。1行に1つ「名前:ポート」で入力します。",
+        en: "Allowed hosts are the host names and ports accepted in the Host header of an HTTP request. They are not a list of allowed client IP addresses. Enter one \"name:port\" per line.",
     }
     NoteConnectLoopback {
         ja: "サーバーは 127.0.0.1（ループバック）でのみ待ち受けます。アクセストークンはこの画面では表示しません。",
@@ -345,6 +349,169 @@ catalog! {
         en: "Listening on another endpoint than the saved one (restart to apply)",
     }
     ListSeparator { ja: "、", en: ", " }
+
+    // Editing in the settings dialog (Slice 2C-4). The first column of General and Access is the
+    // draft: what is typed, not saved until Apply or OK.
+    DialogColumnDraft { ja: "編集中の設定（保存前）", en: "Editing (not saved yet)" }
+    DialogOk { ja: "OK", en: "OK" }
+    DialogCancel { ja: "キャンセル", en: "Cancel" }
+    DialogApply { ja: "適用(&A)", en: "&Apply" }
+    DialogAdd { ja: "追加(&D)", en: "A&dd" }
+    DialogDiscardNew { ja: "追加を取り消す(&U)", en: "&Undo add" }
+    DialogBrowse { ja: "参照(&B)…", en: "&Browse…" }
+    DialogNoName { ja: "（名前なし）", en: "(no name)" }
+    DialogStateNew { ja: "新規（未保存）", en: "New (not saved)" }
+    ListUnsaved { ja: "{name}（未保存）", en: "{name} (unsaved)" }
+    NewInstanceStem { ja: "新しいサーバー", en: "New server" }
+    ValueNotSaved { ja: "未保存（保存するまで反映されません）", en: "Not saved (nothing applies until it is saved)" }
+    ValueNewInstance { ja: "新規", en: "new" }
+    NoticeChangeOf { ja: "{name}（{fields}）", en: "{name} ({fields})" }
+    NoticeClean {
+        ja: "変更はありません（保存済みの設定を表示しています）。",
+        en: "No changes (the saved configuration is shown).",
+    }
+    NoticeDirty { ja: "未保存の変更: {changes}", en: "Unsaved changes: {changes}" }
+    NoticeNoChanges { ja: "保存する変更はありません。", en: "There are no changes to save." }
+    NoticeSaving {
+        ja: "保存中です。完了するまでお待ちください…",
+        en: "Saving. Please wait until it completes…",
+    }
+    NoticeCloseWhileSaving {
+        ja: "保存中は閉じられません。保存の完了を待っています。",
+        en: "The dialog cannot be closed while saving. Waiting for the save to complete.",
+    }
+    NoticeSaved { ja: "保存しました。", en: "Saved." }
+    NoticeSavedTargetHeld {
+        ja: "保存しました。対象Vaultを変更したインスタンスは停止を要求して保留しました（停止の完了は稼働状態で確認できます。新しい対象では自動起動しません）。",
+        en: "Saved. Instances whose target vault changed were asked to stop and are held (their state shows when they have stopped; nothing starts on the new target by itself).",
+    }
+    NoticeSavedNotApplied {
+        ja: "保存しましたが、終了処理中のため実行中のインスタンスへは反映していません。",
+        en: "Saved, but not applied to the instances because the tray is quitting.",
+    }
+    NoticeSaveRefused {
+        ja: "設定の規則に合わないため保存しませんでした。編集内容は残っています。",
+        en: "Not saved: the configuration breaks a rule. Your changes are kept.",
+    }
+    NoticeConflictChanged {
+        ja: "設定ファイルが外部で変更されていたため保存しませんでした（上書き・統合はしません）。編集内容は残っています。キャンセルで閉じ、メニューの「設定を再読み込み」の後に開き直してください。",
+        en: "Not saved: the configuration file was changed elsewhere (it is not overwritten or merged). Your changes are kept. Cancel, reload the configuration from the menu, and open this dialog again.",
+    }
+    NoticeConflictRemoved {
+        ja: "設定ファイルが削除されていたため保存しませんでした（新しく作成はしません）。編集内容は残っています。",
+        en: "Not saved: the configuration file was deleted (a new one is not created). Your changes are kept.",
+    }
+    NoticeConflictCreated {
+        ja: "設定ファイルが外部で作成されていたため保存しませんでした（上書きはしません）。編集内容は残っています。",
+        en: "Not saved: a configuration file was created elsewhere (it is not overwritten). Your changes are kept.",
+    }
+    NoticeConflictUnusable {
+        ja: "設定ファイルが利用できない内容に変わっていたため保存しませんでした（{code}）。ファイルは上書きしません。",
+        en: "Not saved: the configuration file now holds content that cannot be used ({code}). It is not overwritten.",
+    }
+    NoticeConflictUnreadable {
+        ja: "設定ファイルを読み取れないため保存しませんでした。編集内容は残っています。",
+        en: "Not saved: the configuration file cannot be read. Your changes are kept.",
+    }
+    NoticeSaveFailed {
+        ja: "保存できませんでした。設定ファイルは変更されていません。編集内容は残っています。",
+        en: "Could not save. The configuration file was not changed. Your changes are kept.",
+    }
+    NoticeSaveUnknown {
+        ja: "保存できたかどうか確認できません。確認できるまで保存とサーバーの起動・再起動はできません（実行中のサーバーは以前の設定のまま）。閉じてからメニューの「設定を再読み込み」で確認してください（設定の処理が停止している場合はトレイの再起動が必要です）。編集内容はこの画面を閉じるまで残っています。",
+        en: "Whether the save completed cannot be confirmed. Until it is checked, nothing can be saved and no server can be started or restarted (running servers keep the previous settings). Close this dialog and reload the configuration from the menu (restart the tray if configuration processing has stopped). Your changes are kept until this dialog is closed.",
+    }
+    NoticeReadOnlySaveUnknown {
+        ja: "前回の保存結果を確認できないため、保存できません。メニューの「設定を再読み込み」で確認してください。",
+        en: "The result of the last save is not known, so nothing can be saved. Reload the configuration from the menu to check it.",
+    }
+    NoticeSaveResolved {
+        ja: "結果を確認できなかった保存の結果が届きました: ",
+        en: "The result of the save that could not be confirmed has arrived: ",
+    }
+    NoticeNotSent {
+        ja: "保存を開始できませんでした（設定の処理を利用できません）。ファイルは変更されていません。編集内容は残っています。",
+        en: "The save could not be started (configuration processing is unavailable). The file was not changed. Your changes are kept.",
+    }
+    NoticeDiscardArmed {
+        ja: "未保存の変更があります。もう一度キャンセル（またはEsc）で変更を破棄して閉じます。",
+        en: "There are unsaved changes. Cancel (or Esc) again to discard them and close.",
+    }
+    NoticeReadOnlyReading {
+        ja: "設定ファイルを読み込み中のため、まだ編集できません。",
+        en: "The configuration file is being read; editing is not available yet.",
+    }
+    NoticeReadOnlyUnusable {
+        ja: "設定ファイルが不正または旧形式のため、この画面では編集・保存できません（読み取り専用）。",
+        en: "The configuration file is invalid or of an old version, so it cannot be edited or saved here (read only).",
+    }
+    NoticeReadOnlyEnded {
+        ja: "設定の処理が停止したため保存できません。現在のファイルの内容も確認できません。",
+        en: "Configuration processing has stopped, so nothing can be saved, and the file's current content cannot be checked.",
+    }
+    NoticeReadOnlyWithChanges {
+        ja: "{why} 保存されていない変更: {changes}",
+        en: "{why} Unsaved changes: {changes}",
+    }
+    NoticeIdFailed {
+        ja: "新しいインスタンスIDを作成できなかったため、追加しませんでした（システムの乱数を取得できません）。",
+        en: "No instance was added: a new instance ID could not be made (the system's random source failed).",
+    }
+    NoticeTooMany {
+        ja: "インスタンスは最大32個までです。これ以上追加できません。",
+        en: "At most 32 instances can be configured; no more can be added.",
+    }
+    NoticeInvalidField {
+        ja: "入力を確認してください（{name}・{field}）: {reason}",
+        en: "Check the input ({name}, {field}): {reason}",
+    }
+    NoticeInvalidInstance {
+        ja: "入力を確認してください（{name}）: {reason}",
+        en: "Check the input ({name}): {reason}",
+    }
+    NoticeInvalid { ja: "入力を確認してください: {reason}", en: "Check the input: {reason}" }
+    ErrName {
+        ja: "1〜64文字で入力してください（前後の空白や制御文字は使えません）。",
+        en: "Enter 1 to 64 characters (no leading or trailing blanks or control characters).",
+    }
+    ErrDuplicateName {
+        ja: "他のインスタンスと同じ名前は使えません（大文字小文字は区別しません）。",
+        en: "Another instance has this name (case is not distinguished).",
+    }
+    ErrDescription {
+        ja: "256文字以内で入力してください（前後の空白や制御文字は使えません）。空欄なら説明なしです。",
+        en: "Enter at most 256 characters (no leading or trailing blanks or control characters). Leave it empty for none.",
+    }
+    ErrVaultMissing { ja: "対象Vaultを選択してください。", en: "Choose the target vault." }
+    ErrVaultPath {
+        ja: "ローカルドライブ上の絶対パスを指定してください（ネットワーク・デバイスのパスや予約名は使えません）。",
+        en: "Use an absolute path on a local drive (network and device paths and reserved names cannot be used).",
+    }
+    ErrPort { ja: "1〜65535の数値を入力してください。", en: "Enter a number from 1 to 65535." }
+    ErrDuplicatePort {
+        ja: "他のインスタンスと同じポートは使えません。",
+        en: "Another instance uses this port.",
+    }
+    ErrHosts {
+        ja: "1行に1つ「名前:ポート」の形式で、最大8個、重複なしで入力してください（IPアドレスやワイルドカードは使えません）。",
+        en: "Enter one \"name:port\" per line, at most 8, without duplicates (IP addresses and wildcards cannot be used).",
+    }
+    ErrTooMany {
+        ja: "インスタンスは最大32個までです。",
+        en: "At most 32 instances can be configured.",
+    }
+    ErrTooLarge {
+        ja: "設定ファイルの上限サイズを超えます。",
+        en: "The configuration file would exceed its size limit.",
+    }
+    ErrId {
+        ja: "インスタンスIDが不正です（設定ファイルを確認してください）。",
+        en: "The instance ID is not valid (check the configuration file).",
+    }
+    ErrOther { ja: "設定の規則に合いません。", en: "It breaks a configuration rule." }
+    PickerTitle { ja: "対象Vaultを選択", en: "Choose the target vault" }
+    PickerFilterVault { ja: "Memocampus Vault（*.sqlite3）", en: "Memocampus vault (*.sqlite3)" }
+    PickerFilterAll { ja: "すべてのファイル（*.*）", en: "All files (*.*)" }
 
     // The tooltip. `{state}` is the summary of all instances, or why nothing can run.
     Tooltip { ja: "Memocampus MCP: {state}", en: "Memocampus MCP: {state}" }
@@ -416,11 +583,12 @@ mod tests {
 
     /// The texts that are the same in both languages on purpose: a product name, an address, and
     /// the frames whose words are filled in from translated keys or from the user's own settings.
-    const SAME_IN_BOTH: [Key; 4] = [
+    const SAME_IN_BOTH: [Key; 5] = [
         Key::Title,
         Key::AddressRunning,
         Key::Tooltip,
         Key::InstanceLabel,
+        Key::DialogOk,
     ];
 
     #[test]

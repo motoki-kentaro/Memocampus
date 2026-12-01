@@ -14,7 +14,7 @@
 //! Its report says what happened to each side; only "both finished normally" is a clean quit. A panic
 //! of either side, a lost thread and a timeout are reported as what they are, never as done.
 
-use crate::controller::{Controller, ControllerState};
+use crate::controller::{Controller, ControllerState, SaveRequest};
 use crate::view::Action;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -24,9 +24,12 @@ use std::time::{Duration, Instant};
 /// operations are a registry value and a small file. Passing it is reported as not clean.
 pub const CONTROLLER_WAIT: Duration = Duration::from_secs(30);
 
-/// An operation for the operations thread: a click on one of the tray's own items.
+/// An operation for the operations thread: a click on one of the tray's own items, or a save asked
+/// for by the settings dialog (Issue #105, Slice 2C-4). A save is an operation like the others: it
+/// is done to its end before the next one, and the quit waits for it.
 pub enum Op {
     Act(Action),
+    Save(SaveRequest),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +56,7 @@ pub fn serve(
         for op in ops {
             match op {
                 Op::Act(action) => controller.perform(action),
+                Op::Save(request) => controller.save(request),
             }
             publish(controller.state());
         }

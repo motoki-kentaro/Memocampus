@@ -35,8 +35,10 @@ pub const PAGE_PADDING: i32 = 9;
 pub const LABEL_WIDTH: i32 = 150;
 /// The state column of the list of instances.
 pub const STATE_COLUMN: i32 = 96;
-pub const INITIAL_CLIENT: (i32, i32) = (780, 520);
-pub const MIN_CLIENT: (i32, i32) = (640, 460);
+/// Slice 2C-4: taller than Slice 2C-3's (780 x 520, 640 x 460) for the line of the draft's state
+/// above the buttons and the target's Browse button; wider for the editable values.
+pub const INITIAL_CLIENT: (i32, i32) = (820, 600);
+pub const MIN_CLIENT: (i32, i32) = (680, 530);
 
 /// The DPI to lay out for: `raw` when a monitor could report it, else `BASE_DPI`.
 pub fn sane_dpi(raw: u32) -> u32 {
@@ -104,15 +106,22 @@ impl Rect {
     }
 }
 
-/// The dialog's own controls: the list of instances with its label, the tab control, and the bottom
-/// line (the overall status, and Close at the bottom right).
+/// The dialog's own controls: the list of instances with its label and, under it, Add and the
+/// taking back of an added instance; the tab control; the line of the draft's state; and the bottom
+/// line (the overall status, then OK, Cancel and Apply at the bottom right, in Windows' order).
+/// `close` is Cancel: the button that closes the dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frame {
     pub list_label: Rect,
     pub list: Rect,
+    pub add: Rect,
+    pub discard: Rect,
     pub tab: Rect,
+    pub notice: Rect,
     pub status: Rect,
+    pub ok: Rect,
     pub close: Rect,
+    pub apply: Rect,
 }
 
 /// The height of a single-line read-only edit for a font whose line is `line_px` high.
@@ -149,40 +158,62 @@ pub fn centered(size: (i32, i32), area: Rect) -> Rect {
 
 /// The dialog's frame for a client area of `width` x `height` at `dpi`. A client area smaller than
 /// the minimum (a small work area, or while Windows resizes it) shrinks the controls, never to a
-/// negative size; Close keeps its size and stays inside the client area first of all (it closes
-/// the dialog, whatever else cannot be shown then).
+/// negative size; Cancel (`close`) keeps its size and stays inside the client area first of all (it
+/// closes the dialog, whatever else cannot be shown then).
 pub fn frame(width: i32, height: i32, dpi: u32, line_px: i32) -> Frame {
     let s = |logical| scale(logical, dpi);
     let (margin, gap) = (s(MARGIN), s(GAP));
-    let bar = s(BUTTON_HEIGHT).max(edit_height(line_px, dpi));
+    let (button_w, button_h) = (s(BUTTON_WIDTH), s(BUTTON_HEIGHT));
+    let bar = button_h.max(edit_height(line_px, dpi));
     let bottom = height - margin;
+    let button_y = (bottom - button_h).max(0);
+    let apply_x = width - margin - button_w;
+    let close_x = apply_x - gap - button_w;
+    let ok_x = close_x - gap - button_w;
     let close = Rect::new(
-        (width - margin - s(BUTTON_WIDTH)).max(0),
-        (bottom - s(BUTTON_HEIGHT)).max(0),
-        s(BUTTON_WIDTH),
-        s(BUTTON_HEIGHT),
+        close_x.min(width - button_w).max(0),
+        button_y,
+        button_w,
+        button_h,
     );
+    let apply = Rect::new(apply_x.max(0), button_y, button_w, button_h);
+    let ok = Rect::new(ok_x.max(0), button_y, button_w, button_h);
     let status_h = edit_height(line_px, dpi);
     let status = Rect::new(
         margin,
         bottom - bar + (bar - status_h) / 2,
-        close.x - gap - margin,
+        ok.x - gap - margin,
         status_h,
     );
-    let body_bottom = bottom - bar - gap;
+    let notice = Rect::new(
+        margin,
+        bottom - bar - gap - status_h,
+        width - 2 * margin,
+        status_h,
+    );
+    let body_bottom = notice.y - gap;
     let list_w = s(LIST_WIDTH).min((width - 2 * margin - gap) / 2);
     let label_h = line_px.max(1);
     let list_label = Rect::new(margin, margin, list_w, label_h);
     let list_top = margin + label_h + s(3);
-    let list = Rect::new(margin, list_top, list_w, body_bottom - list_top);
+    let half = ((list_w - gap) / 2).max(0);
+    let buttons_y = body_bottom - button_h;
+    let add = Rect::new(margin, buttons_y, half, button_h);
+    let discard = Rect::new(margin + half + gap, buttons_y, half, button_h);
+    let list = Rect::new(margin, list_top, list_w, buttons_y - gap - list_top);
     let tab_x = margin + list_w + gap;
     let tab = Rect::new(tab_x, margin, width - margin - tab_x, body_bottom - margin);
     Frame {
         list_label,
         list,
+        add,
+        discard,
         tab,
+        notice,
         status,
+        ok,
         close,
+        apply,
     }
 }
 
@@ -193,17 +224,23 @@ pub enum RowKind {
     Header,
     /// A label and one value.
     Single,
-    /// A label and two values: the saved one and the one in effect.
+    /// A label and two values: the draft's (or the saved one) and the one in effect.
     Dual,
+    /// `Dual`, with a push button under its first value (Slice 2C-4: the target's Browse).
+    DualButton,
+    /// `Dual`, each value `lines` lines high (Slice 2C-4: the Host names, one per line).
+    TallDual(u8),
     /// A text over the whole width, `lines` lines high.
     Note(u8),
 }
 
-/// Where one row's controls go: its label (or a note), and its values (`None` where it has none).
+/// Where one row's controls go: its label (or a note), its values (`None` where it has none), and
+/// its button (a `DualButton` row's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowRects {
     pub label: Rect,
     pub values: [Option<Rect>; 2],
+    pub button: Option<Rect>,
 }
 
 /// The rows of a page laid out top-down inside `display` (the tab control's page area). Each row
@@ -221,36 +258,61 @@ pub fn page(display: Rect, dpi: u32, line_px: i32, rows: &[RowKind]) -> Vec<RowR
     let edit_h = edit_height(line_px, dpi);
     let line = line_px.max(1);
     let mut y = display.y + pad;
+    let button_h = s(BUTTON_HEIGHT);
     let mut out = Vec::with_capacity(rows.len());
     for kind in rows {
-        let (label, values, height) = match *kind {
+        let dual = |h: i32| {
+            [
+                Some(Rect::new(value_x, y, half_w, h)),
+                Some(Rect::new(value_x + half_w + gap, y, half_w, h)),
+            ]
+        };
+        let beside = Rect::new(inner_x, y + (edit_h - line) / 2, label_w, line);
+        let (label, values, button, height) = match *kind {
             RowKind::Header => (
                 Rect::new(inner_x, y, label_w, line),
                 [
                     Some(Rect::new(value_x, y, half_w, line)),
                     Some(Rect::new(value_x + half_w + gap, y, half_w, line)),
                 ],
+                None,
                 line,
             ),
             RowKind::Single => (
-                Rect::new(inner_x, y + (edit_h - line) / 2, label_w, line),
+                beside,
                 [Some(Rect::new(value_x, y, value_w, edit_h)), None],
+                None,
                 edit_h,
             ),
-            RowKind::Dual => (
-                Rect::new(inner_x, y + (edit_h - line) / 2, label_w, line),
-                [
-                    Some(Rect::new(value_x, y, half_w, edit_h)),
-                    Some(Rect::new(value_x + half_w + gap, y, half_w, edit_h)),
-                ],
-                edit_h,
-            ),
+            RowKind::Dual => (beside, dual(edit_h), None, edit_h),
+            RowKind::DualButton => {
+                let button = Rect::new(
+                    value_x,
+                    y + edit_h + s(ROW_GAP),
+                    s(BUTTON_WIDTH).min(half_w),
+                    button_h,
+                );
+                (
+                    beside,
+                    dual(edit_h),
+                    Some(button),
+                    edit_h + s(ROW_GAP) + button_h,
+                )
+            }
+            RowKind::TallDual(lines) => {
+                let h = line * i32::from(lines.max(1)) + s(EDIT_PADDING);
+                (beside, dual(h), None, h)
+            }
             RowKind::Note(lines) => {
                 let h = line * i32::from(lines.max(1));
-                (Rect::new(inner_x, y, inner_w, h), [None, None], h)
+                (Rect::new(inner_x, y, inner_w, h), [None, None], None, h)
             }
         };
-        out.push(RowRects { label, values });
+        out.push(RowRects {
+            label,
+            values,
+            button,
+        });
         y += height + s(ROW_GAP);
     }
     out
@@ -261,7 +323,11 @@ pub fn page_height(dpi: u32, line_px: i32, rows: &[RowKind]) -> i32 {
     let laid = page(Rect::new(0, 0, 10_000, 10_000), dpi, line_px, rows);
     let bottom = laid
         .iter()
-        .flat_map(|row| std::iter::once(row.label).chain(row.values.iter().flatten().copied()))
+        .flat_map(|row| {
+            std::iter::once(row.label)
+                .chain(row.values.iter().flatten().copied())
+                .chain(row.button)
+        })
         .map(|rect| rect.bottom())
         .max()
         .unwrap_or(0);
@@ -295,22 +361,28 @@ mod tests {
         Rect::new(border, header, tab.w - 2 * border, tab.h - header - border)
     }
 
-    fn all(frame: &Frame) -> [Rect; 5] {
+    fn all(frame: &Frame) -> [Rect; 10] {
         [
             frame.list_label,
             frame.list,
+            frame.add,
+            frame.discard,
             frame.tab,
+            frame.notice,
             frame.status,
+            frame.ok,
             frame.close,
+            frame.apply,
         ]
     }
 
-    /// The longest page in rows (the dialog's own pages are checked in `dialog_model`).
+    /// The longest page in rows (the dialog's own pages are checked in `dialog_model`): General,
+    /// with the target's Browse button under its draft value (Slice 2C-4).
     const LONGEST: [RowKind; 10] = [
         RowKind::Header,
         RowKind::Dual,
         RowKind::Dual,
-        RowKind::Dual,
+        RowKind::DualButton,
         RowKind::Dual,
         RowKind::Single,
         RowKind::Single,
@@ -333,8 +405,8 @@ mod tests {
         for dpi in DPIS {
             assert_eq!(sane_dpi(dpi), dpi);
         }
-        assert_eq!(initial_client(192), (1560, 1040));
-        assert_eq!(min_client(144), (960, 690));
+        assert_eq!(initial_client(192), (1640, 1200));
+        assert_eq!(min_client(144), (1020, 795));
         assert_eq!(min_client(0), MIN_CLIENT);
     }
 
@@ -355,15 +427,32 @@ mod tests {
                         assert!(!a.overlaps(b), "{dpi} {w}x{h}: {a:?} {b:?}");
                     }
                 }
-                // Close at the bottom right, inside the margins.
-                let m = scale(MARGIN, dpi);
-                assert_eq!(f.close.right(), w - m);
-                assert_eq!(f.close.bottom(), h - m);
+                // OK, Cancel and Apply at the bottom right, in that order, inside the margins.
+                let (m, g) = (scale(MARGIN, dpi), scale(GAP, dpi));
+                assert_eq!(f.apply.right(), w - m);
+                assert_eq!(f.close.right(), f.apply.x - g);
+                assert_eq!(f.ok.right(), f.close.x - g);
+                for button in [f.ok, f.close, f.apply] {
+                    assert_eq!(button.bottom(), h - m);
+                    assert_eq!(
+                        (button.w, button.h),
+                        (scale(BUTTON_WIDTH, dpi), scale(BUTTON_HEIGHT, dpi))
+                    );
+                }
                 // The list keeps its width; the tab control takes what is left.
                 assert_eq!(f.list.w, scale(LIST_WIDTH, dpi));
                 assert_eq!(f.tab.right(), w - m);
-                // The status line gets the width Close leaves.
-                assert_eq!(f.status.right(), f.close.x - scale(GAP, dpi));
+                // The status line gets the width the buttons leave; the draft's line the whole
+                // width, above them and below the list and the pages.
+                assert_eq!(f.status.right(), f.ok.x - g);
+                assert_eq!((f.notice.x, f.notice.right()), (m, w - m));
+                assert!(f.notice.bottom() < f.status.y && f.notice.bottom() < f.ok.y);
+                assert!(f.tab.bottom() < f.notice.y && f.add.bottom() < f.notice.y);
+                // Add and the taking back under the list, side by side, as wide as it.
+                assert_eq!(f.add.x, f.list.x);
+                assert_eq!(f.discard.right(), f.list.right() - (f.list.w - g) % 2);
+                assert!(f.list.bottom() < f.add.y);
+                assert!(f.add.w >= scale(BUTTON_WIDTH, dpi), "{dpi}: {:?}", f.add);
             }
         }
     }
@@ -380,13 +469,43 @@ mod tests {
                 page_height(dpi, line(dpi), &LONGEST),
                 area.h
             );
-            for row in page(area, dpi, line(dpi), &LONGEST) {
+            let rows = page(area, dpi, line(dpi), &LONGEST);
+            for row in &rows {
                 assert!(area.contains(&row.label), "{dpi}: {row:?}");
                 for value in row.values.iter().flatten() {
                     assert!(area.contains(value), "{dpi}: {row:?}");
                     assert!(value.w >= scale(80, dpi), "{dpi}: a value stays usable");
                     assert!(!value.overlaps(&row.label), "{dpi}: {row:?}");
                 }
+                if let Some(button) = row.button {
+                    assert!(area.contains(&button), "{dpi}: {row:?}");
+                    assert_eq!(button.h, scale(BUTTON_HEIGHT, dpi));
+                    for value in row.values.iter().flatten() {
+                        assert!(!button.overlaps(value), "{dpi}: {row:?}");
+                    }
+                }
+            }
+            // The Browse button sits under the draft's value, and the next row under it.
+            let target = rows[3];
+            let button = target.button.expect("the target's Browse");
+            assert_eq!(button.x, target.values[0].unwrap().x);
+            assert!(button.y >= target.values[0].unwrap().bottom());
+            assert!(
+                rows[4].label.y > button.bottom() && rows[4].values[0].unwrap().y > button.bottom()
+            );
+            // A multi-line Host row fits the page too (Access, Slice 2C-4).
+            let access = [
+                RowKind::Header,
+                RowKind::TallDual(4),
+                RowKind::Single,
+                RowKind::Note(4),
+                RowKind::Single,
+                RowKind::Single,
+            ];
+            assert!(page_height(dpi, line(dpi), &access) <= area.h, "{dpi}");
+            let tall = page(area, dpi, line(dpi), &access)[1];
+            for value in tall.values.iter().flatten() {
+                assert_eq!(value.h, 4 * line(dpi) + scale(EDIT_PADDING, dpi));
             }
         }
     }
@@ -509,9 +628,14 @@ mod tests {
             min_track(window_of(min_client(96), 96), area),
             window_of(min_client(96), 96)
         );
-        // Close stays inside even a client area narrower than itself plus its margins.
+        // Close stays inside even a client area narrower than itself plus its margins, and inside
+        // one that holds it but not the other two buttons beside it.
         let f = frame(60, 20, 96, 16);
         assert!((f.close.x, f.close.y) == (0, 0));
+        for width in [88, 100, 150, 200] {
+            let f = frame(width, 300, 96, 16);
+            assert!(f.close.x >= 0 && f.close.right() <= width, "{width}: {f:?}");
+        }
     }
 
     /// Review round 1 (S2C3-05): a note of more lines still fits the minimum page at every DPI.

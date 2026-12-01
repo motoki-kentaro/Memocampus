@@ -124,6 +124,29 @@ struct Run {
     log: PathBuf,
     starts: PathBuf,
     _dir: Temp,
+    /// Held while a run that uses the desktop (a menu, the settings dialog, the file picker, the
+    /// foreground) exists: the last field, so it is released only after the process was ended and
+    /// its directory removed.
+    _desktop: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+/// Slice 2C-4, review round 1 (S2C4-09): the runs that use the desktop (they open a menu, the
+/// settings dialog or its file picker, or bring a window to the front) take turns, one at a time
+/// within this test binary: one run's window taking the foreground ends another's menu loop. The
+/// other runs, and every test without a tray, stay parallel. A test that fails or panics releases
+/// it with its `Run`; a poisoned lock is taken over (one failure never fails the next tests). Runs
+/// of other test binaries or other `cargo test` processes at the same time are not covered.
+static DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The self-test scenarios that use no menu, no dialog and no foreground.
+const OFF_DESKTOP: [&str; 3] = ["unresponsive", "close-while-busy", "session-end-while-busy"];
+
+fn uses_desktop(extra: &[&str]) -> bool {
+    let scenario = extra
+        .iter()
+        .position(|arg| *arg == "--selftest-scenario")
+        .and_then(|at| extra.get(at + 1));
+    extra.contains(&"--selftest") && !scenario.is_some_and(|name| OFF_DESKTOP.contains(name))
 }
 
 impl Run {
@@ -134,6 +157,11 @@ impl Run {
 
 /// Starts the tray in its default (UI) mode with a stand-in server in `mode`.
 fn tray(mode: &str, registry: &Isolated, extra: &[&str], app: Option<&Path>) -> Run {
+    let desktop = uses_desktop(extra).then(|| {
+        DESKTOP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
     let dir = Temp::new("run");
     let app_dir = app
         .map(Path::to_path_buf)
@@ -171,6 +199,7 @@ fn tray(mode: &str, registry: &Isolated, extra: &[&str], app: Option<&Path>) -> 
         log,
         starts,
         _dir: dir,
+        _desktop: desktop,
     }
 }
 
@@ -1052,7 +1081,9 @@ fn the_settings_dialog_shows_the_instances_read_only_and_follows_keyboard_resize
     assert!(log.contains("common_controls=true"), "{log}");
     // The GDI counts the self-test measured (shown with `--nocapture`).
     for line in log.lines().filter(|line| {
-        line.starts_with("selftest gdi_") || line.starts_with("selftest first_focus")
+        line.starts_with("selftest gdi_")
+            || line.starts_with("selftest first_focus")
+            || line.starts_with("selftest minimum")
     }) {
         eprintln!("{line}");
     }
@@ -1227,6 +1258,318 @@ fn the_open_dialog_shows_the_operations_thread_panicking_even_when_its_notice_is
         "{log}"
     );
     assert!(!log.contains("exit=lost"), "{log}");
+    assert!(log.contains("controller=panicked"), "{log}");
+}
+
+/// Slice 2C-4: the settings dialog edits a draft and saves it: kept apart from what is saved and
+/// what runs, validated by the file's own rules, saved atomically through the operations thread,
+/// refused when the file changed elsewhere, taken by the manager (a new instance not started, a
+/// new target stopped and held), one save at a time; the file picker puts a path in the draft only.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn the_settings_dialog_edits_a_draft_and_saves_it_through_the_operations_thread() {
+    let registry = Isolated::new("edit");
+    let apps = Temp::new("edit-app");
+    let app = app_with_two(&apps, true);
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "edit"],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 240);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    for step in [
+        "edit_dialog_opens_with_a_clean_draft",
+        "edit_typed_name_is_in_the_draft_and_marked_unsaved",
+        "edit_draft_is_kept_across_instances_and_pages",
+        "edit_runtime_updates_keep_the_typed_text_and_its_caret",
+        "edit_dpi_changes_keep_the_draft",
+        "edit_cancel_with_changes_warns_once_and_keeps_the_dialog",
+        "edit_cancel_again_discards_and_writes_nothing",
+        "edit_reopened_shows_the_saved_settings",
+        "edit_invalid_port_is_refused_kept_and_focused",
+        "edit_enter_saves_nothing",
+        "edit_apply_saves_and_the_draft_is_clean_against_the_new_file",
+        "edit_saved_port_reaches_the_manager_and_restarts_nothing",
+        "edit_cancel_after_apply_closes_at_once_and_keeps_what_was_saved",
+        "edit_add_puts_a_new_instance_in_the_draft_only",
+        "edit_an_added_instance_can_be_taken_back",
+        "edit_added_again_with_another_id",
+        "edit_saving_without_a_target_is_refused",
+        "edit_picker_cancelled_changes_nothing",
+        "edit_picker_chooses_a_file_into_the_draft_only",
+        "edit_added_instance_is_saved_and_reaches_the_manager_not_started",
+        "edit_a_change_made_elsewhere_is_a_conflict_and_the_draft_stays",
+        "edit_closed_after_the_conflict_writes_nothing",
+        "edit_reloaded_outside_the_dialog",
+        "edit_target_typed_stops_nothing_before_it_is_saved",
+        "edit_target_saved_stops_and_holds_the_instance",
+        "edit_check_box_is_in_the_draft",
+        "edit_a_save_runs_alone_and_the_dialog_waits_for_it",
+        "edit_cancel_and_escape_never_close_a_dialog_that_saves",
+        "edit_the_waiting_save_completes_once",
+        "edit_a_lost_save_request_is_found_by_the_watch_timer",
+        "edit_ok_saves_then_closes",
+        "edit_hosts_one_per_line_are_saved_as_a_list",
+        "edit_the_logon_start_is_never_changed_by_a_save",
+        "edit_shown_at_the_quit",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={step} ok")),
+            "{step}: {log}"
+        );
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    // Each save the dialog asked for was handed on once, and only while nothing else was saving:
+    // the three clicks made while one waited sent nothing more.
+    let sent = log.matches("save_sent ").count();
+    let done = log.matches("save_done ").count();
+    assert_eq!(sent, done, "{log}");
+    assert_eq!(sent, 8, "{log}");
+    assert!(log.contains("save_asked_found via=watch_timer"), "{log}");
+    assert!(log.contains("outcome=Conflict(Changed)"), "{log}");
+    assert!(log.contains("dialog_close reason=saved"), "{log}");
+    // The added instance was taken by the manager and never started; the target change held A.
+    assert!(log.contains("settings_change=Added("), "{log}");
+    assert!(
+        log.contains(&format!("settings_change=TargetHeld(\"{A}\")")),
+        "{log}"
+    );
+    assert!(
+        log.contains("quit_done supervisor=stopped controller=completed"),
+        "{log}"
+    );
+    assert!(log.contains("alive=0 peak=1"), "{log}");
+}
+
+/// Slice 2C-4: the tray's own quit, and the session's end, while the target's file picker (a
+/// nested Windows loop) is open: the quit goes on, the dialog and its picker go with it, nothing is
+/// written, and the tray ends in order within its bounds.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn a_quit_or_the_session_end_while_the_file_picker_is_open_ends_in_order() {
+    for scenario in ["edit-picker-quit", "edit-picker-session-end"] {
+        let registry = Isolated::new(scenario);
+        let apps = Temp::new(&format!("{scenario}-app"));
+        let app = app_with_two(&apps, true);
+        let before = fs::read(settings::path(&app)).unwrap();
+        let mut run = tray(
+            "serve",
+            &registry,
+            &["--selftest", "--selftest-scenario", scenario],
+            Some(&app),
+        );
+        require_icon(&run);
+        let status = exit_within(&mut run, 60);
+        let log = run.log();
+        assert_eq!(status.code(), Some(0), "{scenario}: {log}");
+        for step in [
+            "edit_dialog_opens",
+            "edit_picker_opens",
+            "edit_a_second_browse_while_the_picker_is_open_is_refused",
+            "edit_operations_refused_while_the_picker_is_open",
+            "edit_quit_goes_on_with_the_picker_open",
+        ] {
+            assert!(
+                log.contains(&format!("selftest step={step} ok")),
+                "{scenario} {step}: {log}"
+            );
+        }
+        // Review round 1 (P1): neither the dialog nor the tray's window was destroyed while the
+        // picker was open (seen at their WM_DESTROY).
+        assert!(
+            log.contains("destroyed_during_picker=0"),
+            "{scenario}: {log}"
+        );
+        assert!(!log.contains("FAIL"), "{scenario}: {log}");
+        assert!(log.contains("exit=done"), "{scenario}: {log}");
+        assert!(log.contains("alive=0 peak=1"), "{scenario}: {log}");
+        assert_eq!(
+            fs::read(settings::path(&app)).unwrap(),
+            before,
+            "{scenario}"
+        );
+        // The dialog is never destroyed under its picker: the picker is asked to close first, and
+        // the dialog goes once it returned (before the quit's last step, or, when that step comes
+        // first, with the tray's own window right after the picker returned).
+        assert!(!log.contains("dialog_destroyed_at_finish"), "{log}");
+        if scenario == "edit-picker-session-end" {
+            // The session's end does not pump window messages: its last step finds the picker
+            // still open, asks it to close, and leaves the dialog and the tray's window to go
+            // after it.
+            assert!(log.contains("session_end_done"), "{log}");
+            assert!(log.contains("finish_waits_for_the_file_picker"), "{log}");
+        }
+        assert!(server_pids(&run).len() >= 2, "{scenario}: {log}");
+    }
+}
+
+/// Slice 2C-4: the tray's own quit while a file picker is open that cannot be closed (as with a box
+/// of its own the person must answer first): the quit goes on, and its bound ends the tray as an
+/// incomplete quit (7) instead of waiting for the person. Nothing is written.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn a_file_picker_that_cannot_be_closed_never_holds_the_quit_beyond_its_bound() {
+    // (scenario, the bound in ms from the quit's beginning: a normal quit's picker wait, or the
+    // session's end's own `SESSION_END_WAIT`; review round 1, S2C4-07)
+    for (scenario, bound) in [
+        ("edit-picker-stuck", 5_000u128),
+        ("edit-picker-stuck-session-end", 2_500),
+    ] {
+        let registry = Isolated::new(scenario);
+        let apps = Temp::new(&format!("{scenario}-app"));
+        let app = app_with_two(&apps, true);
+        let before = fs::read(settings::path(&app)).unwrap();
+        let mut run = tray(
+            "serve",
+            &registry,
+            &["--selftest", "--selftest-scenario", scenario],
+            Some(&app),
+        );
+        require_icon(&run);
+        let status = exit_within(&mut run, 60);
+        let log = run.log();
+        assert_eq!(status.code(), Some(7), "{scenario}: {log}");
+        for step in [
+            "edit_dialog_opens",
+            "edit_picker_opens",
+            "edit_a_second_browse_while_the_picker_is_open_is_refused",
+            "edit_operations_refused_while_the_picker_is_open",
+            "edit_quit_goes_on_with_a_picker_that_cannot_close",
+        ] {
+            assert!(
+                log.contains(&format!("selftest step={step} ok")),
+                "{scenario} {step}: {log}"
+            );
+        }
+        assert!(!log.contains("FAIL"), "{scenario}: {log}");
+        assert!(log.contains("finish_waits_for_the_file_picker"), "{log}");
+        let since = log
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("quit_incomplete reason=file_picker_open since_quit_ms=")
+            })
+            .and_then(|ms| ms.trim().parse::<u128>().ok())
+            .unwrap_or_else(|| panic!("{scenario}: {log}"));
+        // Within the bound, give or take the 250 ms tick and a busy machine; never a new 5 s on
+        // top of the session's 2.5 s.
+        eprintln!("{scenario}: ended {since} ms after the quit began (bound {bound} ms)");
+        assert!(since <= bound + 900, "{scenario}: {since} ms: {log}");
+        assert!(!log.contains("dialog_destroyed_at_finish"), "{log}");
+        assert!(
+            log.contains("destroyed_during_picker=0"),
+            "{scenario}: {log}"
+        );
+        assert_eq!(fs::read(settings::path(&app)).unwrap(), before);
+    }
+}
+
+/// Review round 1 (S2C4-04, path B): a save is written and its result is not known, the operations
+/// thread alive. The controller says the file is not known; the manager starts nothing on what it
+/// had (a restart, a crash's restart, a start, Start All), while what runs keeps running on its old
+/// target; the dialog keeps the draft and saves nothing; a reload ends it, holding the new target.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn a_save_whose_result_is_not_known_fails_closed_until_a_reload() {
+    let registry = Isolated::new("edit-save-unknown");
+    let apps = Temp::new("edit-save-unknown-app");
+    let app = app_with_two(&apps, true);
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "edit-save-unknown"],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 120);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    for step in [
+        "edit_b_stopped_before",
+        "edit_dialog_opens",
+        "edit_save_written_but_not_known_with_the_thread_alive",
+        "edit_path_b_fails_closed",
+        "edit_nothing_starts_while_the_save_is_not_known",
+        "edit_a_reload_ends_it_and_the_saved_target_is_held",
+        "edit_saving_works_again_after_the_reload",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={step} ok")),
+            "{step}: {log}"
+        );
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    assert!(
+        log.contains("settings_error=settings_save_unknown"),
+        "{log}"
+    );
+    assert!(log.contains("refused=SettingsUnusable"), "{log}");
+    assert!(
+        log.contains(&format!("settings_change=TargetHeld(\"{A}\")")),
+        "{log}"
+    );
+}
+
+/// Slice 2C-4: the operations thread ends after it wrote a save and before it reported it: the
+/// dialog says the result is not known (never "not saved", never "saved"), keeps the draft, and can
+/// save nothing more. The quit is incomplete (7), as for any panic of the thread.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn a_save_whose_result_is_lost_with_the_operations_thread_is_not_known() {
+    let registry = Isolated::new("edit-save-panic");
+    let apps = Temp::new("edit-save-panic-app");
+    let app = app_with_two(&apps, true);
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "edit-save-panic"],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 90);
+    let log = run.log();
+    assert_eq!(status.code(), Some(7), "{log}");
+    for step in [
+        "edit_dialog_opens",
+        "edit_description_typed",
+        "edit_save_whose_result_is_lost_is_said_to_be_not_known",
+        "edit_nothing_can_be_saved_once_the_thread_ended",
+        "edit_path_a_fails_closed",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={step} ok")),
+            "{step}: {log}"
+        );
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    assert!(
+        log.contains("outcome=Unknown reason=controller_ended"),
+        "{log}"
+    );
+    // Review round 1 (S2C4-04, path A): nothing starts on the settings the manager had.
+    assert!(
+        log.contains("settings_error=settings_save_unknown reason=save_result_lost"),
+        "{log}"
+    );
+    assert!(log.contains("refused=SettingsUnusable"), "{log}");
     assert!(log.contains("controller=panicked"), "{log}");
 }
 

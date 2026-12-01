@@ -1510,6 +1510,134 @@ fn moved(mut settings: Settings, at: usize, target: &str) -> Settings {
     settings
 }
 
+/// Slice 2C-4, review round 2 (R2-F1): A runs on target A; another program moves A's target to B
+/// in the file; the dialog's save is then answered after its thread's end was seen (the UI took it
+/// as not known and made the manager start nothing). Each late result is handed to the manager the
+/// way `Ui::on_controller` hands it (`take_reading`): a save that took is a new reading (applied,
+/// the moved target held); every other result keeps the restriction (A's old target is never
+/// started, B's is never taken), however often it comes.
+#[test]
+fn a_late_save_result_never_lifts_the_restriction_except_as_a_new_valid_reading() {
+    use crate::controller::SAVE_UNKNOWN;
+    use crate::settings::{Conflict, Refusal as RuleRefusal, SettingsError};
+    let refused = || {
+        SaveOutcome::Refused(RuleRefusal {
+            instance: Some(0),
+            error: SettingsError::Invalid("name"),
+        })
+    };
+    let lasting = [
+        SaveOutcome::Failed,
+        refused(),
+        SaveOutcome::Conflict(Conflict::Changed),
+        SaveOutcome::Conflict(Conflict::Removed),
+        SaveOutcome::Conflict(Conflict::Created),
+        SaveOutcome::Conflict(Conflict::Unreadable),
+        SaveOutcome::Conflict(Conflict::Unusable("settings_invalid_json".into())),
+        SaveOutcome::Unknown,
+    ];
+    for outcome in lasting {
+        let mut rig = rig();
+        rig.manager.apply(&two());
+        rig.manager.start(A).unwrap();
+        rig.until("A running", |m| is(m, A, ServerState::Running));
+        let pid = status_of(&rig.manager, A).snapshot.pid;
+        // The UI's own step when the thread's end comes first (path A).
+        rig.manager.load_failed(SAVE_UNKNOWN);
+        // The late result, twice (a repeated delivery); not a new reading of the file.
+        for _ in 0..2 {
+            let changes = rig.manager.take_reading(None, Some(&outcome));
+            assert!(changes.is_empty(), "{outcome:?}");
+            assert_eq!(
+                rig.manager.settings_error().as_deref(),
+                Some(SAVE_UNKNOWN),
+                "{outcome:?}"
+            );
+            assert!(!late_result_lifts(&outcome), "{outcome:?}");
+        }
+        // Nothing starts on what the manager had: not B, not A again, not by Start All.
+        assert_eq!(
+            rig.manager.start(B),
+            Err(Refusal::SettingsUnusable),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            rig.manager.restart(A),
+            Err(Refusal::SettingsUnusable),
+            "{outcome:?}"
+        );
+        assert!(rig.manager.start_all().is_empty(), "{outcome:?}");
+        // What runs keeps running on its old target; the other program's target B is not taken.
+        let a = status_of(&rig.manager, A);
+        assert_eq!(a.snapshot.pid, pid, "{outcome:?}");
+        assert_eq!(a.saved.vault_path, two().instances[0].vault_path);
+        assert_eq!(a.hold, None, "{outcome:?}");
+        // Stopped (always allowed), A cannot be started again on the old settings. (A crash's
+        // restart and a prepared start are refused the same way under `load_failed`:
+        // `a_crash_while_the_file_is_unusable_is_not_restarted_on_old_values` and the epoch tests.)
+        let _ = rig.manager.stop(A);
+        rig.until("A stopped", |m| !is(m, A, ServerState::Running));
+        assert_eq!(
+            rig.manager.start(A),
+            Err(Refusal::SettingsUnusable),
+            "{outcome:?}"
+        );
+        // Recovered only by a valid reading (the tray's restart reads the file; here, a reload):
+        // the moved target is then held, and nothing starts by itself.
+        let theirs = moved(two(), 0, r"C:\Vaults\B-target.sqlite3");
+        rig.manager.take_reading(Some((None, Some(&theirs))), None);
+        assert_eq!(rig.manager.settings_error(), None);
+        assert_eq!(status_of(&rig.manager, A).hold, Some(Hold::TargetChanged));
+        assert_eq!(
+            rig.manager.start(A),
+            Err(Refusal::Held(Hold::TargetChanged))
+        );
+        rig.settle(100);
+        assert!(
+            !is(&rig.manager, B, ServerState::Running),
+            "nothing starts by itself"
+        );
+    }
+    // A save that took (the dialog's own, target B): a new valid reading, applied as one.
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    rig.manager.load_failed(SAVE_UNKNOWN);
+    let saved = moved(two(), 0, r"C:\Vaults\B-target.sqlite3");
+    assert!(!late_result_lifts(&SaveOutcome::Saved));
+    let changes = rig
+        .manager
+        .take_reading(Some((None, Some(&saved))), Some(&SaveOutcome::Saved));
+    assert!(
+        changes.contains(&Change::TargetHeld(A.into())),
+        "{changes:?}"
+    );
+    assert_eq!(rig.manager.settings_error(), None);
+    rig.until("A stopped and held", |m| !is(m, A, ServerState::Running));
+    assert_eq!(
+        rig.manager.start(A),
+        Err(Refusal::Held(Hold::TargetChanged))
+    );
+    rig.settle(100);
+    assert!(
+        !is(&rig.manager, B, ServerState::Running),
+        "nothing starts by itself"
+    );
+    // The same result again (not a new reading): nothing more changes.
+    assert!(rig
+        .manager
+        .take_reading(None, Some(&SaveOutcome::Saved))
+        .is_empty());
+    // A new reading of a file whose save's result is not known (path B): restricted again.
+    rig.manager.take_reading(
+        Some((Some(SAVE_UNKNOWN), Some(&saved))),
+        Some(&SaveOutcome::Unknown),
+    );
+    assert_eq!(rig.manager.settings_error().as_deref(), Some(SAVE_UNKNOWN));
+    assert_eq!(rig.manager.start(B), Err(Refusal::SettingsUnusable));
+}
+
 fn never_on(rig: &Rig, id: &str, word: &str) -> bool {
     rig.launches_of(id)
         .iter()

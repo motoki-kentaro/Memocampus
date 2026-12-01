@@ -377,6 +377,10 @@ pub fn summary_text(lang: Lang, instances: &[Status]) -> String {
 pub fn settings_file_line(lang: Lang, note: &SettingsNote) -> String {
     match note {
         SettingsNote::InForce => t(lang, Key::SettingsInForce),
+        // Slice 2C-4, review round 1 (S2C4-04): a save whose result is not known.
+        SettingsNote::Invalid { code, .. } if code == crate::controller::SAVE_UNKNOWN => {
+            t(lang, Key::SettingsSaveUnknown)
+        }
         SettingsNote::Invalid { code, .. } if code == "settings_v1_needs_update" => {
             t(lang, Key::SettingsLegacy)
         }

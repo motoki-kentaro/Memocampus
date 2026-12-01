@@ -101,11 +101,13 @@
 //! through a shell.
 
 use crate::autostart::WinRegistry;
+use crate::controller::SaveRequest;
 use crate::controller::{Controller, ControllerState, Opener};
 use crate::dialog::{
-    self, EVENT_CLOSE, EVENT_CREATED, EVENT_CREATE_FAILED, EVENT_DESTROYED, WM_DIALOG_EVENT,
+    self, EVENT_CLOSE, EVENT_CREATED, EVENT_CREATE_FAILED, EVENT_DESTROYED, EVENT_SAVE,
+    WM_DIALOG_EVENT,
 };
-use crate::dialog_model::{self, ControllerHealth, DialogSnapshot};
+use crate::dialog_model::{self, ControllerHealth, DialogSnapshot, EditSource, SaveView};
 use crate::fault::{self, Fault};
 use crate::i18n::{t, Key, Lang};
 use crate::manager::{finish_all, Incarnation, InstanceManager, Spawner, Status};
@@ -206,6 +208,15 @@ const QUIT_NUDGES: u32 = 40;
 /// (its hops lost), it settles it (`uiflow::MenuCloseWatch`).
 const MENU_WATCH_TIMER: usize = 5;
 const MENU_WATCH_INTERVAL_MS: u32 = 500;
+/// Slice 2C-4: the quit's last step found the dialog's file picker open and asked it to close; if
+/// it has not returned within this bound, the process ends as an incomplete quit.
+const PICKER_WAIT_TIMER: usize = 6;
+/// The tick of that wait (its Cancel asked again), and the wait of a normal quit, counted from the
+/// quit's beginning (side by side with the supervisors' `SUPERVISORS_WAIT` and the operations
+/// thread's `CONTROLLER_WAIT`, so never beyond them). The session's end waits within its own
+/// `SESSION_END_WAIT` instead.
+const PICKER_RETRY_MS: u32 = 250;
+const PICKER_WAIT: Duration = Duration::from_secs(5);
 /// The latest loop's end: its notice could not be posted; its watch timer could not be set. Both
 /// together: nothing can confirm that end, and a dialog request waiting for it is dropped.
 static MENU_HOP_FAILED: AtomicBool = AtomicBool::new(false);
@@ -378,6 +389,20 @@ pub enum Scenario {
     ControllerEnd,
     /// It panics while the dialog is shown, and its end notice is lost (S2C3-04).
     ControllerPanic,
+    /// The settings dialog's editing and saving (Slice 2C-4).
+    Edit,
+    /// The tray's own quit while the target's file picker is open (Slice 2C-4).
+    EditPickerQuit,
+    /// The session's end while the target's file picker is open (Slice 2C-4).
+    EditPickerSessionEnd,
+    /// The operations thread ends after writing a save and before reporting it (Slice 2C-4).
+    EditSavePanic,
+    /// The tray's own quit while a file picker is open that cannot be closed (Slice 2C-4).
+    EditPickerStuck,
+    /// The session's end while a file picker is open that cannot be closed (review round 1).
+    EditPickerStuckSessionEnd,
+    /// A save written whose result is not known, its thread alive (review round 1, S2C4-04).
+    EditSaveUnknown,
 }
 
 impl Scenario {
@@ -393,6 +418,13 @@ impl Scenario {
             "gui" => Some(Self::Gui),
             "controller-end" => Some(Self::ControllerEnd),
             "controller-panic" => Some(Self::ControllerPanic),
+            "edit" => Some(Self::Edit),
+            "edit-picker-quit" => Some(Self::EditPickerQuit),
+            "edit-picker-session-end" => Some(Self::EditPickerSessionEnd),
+            "edit-save-panic" => Some(Self::EditSavePanic),
+            "edit-picker-stuck" => Some(Self::EditPickerStuck),
+            "edit-picker-stuck-session-end" => Some(Self::EditPickerStuckSessionEnd),
+            "edit-save-unknown" => Some(Self::EditSaveUnknown),
             _ => None,
         }
     }
@@ -623,6 +655,15 @@ struct Ui {
     /// The session's end was handled (once only, R2-F3).
     session_ended: bool,
     quit_report: Option<QuitReport>,
+    /// The quit waits for the dialog's file picker until then (an absolute time, review round 1).
+    picker_deadline: Option<Instant>,
+    /// When the quit began (for the log of an incomplete one).
+    quit_began: Option<Instant>,
+    /// The settings dialog's save handed to the operations thread, waiting for its result (Slice
+    /// 2C-4): one at a time.
+    saving: Option<InFlight>,
+    /// The last save's result, for the dialog of its generation only.
+    saved: Option<SaveDone>,
     controller: Option<ControllerState>,
     /// The settings revision last handed to the manager (0: none yet; the controller's start at 1).
     seen_revision: u64,
@@ -633,6 +674,22 @@ struct Ui {
     log: Option<PathBuf>,
     probes: Arc<Probes>,
     last_view: Option<View>,
+}
+
+/// A save of the settings dialog handed to the operations thread (Slice 2C-4): the dialog's
+/// generation, the request's id, and whether the dialog closes once it took (OK).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InFlight {
+    generation: u64,
+    id: u64,
+    close_after: bool,
+}
+
+/// What became of a save, for the dialog of `generation` (and no other).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SaveDone {
+    generation: u64,
+    view: SaveView,
 }
 
 thread_local! {
@@ -891,7 +948,15 @@ impl Ui {
     /// to their own bound). Always an incomplete quit.
     fn abandon(&mut self, report: QuitReport, why: &str) {
         self.log(&format!("quit_done {}", report.describe()));
-        self.log(&format!("quit_incomplete reason={why}"));
+        self.log(&format!(
+            "quit_incomplete reason={why} since_quit_ms={}",
+            self.quit_began
+                .map_or(0, |began| began.elapsed().as_millis())
+        ));
+        self.log(&format!(
+            "destroyed_during_picker={}",
+            dialog::destroyed_during_picker()
+        ));
         self.log("exit=incomplete");
         self.wake.gate().close();
         std::process::exit(EXIT_QUIT_INCOMPLETE);
@@ -929,23 +994,43 @@ impl Ui {
             }
             return;
         }
-        if step.apply && !self.quitting {
+        // Handed to the manager in one way (`InstanceManager::take_reading`): a new reading, and
+        // the result of a save this UI had taken as not known (review round 2, R2-F1: such a result
+        // never lifts the restriction by itself).
+        let new_reading = step.apply && !self.quitting;
+        if new_reading {
             self.seen_revision = state.revision;
-            match (&state.settings_invalid, &state.settings) {
-                (Some(code), _) => {
-                    self.manager.load_failed(code);
-                    self.log(&format!("settings_error={code}"));
-                }
-                (None, Some(settings)) => {
-                    for change in self.manager.apply(settings) {
-                        self.log(&format!("settings_change={change:?}"));
-                    }
-                }
-                (None, None) => {}
+            if let Some(code) = &state.settings_invalid {
+                self.log(&format!("settings_error={code}"));
             }
         }
+        let late = state
+            .save
+            .as_ref()
+            .filter(|report| !self.quitting && self.late_unknown(report.id).is_some())
+            .map(|report| report.outcome.clone());
+        let reading =
+            new_reading.then_some((state.settings_invalid.as_deref(), state.settings.as_ref()));
+        for change in self.manager.take_reading(reading, late.as_ref()) {
+            self.log(&format!("settings_change={change:?}"));
+        }
+        if let Some(outcome) = &late {
+            self.log(&format!(
+                "save_late_result outcome={outcome:?} restriction={}",
+                match self.manager.settings_error() {
+                    Some(code) => code,
+                    None => "none".into(),
+                }
+            ));
+        }
+        // Taken by the manager (or not, while quitting) before the dialog hears of the result.
+        let applied = step.apply && !self.quitting;
+        let report = state.save.clone();
         *self.probes.controller.lock().expect("controller") = Some(state.clone());
         self.controller = Some(state);
+        if let Some(report) = report {
+            self.settle_save(&report, applied);
+        }
         if !self.started_automatically && !self.quit_asked() {
             self.started_automatically = true;
             let started = self.manager.autostart();
@@ -1061,6 +1146,33 @@ impl Ui {
         // was disconnected, so it is let go. The quit is handed `controller_ended` as it is; were
         // the receiver kept, a reading after the quit took that would log an end "lost".
         self.controller_done = None;
+        // A save it had and never reported (Slice 2C-4): whether it was written is not known (the
+        // thread may have ended after the write and before its report). Never said to be "not
+        // saved", never taken as saved.
+        if let Some(flight) = self.saving.take() {
+            self.log(&format!(
+                "save_done id={} generation={} outcome=Unknown reason=controller_ended",
+                flight.id, flight.generation
+            ));
+            // Review round 1 (S2C4-04, path A): the file may hold the new settings (a new target
+            // too) while the manager has the old ones: nothing starts on them any more (as for a
+            // file that cannot be used). What runs keeps running; it is said so.
+            if !self.quitting {
+                self.manager.load_failed(crate::controller::SAVE_UNKNOWN);
+                self.log(&format!(
+                    "settings_error={} reason=save_result_lost",
+                    crate::controller::SAVE_UNKNOWN
+                ));
+            }
+            self.saved = Some(SaveDone {
+                generation: flight.generation,
+                view: SaveView::Done {
+                    id: flight.id,
+                    outcome: crate::settings::SaveOutcome::Unknown,
+                    applied: false,
+                },
+            });
+        }
         self.log(&format!(
             "operations_thread_ended early=true exit={} sent={} done={}",
             match ended {
@@ -1147,7 +1259,7 @@ impl Ui {
             // WM_INITDIALOG (Slice 2C-3).
             // An end of the operations thread not yet seen is seen now (read, not lost).
             self.take_controller_end();
-            let snapshot = self.dialog_snapshot(self.manager.statuses());
+            let snapshot = self.dialog_snapshot(self.manager.statuses(), generation);
             dialog::offer(generation, snapshot);
         }
         self.store_dialog_probe();
@@ -1175,6 +1287,18 @@ impl Ui {
                     self.log(&format!("dialog_create_failed generation={generation}"));
                 }
             }
+            EVENT_SAVE => self.take_dialog_save(generation),
+            EVENT_CLOSE
+                if self
+                    .saving
+                    .is_some_and(|flight| flight.generation == generation) =>
+            {
+                // A save of it runs (Slice 2C-4): never closed by the person meanwhile (the
+                // dialog refuses it itself as well); the quit and the session's end still close it.
+                self.log(&format!(
+                    "dialog_close refused=saving generation={generation}"
+                ));
+            }
             EVENT_CLOSE => {
                 if self.dialog.close_asked(generation) {
                     // OK, Cancel, Esc and the close button alike: closed, nothing saved.
@@ -1194,6 +1318,126 @@ impl Ui {
             _ => {}
         }
         self.refresh();
+    }
+
+    /// The settings dialog of `generation` asks for a save (Slice 2C-4; its notice, or the watch
+    /// timer that found it waiting). Handed to the operations thread, as an operation like any
+    /// other, only for the dialog shown now, with no other save running, while the operations
+    /// thread runs and no quit was asked; otherwise nothing is written and the dialog is told so.
+    fn take_dialog_save(&mut self, generation: u64) {
+        let Some(ask) = dialog::take_save(generation) else {
+            return; // taken already (its notice and the watch timer both looked), or another's
+        };
+        let refusal = if self.dialog.phase() != (DialogPhase::Open { generation }) {
+            Some("dialog_not_open")
+        } else if self.saving.is_some() {
+            Some("save_running")
+        } else if self.quit_asked() {
+            Some("quitting")
+        } else if self.controller_ended.is_some() || self.ops.is_none() {
+            Some("controller_ended")
+        } else {
+            None
+        };
+        let sent = refusal.is_none()
+            && self.ops.as_ref().is_some_and(|ops| {
+                ops.send(Op::Save(SaveRequest {
+                    id: ask.id,
+                    basis: ask.basis,
+                    next: ask.next,
+                }))
+                .is_ok()
+            });
+        if sent {
+            self.ops_sent += 1;
+            self.saving = Some(InFlight {
+                generation,
+                id: ask.id,
+                close_after: ask.close_after,
+            });
+            self.log(&format!(
+                "save_sent id={} generation={generation} close_after={}",
+                ask.id, ask.close_after
+            ));
+        } else {
+            self.saved = Some(SaveDone {
+                generation,
+                view: SaveView::NotSent(ask.id),
+            });
+            self.log(&format!(
+                "save_not_sent id={} generation={generation} reason={}",
+                ask.id,
+                refusal.unwrap_or("queue_closed")
+            ));
+        }
+        self.refresh();
+    }
+
+    /// The result of the save in flight arrived with the operations thread's state (`report`),
+    /// after that state was taken (a save that took is a new reading, handed to the manager like a
+    /// reload: `applied`). The result goes to the dialog of the save's generation only; a dialog
+    /// that asked to close once it took (OK) is closed now. The manager has the saved settings
+    /// whatever became of the dialog.
+    /// The save `id`, if this UI took its result as not known because the operations thread's end
+    /// was read (from `done`) before its report, which the thread sent first, was taken from the
+    /// channel. Its real result may then still come (once: it is replaced by it).
+    fn late_unknown(&self, id: u64) -> Option<InFlight> {
+        match &self.saved {
+            Some(SaveDone {
+                generation,
+                view:
+                    SaveView::Done {
+                        id: unknown,
+                        outcome: crate::settings::SaveOutcome::Unknown,
+                        ..
+                    },
+            }) if *unknown == id && self.saving.is_none() && self.controller_ended.is_some() => {
+                Some(InFlight {
+                    generation: *generation,
+                    id,
+                    close_after: false,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn settle_save(&mut self, report: &crate::controller::SaveReport, applied: bool) {
+        let Some(flight) = self
+            .saving
+            .filter(|flight| flight.id == report.id)
+            .or_else(|| self.late_unknown(report.id))
+        else {
+            return;
+        };
+        self.saving = None;
+        let took = report.outcome == crate::settings::SaveOutcome::Saved;
+        self.log(&format!(
+            "save_done id={} generation={} outcome={:?} applied={applied}",
+            report.id, flight.generation, report.outcome
+        ));
+        self.saved = Some(SaveDone {
+            generation: flight.generation,
+            view: SaveView::Done {
+                id: report.id,
+                outcome: report.outcome.clone(),
+                applied,
+            },
+        });
+        if took
+            && flight.close_after
+            && self.dialog.phase()
+                == (DialogPhase::Open {
+                    generation: flight.generation,
+                })
+            && self.dialog.close_asked(flight.generation)
+        {
+            self.log(&format!(
+                "dialog_close reason=saved generation={}",
+                flight.generation
+            ));
+            self.destroy_dialog(flight.generation);
+        }
     }
 
     /// Asks for the dialog of `generation` to be destroyed: posted, so that its procedure runs
@@ -1291,8 +1535,12 @@ impl Ui {
     /// runs. A `SetTimer` that fails is tried again at the next change (the quit does not depend on
     /// it: the quit thread wakes the window again by itself).
     fn update_watch(&mut self) {
-        let wanted =
-            self.tray.is_some() && (self.dialog.phase() != DialogPhase::Closed || self.quitting);
+        // A save in flight is watched too (review round 1, S2C4-11): its result is drained and its
+        // thread's end found even if the dialog went meanwhile.
+        let wanted = self.tray.is_some()
+            && (self.dialog.phase() != DialogPhase::Closed
+                || self.quitting
+                || self.saving.is_some());
         if wanted == self.watch_armed {
             return;
         }
@@ -1331,6 +1579,13 @@ impl Ui {
         if self.controller_end_seen() {
             self.log("operations_thread_end_seen via=watch_timer");
             self.refresh();
+        }
+        // A save the dialog asked for whose notice was lost (Slice 2C-4): taken here.
+        if let Some(generation) = dialog::save_waiting() {
+            self.log(&format!(
+                "save_asked_found via=watch_timer generation={generation}"
+            ));
+            self.take_dialog_save(generation);
         }
         self.try_open_dialog();
         self.update_watch();
@@ -1421,13 +1676,54 @@ impl Ui {
     /// What the settings dialog shows, made from `statuses` (one reading of the manager, the one
     /// the menu is drawn from in the same refresh, review round 1), the settings file's state, and
     /// whether the operations thread still reads it. No secret is in it (`dialog_model`).
-    fn dialog_snapshot(&self, statuses: Vec<Status>) -> DialogSnapshot {
-        dialog_model::snapshot(
+    fn dialog_snapshot(&self, statuses: Vec<Status>, generation: u64) -> DialogSnapshot {
+        let mut snapshot = dialog_model::snapshot(
             statuses,
             self.settings_note(),
             self.controller_health(),
             self.manager.has_loaded(),
-        )
+        );
+        snapshot.edit = self.edit_source(generation);
+        snapshot
+    }
+
+    /// What the dialog of `generation` may edit and save (Slice 2C-4): the operations thread's
+    /// last valid reading and whether there was a file then (the basis of a draft); whether a
+    /// save may be asked for; and this generation's save, if any (another generation's never).
+    fn edit_source(&self, generation: u64) -> EditSource {
+        let controller = self.controller.as_ref();
+        let basis = controller.and_then(|state| {
+            state.settings.as_ref().map(|settings| {
+                if state.present {
+                    crate::settings::Disk::Present(settings.clone())
+                } else {
+                    crate::settings::Disk::Missing
+                }
+            })
+        });
+        let file_usable = controller.is_some_and(|state| state.settings_invalid.is_none())
+            && self.manager.settings_error().is_none();
+        let save_unknown =
+            self.manager.settings_error().as_deref() == Some(crate::controller::SAVE_UNKNOWN);
+        let writable = dialog_model::writable(
+            self.quit_asked(),
+            self.controller_health(),
+            save_unknown,
+            file_usable,
+            basis.as_ref(),
+        );
+        let save = dialog_model::view_for(
+            generation,
+            self.saving.map(|flight| (flight.generation, flight.id)),
+            self.saved
+                .as_ref()
+                .map(|done| (done.generation, &done.view)),
+        );
+        EditSource {
+            basis,
+            writable,
+            save,
+        }
     }
 
     /// Whether the operations thread is seen to have ended now (and was not before): read without
@@ -1445,7 +1741,7 @@ impl Ui {
     fn offer_dialog(&mut self, statuses: Vec<Status>) {
         match self.dialog.phase() {
             DialogPhase::Open { generation } => {
-                let snapshot = self.dialog_snapshot(statuses);
+                let snapshot = self.dialog_snapshot(statuses, generation);
                 if dialog::offer(generation, snapshot).is_none() {
                     return; // what it shows already
                 }
@@ -1678,6 +1974,7 @@ impl Ui {
             return;
         }
         self.quitting = true;
+        self.quit_began = Some(Instant::now());
         self.probes.quitting.store(true, Ordering::SeqCst);
         // From here no click or script is delivered to this thread any more (the sender refuses).
         self.wake.gate().quitting();
@@ -1694,6 +1991,11 @@ impl Ui {
                 self.destroy_dialog(generation);
             }
         }
+        // Nothing is offered to the dialog any more: no file picker is opened from now on, and the
+        // result of an open one is not used; an open one is asked to close from now on, bounded
+        // (Slice 2C-4, review round 1).
+        dialog::withdraw();
+        self.watch_picker(Instant::now() + PICKER_WAIT);
         if menu_open() {
             // A menu left open would offer what no longer applies.
             // SAFETY: closes the menu shown by this thread, if any.
@@ -1830,8 +2132,62 @@ impl Ui {
             }
         }
         self.tray = None; // removes the icon
-                          // SAFETY: our own window, destroyed on our own thread.
+                          // Slice 2C-4: the dialog's file picker is open (its modal loop runs this thread, below this
+                          // handler): neither the dialog nor this window (its owner) is destroyed under it. The
+                          // picker is asked to close; once it returned, the dialog and this window go (`dialog`),
+                          // and this window's WM_DESTROY ends the message loop as ever.
+        if dialog::destroy_owner_after_picker(self.hwnd) {
+            self.log("finish_waits_for_the_file_picker");
+            // Bounded by the deadline set when the quit (or the session's end) began, never a new
+            // one (review round 1, S2C4-07): a picker that cannot be closed (a box of its own the
+            // person must answer, ...) never holds the tray; it ends as an incomplete quit.
+            let deadline = *self.picker_deadline.get_or_insert_with(Instant::now);
+            if Instant::now() >= deadline {
+                self.abandon(report, "file_picker_open");
+            } else if !self.start_timer(PICKER_WAIT_TIMER, PICKER_RETRY_MS) {
+                self.abandon(report, "file_picker_timer_failed");
+            }
+            return;
+        }
+        // SAFETY: our own window, destroyed on our own thread.
         unsafe { DestroyWindow(self.hwnd) };
+    }
+
+    /// The quit (or the session's end) began while the dialog's file picker is open (review round
+    /// 1, S2C4-07 and -10b): its closing is asked for from now on, side by side with the
+    /// supervisors' and the operations thread's ends, until `deadline` (an absolute time: a later
+    /// call only ever brings it nearer). The picker's window may not exist yet: its Cancel is asked
+    /// again on every tick.
+    fn watch_picker(&mut self, deadline: Instant) {
+        if !dialog::picker_open() {
+            return;
+        }
+        let deadline = self
+            .picker_deadline
+            .map_or(deadline, |earlier| earlier.min(deadline));
+        self.picker_deadline = Some(deadline);
+        if !self.start_timer(PICKER_WAIT_TIMER, PICKER_RETRY_MS) {
+            self.log("picker_timer_failed");
+        }
+    }
+
+    /// The picker watch's tick: nothing more once the picker returned; else its Cancel is asked
+    /// again, and past the deadline a quit whose last step waits for it ends as an incomplete one
+    /// (7), destroying nothing under the picker's loop (the system frees its windows, the job
+    /// objects end whatever still runs; every supervisor was already waited for). Before that last
+    /// step, the step itself sees the deadline passed.
+    fn on_picker_tick(&mut self) {
+        if !dialog::retry_close_picker() {
+            self.stop_timer(PICKER_WAIT_TIMER);
+            self.picker_deadline = None;
+            return; // it returned: the window is going in order
+        }
+        let passed = self
+            .picker_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        if let (true, Some(report)) = (passed, self.quit_report) {
+            self.abandon(report, "file_picker_open");
+        }
     }
 
     /// Logoff or shutdown: try the same orderly quit, but never wait longer than `SESSION_END_WAIT`
@@ -1845,6 +2201,8 @@ impl Ui {
         self.begin_quit();
         self.draining = "session_end";
         let until = received + SESSION_END_WAIT;
+        // A file picker is waited for within the session's own bound, never more (S2C4-07).
+        self.watch_picker(until);
         while self.tray.is_some() && Instant::now() < until {
             if let Ok(msg) = self.rx.recv_timeout(Duration::from_millis(50)) {
                 self.handle(msg);
@@ -2096,6 +2454,7 @@ unsafe extern "system" fn window_proc(
                 MENU_CLOSE_TIMER => ui.on_menu_close_deadline(),
                 WATCH_TIMER => ui.on_watch_tick(),
                 MENU_WATCH_TIMER => ui.check_menu_close(),
+                PICKER_WAIT_TIMER => ui.on_picker_tick(),
                 _ => {}
             });
             if wparam == WATCH_TIMER {
@@ -2134,6 +2493,9 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_DESTROY => {
+            // Never while the dialog's file picker is open (Slice 2C-4, review round 1, P1): it
+            // owns the dialog that owns the picker. Counted if it is, for the log.
+            dialog::note_destroy();
             // Whatever destroyed the window, nothing may post to its handle from here on.
             GATE.with(|gate| {
                 if let Ok(gate) = gate.try_borrow() {
@@ -2823,6 +3185,10 @@ pub fn run(config: UiConfig) -> i32 {
         quit_receipt: Arc::new(ReportReceipt::default()),
         session_ended: false,
         quit_report: None,
+        picker_deadline: None,
+        quit_began: None,
+        saving: None,
+        saved: None,
         controller: None,
         seen_revision: 0,
         started_automatically: false,
@@ -2857,6 +3223,25 @@ pub fn run(config: UiConfig) -> i32 {
             Scenario::Gui => gui_selftest::run(wake, log, app_dir, probes),
             Scenario::ControllerEnd => gui_selftest::controller_end(wake, log, probes, false),
             Scenario::ControllerPanic => gui_selftest::controller_end(wake, log, probes, true),
+            Scenario::Edit => edit_selftest::run(wake, log, app_dir, probes, Variant::Full),
+            Scenario::EditPickerQuit => {
+                edit_selftest::run(wake, log, app_dir, probes, Variant::PickerQuit)
+            }
+            Scenario::EditPickerSessionEnd => {
+                edit_selftest::run(wake, log, app_dir, probes, Variant::PickerSessionEnd)
+            }
+            Scenario::EditSavePanic => {
+                edit_selftest::run(wake, log, app_dir, probes, Variant::SavePanic)
+            }
+            Scenario::EditPickerStuck => {
+                edit_selftest::run(wake, log, app_dir, probes, Variant::PickerStuck)
+            }
+            Scenario::EditPickerStuckSessionEnd => {
+                edit_selftest::run(wake, log, app_dir, probes, Variant::PickerStuckSessionEnd)
+            }
+            Scenario::EditSaveUnknown => {
+                edit_selftest::run(wake, log, app_dir, probes, Variant::SaveUnknown)
+            }
             Scenario::Standard if dialog_at_quit => selftest_dialog_at_quit(wake, log, probes),
             Scenario::Standard => selftest(wake, log, app_dir, probes),
         })
@@ -2883,10 +3268,11 @@ pub fn run(config: UiConfig) -> i32 {
     append_log(
         &log,
         &format!(
-            "dialog_windows made={} alive={} peak={}",
+            "dialog_windows made={} alive={} peak={} destroyed_during_picker={}",
             dialog::windows_made(),
             dialog::windows_alive(),
-            dialog::windows_peak()
+            dialog::windows_peak(),
+            dialog::destroyed_during_picker()
         ),
     );
     // Whether the quit ended cleanly: every supervisor stopped and the operations thread finished.
@@ -3365,7 +3751,9 @@ fn selftest_while_busy(wake: Wake, log: Option<PathBuf>, message: u32, wparam: W
 }
 
 /// `--selftest-scenario gui` (Slice 2C-3).
+mod edit_selftest;
 mod gui_selftest;
+use edit_selftest::Variant;
 
 /// Outcomes of the self-test's icon-loss injection.
 const ICON_LOSS_NONE: u8 = 0;

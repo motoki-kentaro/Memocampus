@@ -60,17 +60,17 @@ fn list_of_current() -> HWND {
     dialog::control(ids::LIST)
 }
 
-fn visible(hwnd: HWND) -> bool {
+pub(super) fn visible(hwnd: HWND) -> bool {
     // SAFETY: a query about a window.
     !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0
 }
 
-fn post(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+pub(super) fn post(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     // SAFETY: a message posted to one of the dialog's own windows; nothing waits.
     !hwnd.is_null() && unsafe { PostMessageW(hwnd, message, wparam, lparam) } != 0
 }
 
-fn list_count(list: HWND) -> usize {
+pub(super) fn list_count(list: HWND) -> usize {
     if list.is_null() {
         return 0;
     }
@@ -78,7 +78,7 @@ fn list_count(list: HWND) -> usize {
     unsafe { SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) as usize }
 }
 
-fn cell(list: HWND, row: usize, column: i32) -> String {
+pub(super) fn cell(list: HWND, row: usize, column: i32) -> String {
     if list.is_null() {
         return String::new();
     }
@@ -95,7 +95,7 @@ fn cell(list: HWND, row: usize, column: i32) -> String {
     String::from_utf16_lossy(&buffer[..length.max(0) as usize])
 }
 
-fn selected(list: HWND) -> Option<usize> {
+pub(super) fn selected(list: HWND) -> Option<usize> {
     if list.is_null() {
         return None;
     }
@@ -111,7 +111,7 @@ fn selected(list: HWND) -> Option<usize> {
     usize::try_from(row).ok()
 }
 
-fn page_of(tab: HWND) -> isize {
+pub(super) fn page_of(tab: HWND) -> isize {
     // SAFETY: a query to the dialog's tab control.
     unsafe { SendMessageW(tab, TCM_GETCURSEL, 0, 0) }
 }
@@ -192,7 +192,7 @@ fn note_fits(hwnd: HWND) -> bool {
 }
 
 /// The control with the keyboard focus in the dialog's thread.
-fn focus() -> HWND {
+pub(super) fn focus() -> HWND {
     let dialog = dialog::current();
     // SAFETY: queries about the dialog's thread; the struct is ours.
     unsafe {
@@ -234,6 +234,87 @@ fn client_rect_of(control: HWND) -> RECT {
     }
 }
 
+/// The dialog window's size, frame included.
+fn window_size() -> (i32, i32) {
+    let mut rect = RECT::default();
+    // SAFETY: a query about the dialog's window.
+    unsafe { GetWindowRect(dialog::current(), &mut rect) };
+    (rect.right - rect.left, rect.bottom - rect.top)
+}
+
+/// The work area (left, top, width, height) of the monitor with the smallest one, when it is
+/// smaller than `window` (the dialog's normal minimum window) in either direction.
+fn smaller_work_area(window: (i32, i32)) -> Option<RECT> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+    unsafe extern "system" fn each(
+        monitor: HMONITOR,
+        _dc: HDC,
+        _rect: *mut RECT,
+        found: LPARAM,
+    ) -> i32 {
+        // SAFETY: `found` is the vector passed below, alive for the call; the struct is ours.
+        unsafe {
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                (*(found as *mut Vec<RECT>)).push(info.rcWork);
+            }
+        }
+        1
+    }
+    let mut areas: Vec<RECT> = Vec::new();
+    // SAFETY: enumerates the monitors into a vector of ours; questions only.
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(each),
+            &mut areas as *mut Vec<RECT> as LPARAM,
+        )
+    };
+    areas
+        .into_iter()
+        .filter(|a| a.right - a.left < window.0 || a.bottom - a.top < window.1)
+        .min_by_key(|a| (a.right - a.left) * (a.bottom - a.top))
+}
+
+/// Moves the dialog's own window (only its position) to `x`, `y`.
+fn move_dialog(x: i32, y: i32) -> bool {
+    // SAFETY: the dialog's own window, moved as a person's drag would.
+    unsafe {
+        SetWindowPos(
+            dialog::current(),
+            std::ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            0x0001 /* SWP_NOSIZE */ | SWP_NOZORDER | SWP_NOACTIVATE,
+        ) != 0
+    }
+}
+
+/// The size of the work area of the monitor the dialog is on, as Windows reports it.
+fn monitor_work_area() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    // SAFETY: questions about the dialog's monitor; the struct is ours.
+    unsafe {
+        let monitor = MonitorFromWindow(dialog::current(), MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        (!monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0).then(|| {
+            (
+                info.rcWork.right - info.rcWork.left,
+                info.rcWork.bottom - info.rcWork.top,
+            )
+        })
+    }
+}
+
 fn client_size() -> (i32, i32) {
     let mut client = RECT::default();
     // SAFETY: a query about the dialog's window.
@@ -241,15 +322,22 @@ fn client_size() -> (i32, i32) {
     (client.right, client.bottom)
 }
 
-/// The frame is laid out as `dialog_layout` says for the client size and DPI now: Close at the
-/// bottom right inside the margins, the list at the left margin, the tab control to the right edge.
+/// The frame is laid out as `dialog_layout` says for the client size and DPI now: OK, Cancel and
+/// Apply at the bottom right inside the margins (Slice 2C-4), the list at the left margin, the tab
+/// control to the right edge.
 fn laid_out(dpi: u32) -> bool {
     let (width, height) = client_size();
     let margin = layout::scale(layout::MARGIN, dpi);
+    let gap = layout::scale(layout::GAP, dpi);
+    let apply = client_rect_of(dialog::control(ids::APPLY));
     let close = client_rect_of(dialog::control(ids::CLOSE));
+    let ok = client_rect_of(dialog::control(ids::OK));
     let list = client_rect_of(dialog::control(ids::LIST));
     let tab = client_rect_of(dialog::control(ids::TAB));
-    close.right == width - margin
+    apply.right == width - margin
+        && apply.bottom == height - margin
+        && close.right == apply.left - gap
+        && ok.right == close.left - gap
         && close.bottom == height - margin
         && list.left == margin
         && list.right - list.left == layout::scale(layout::LIST_WIDTH, dpi)
@@ -275,7 +363,7 @@ fn resize(width: i32, height: i32) -> bool {
 /// What Windows sends when the window's monitor DPI changes: the new DPI and the rectangle it
 /// suggests (the current one, scaled from `from` to `to`). (A dialog procedure's answer is not the
 /// message's result, so nothing is read from it.)
-fn dpi_changed(from: u32, to: u32) {
+pub(super) fn dpi_changed(from: u32, to: u32) {
     let dialog = dialog::current();
     let mut rect = RECT::default();
     // SAFETY: a query about the dialog's window, then the message sent to it (handled by its
@@ -437,12 +525,26 @@ pub(super) fn run(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Ar
     let generation = dialog::current_generation();
     ok &= step(
         "gui_every_control_is_made_with_one_font_of_its_own",
-        [ids::LIST_LABEL, ids::LIST, ids::TAB, ids::STATUS, ids::CLOSE, ids::EMPTY]
-            .iter()
-            .all(|id| !dialog::control(*id).is_null())
+        [
+            ids::LIST_LABEL,
+            ids::LIST,
+            ids::TAB,
+            ids::STATUS,
+            ids::CLOSE,
+            ids::EMPTY,
+            ids::OK,
+            ids::APPLY,
+            ids::ADD,
+            ids::DISCARD,
+            ids::NOTICE,
+        ]
+        .iter()
+        .all(|id| !dialog::control(*id).is_null())
             // SAFETY: a query to the dialog's tab control.
             && unsafe { SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) } == 3
-            && text_of(dialog::control(ids::CLOSE)) == t(lang, Key::DialogClose)
+            && text_of(dialog::control(ids::CLOSE)) == t(lang, Key::DialogCancel)
+            && text_of(dialog::control(ids::OK)) == t(lang, Key::DialogOk)
+            && text_of(dialog::control(ids::APPLY)) == t(lang, Key::DialogApply)
             && text_of(dialog::current()) == t(lang, Key::DialogTitle)
             && dialog::fonts_owned() == fonts_before + 1,
     );
@@ -567,15 +669,62 @@ pub(super) fn run(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Ar
     let dpi = dialog::laid_out_dpi();
     let large = resize(layout::scale(1400, dpi), layout::scale(900, dpi))
         && wait_until(&|| laid_out(dpi), 5);
+    // Review round 1 (S2C4-05): the smallest window is the dialog's minimum, or the work area of
+    // the monitor it is on when that is smaller (a 1280 x 400 one, say): measured here from that
+    // monitor (as Windows reports it), the window's own frame (its window rectangle less its client
+    // area, as it is now), and the minimum client area; Cancel stays whole inside the client area.
+    // When a monitor's work area is smaller than the normal minimum (as this machine's 1280 x 400
+    // one), the dialog's own window is moved there for this (the pointer, the monitors and their
+    // scaling are left as they are), and back after.
+    let mut home = RECT::default();
+    // SAFETY: a query about the dialog's window.
+    unsafe { GetWindowRect(dialog::current(), &mut home) };
+    let frame_now = {
+        let (window_w, window_h) = window_size();
+        let (client_w, client_h) = client_size();
+        (window_w - client_w, window_h - client_h)
+    };
+    let normal = layout::min_client(dpi);
+    let small_area = smaller_work_area((normal.0 + frame_now.0, normal.1 + frame_now.1));
+    if let Some(area) = small_area {
+        move_dialog(area.left, area.top);
+    }
     let small = resize(50, 50)
         && wait_until(
             &|| {
+                let Some(work) = monitor_work_area() else {
+                    return false;
+                };
                 let (w, h) = client_size();
+                let (window_w, window_h) = window_size();
+                let (frame_w, frame_h) = (window_w - w, window_h - h);
                 let (min_w, min_h) = layout::min_client(dpi);
-                w >= min_w && h >= min_h && laid_out(dpi)
+                let expected = ((min_w + frame_w).min(work.0), (min_h + frame_h).min(work.1));
+                let close = client_rect_of(dialog::control(ids::CLOSE));
+                let close_inside = close.left >= 0
+                    && close.top >= 0
+                    && close.right <= w
+                    && close.bottom <= h
+                    && close.right - close.left == layout::scale(layout::BUTTON_WIDTH, dpi);
+                let normal_minimum_fits = min_w + frame_w <= work.0 && min_h + frame_h <= work.1;
+                (window_w, window_h) == expected
+                    && (!normal_minimum_fits || (w >= min_w && h >= min_h))
+                    && close_inside
+                    && laid_out(dpi)
             },
             5,
         );
+    note(&format!(
+        "minimum work_area={:?} window={:?} client={:?} dpi={dpi} on_smaller_monitor={}",
+        monitor_work_area(),
+        window_size(),
+        client_size(),
+        small_area.is_some()
+    ));
+    if small_area.is_some() {
+        move_dialog(home.left, home.top);
+        let _ = wait_until(&|| dialog::laid_out_dpi() == dpi, 5);
+    }
     ok &= step(
         "gui_resize_lays_out_again_and_keeps_the_minimum",
         large && small && selected(list) == Some(1) && page_of(tab) == 1,

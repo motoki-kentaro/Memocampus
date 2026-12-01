@@ -74,7 +74,7 @@
 //! nothing applied. The commit boundary and the lock order are unchanged: the id is issued inside
 //! the commit's existing critical section.
 
-use crate::settings::{same_target, Instance, Settings};
+use crate::settings::{same_target, Instance, SaveOutcome, Settings};
 use crate::state::{ErrorKind, LaunchId, ServerState, Snapshot};
 use crate::supervisor::{
     Command, Discard, Finish, LaunchSource, LaunchSpec, Prepared, SpecSource, Supervisor, Tracker,
@@ -320,6 +320,30 @@ pub fn applied_settings(
         },
         ServerState::Starting | ServerState::Stopping => AppliedSettings::Unconfirmed,
         ServerState::Stopped | ServerState::Error(_) => AppliedSettings::NotRunning,
+    }
+}
+
+/// Whether a save result that comes after this UI took it as not known may, by itself, lift the
+/// restriction made for it (review round 2, R2-F1): never.
+///
+/// - `Saved`: the file holds what was written; that is a new reading of the operations thread and
+///   is applied as one (`take_reading`), never by this.
+/// - `Failed`: made either before the file was read at all (the temporary file could not be
+///   written) or after a rename that failed and a reading equal to the basis: the two are not told
+///   apart, so it proves nothing of what the file holds now.
+/// - `Refused`: the rules refused the settings before the file was read.
+/// - every `Conflict`: the file is not the basis (changed, removed, made, unusable, unreadable).
+/// - `Unknown`: not known.
+///
+/// Nothing was written by the save in all but `Saved`, but "not written by us" does not make the
+/// settings the manager had the file's: they may be another program's old version.
+pub fn late_result_lifts(outcome: &SaveOutcome) -> bool {
+    match outcome {
+        SaveOutcome::Saved => false,
+        SaveOutcome::Failed
+        | SaveOutcome::Refused(_)
+        | SaveOutcome::Conflict(_)
+        | SaveOutcome::Unknown => false,
     }
 }
 
@@ -616,6 +640,55 @@ impl InstanceManager {
         }
         self.prune_retired();
         changes
+    }
+
+    /// A state of the operations thread, handed to the manager (the UI's one way to do it, Slice
+    /// 2C-4 review round 2, R2-F1). `reading`: it is a new reading of the file (`None`: not a new
+    /// one, or the tray quits); `late`: the result of a save whose result this UI had taken as not
+    /// known (its thread ended first) and made the manager start nothing for.
+    ///
+    /// A new reading of a valid file is applied (a saved target change is held as ever); one of a
+    /// file that cannot be used, or whose save's result is not known, changes no instance and
+    /// starts nothing. A late result lifts nothing by itself (`late_result_lifts`): a save that took
+    /// is a new reading and is applied as one; any other result says nothing of what the file holds
+    /// now, so what was restricted stays restricted until a valid reading (the tray's restart when
+    /// the operations thread has ended).
+    pub fn take_reading(
+        &mut self,
+        reading: Option<(Option<&str>, Option<&Settings>)>,
+        late: Option<&SaveOutcome>,
+    ) -> Vec<Change> {
+        let mut changes = Vec::new();
+        match reading {
+            Some((Some(code), _)) => self.load_failed(code),
+            Some((None, Some(settings))) => changes = self.apply(settings),
+            Some((None, None)) | None => {}
+        }
+        if let Some(outcome) = late {
+            if late_result_lifts(outcome) && reading.is_none() {
+                if let Some(settings) = self.saved_settings() {
+                    changes = self.apply(&settings);
+                }
+            }
+        }
+        changes
+    }
+
+    /// The saved settings of the instances (in the settings' order), as the last valid reading had
+    /// them; `None` before any.
+    fn saved_settings(&self) -> Option<Settings> {
+        if !self.loaded {
+            return None;
+        }
+        Some(Settings {
+            instances: self
+                .entries
+                .iter()
+                .filter(|entry| !entry.removed)
+                .map(|entry| entry.saved.clone())
+                .collect(),
+            ..Settings::default()
+        })
     }
 
     /// The settings file could not be used: nothing changes for any instance, and nothing is

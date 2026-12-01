@@ -67,12 +67,26 @@ pub enum Fault {
     /// The operations thread's end notice (`Msg::ControllerEnded`) is never sent (review round 1:
     /// the watch timer finds the end by itself).
     ControllerEndedLost,
+    /// The rename that puts a saved settings file in place fails (Slice 2C-4): the old file stays.
+    SettingsReplaceFail,
+    /// A save from the settings dialog waits in the operations thread, before it looks at the
+    /// file, until the self-test lets it go (a latch, not a sleep).
+    SaveSlow,
+    /// The settings dialog's request to save is posted, but the message never arrives (the UI's
+    /// watch timer finds the request waiting).
+    SaveEventLost,
+    /// The request to close the open file picker never reaches it (as with a box of its own the
+    /// person must answer first): the quit's bound ends the tray.
+    PickerCloseLost,
+    /// A save is written, and its result is then not known (as after a rename that reported an
+    /// error and a file that reads as neither the basis nor what was written).
+    SaveUnknown,
 }
 
 /// How many wake-ups `QuitDoneWakeLost` loses: the report's own and the first nudges.
 pub const QUIT_WAKES_LOST: u32 = 5;
 
-const COUNT: usize = 26;
+const COUNT: usize = 31;
 /// `arm` with this many: the fault stays until `clear`.
 pub const ALWAYS: u32 = u32::MAX;
 
@@ -88,6 +102,11 @@ fn index(fault: Fault) -> usize {
 /// Allows faults in this process (a self-test run only).
 pub fn enable() {
     ENABLED.store(true, Ordering::SeqCst);
+}
+
+/// Whether this is a self-test run that allows faults (and the self-test's other stand-ins).
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::SeqCst)
 }
 
 /// The next `times` checks of `fault` fail (`ALWAYS`: until `clear`). Nothing without `enable`.
@@ -172,7 +191,7 @@ mod tests {
         clear(Fault::StartPanic);
         assert!(!take(Fault::StartPanic));
         assert_eq!(
-            index(Fault::ControllerEndedLost),
+            index(Fault::SaveUnknown),
             COUNT - 1,
             "every fault has its slot"
         );

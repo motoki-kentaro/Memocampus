@@ -53,9 +53,13 @@
 //! destroyed (`seen`). A report is only a reason for the UI to look; `seen` is what it looks at.
 
 use crate::dialog_layout::{self as layout, Rect, RowKind};
-use crate::dialog_model::{self as model, DialogSnapshot, InstanceSnapshot, ListRow, TABS};
+use crate::dialog_model::{
+    self as model, DialogSnapshot, InstanceSnapshot, ListRow, Resolution, Settled, Writable, TABS,
+};
+use crate::draft::{self, Draft, DraftInstance, Field};
 use crate::fault::{self, Fault};
 use crate::i18n::{fill, t, Key, Lang};
+use crate::settings::{Disk, SaveOutcome, Settings};
 use crate::uiflow::DialogSeen;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -77,15 +81,17 @@ use windows_sys::Win32::UI::Controls::{
     LVM_SETITEMTEXTW, LVN_ITEMCHANGED, NMHDR, NMLISTVIEW, TCITEMW, TCM_ADJUSTRECT, TCM_GETCURSEL,
     TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, WC_LISTVIEWW, WC_TABCONTROLW,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateDialogIndirectParamW, CreateWindowExW, DestroyWindow, GetClientRect,
     GetCursorPos, GetDlgItem, GetNextDlgTabItem, GetWindowLongPtrW, IsChild, LoadIconW, MoveWindow,
     PostMessageW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, SystemParametersInfoW, DLGTEMPLATE, GWLP_USERDATA, MINMAXINFO, MSG,
-    NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO,
-    WM_INITDIALOG, WM_KEYDOWN, WM_NCDESTROY, WM_NEXTDLGCTL, WM_NOTIFY, WM_SETFONT, WM_SETICON,
-    WM_SIZE,
+    SetWindowTextW, ShowWindow, SystemParametersInfoW, BM_GETCHECK, BM_SETCHECK, DLGTEMPLATE,
+    GWLP_USERDATA, MINMAXINFO, MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_DPICHANGED, WM_GETMINMAXINFO, WM_INITDIALOG, WM_KEYDOWN, WM_NCDESTROY, WM_NEXTDLGCTL,
+    WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SIZE,
 };
 
 /// Posted to the owner (the tray's hidden window): `wparam` the generation, `lparam` an `EVENT_*`.
@@ -99,14 +105,17 @@ pub const EVENT_CLOSE: isize = 3;
 /// Its window was destroyed (`WM_NCDESTROY`).
 pub const EVENT_DESTROYED: isize = 4;
 
-/// What Enter sends a dialog with no default button: never acted on (no Save or Apply by Enter).
+/// What Enter sends a dialog with no default button: never acted on (no Save or Apply by Enter;
+/// OK has an id of its own, `ids::OK`, so Enter is never OK).
 pub const IDOK: usize = 1;
-/// Close and Esc.
+/// Cancel and Esc.
 pub const IDCANCEL: usize = 2;
+/// Slice 2C-4: the dialog asks the UI to save its draft (`take_save`).
+pub const EVENT_SAVE: isize = 5;
 
 /// The dialog's control ids, all of them here; none is used twice (`all`, tested).
 pub mod ids {
-    /// The Close button (Esc arrives as it).
+    /// The Cancel button (Esc arrives as it): the one that closes the dialog.
     pub const CLOSE: i32 = super::IDCANCEL as i32;
     pub const LIST_LABEL: i32 = 100;
     pub const LIST: i32 = 101;
@@ -114,19 +123,29 @@ pub mod ids {
     pub const STATUS: i32 = 103;
     /// The text on the page area when there is no instance, or none is selected.
     pub const EMPTY: i32 = 104;
+    /// Slice 2C-4: OK (save and close; never `IDOK`, which Enter sends), Apply, Add, the taking
+    /// back of an added instance, and the line of the draft's state.
+    pub const OK: i32 = 105;
+    pub const APPLY: i32 = 106;
+    pub const ADD: i32 = 107;
+    pub const DISCARD: i32 = 108;
+    pub const NOTICE: i32 = 109;
     /// Page `page`'s row `row`: its label (a note's text) is part 0, its values (the header's two
-    /// titles) parts 1 and 2, and the name of a two-value row's second value (for screen readers)
-    /// part 3. The page's controls are children of the tab control.
+    /// titles) parts 1 and 2 (an editable row's draft is part 1), the name of a two-value row's
+    /// second value (for screen readers) part 3, and a row's button (the target's Browse) part 4.
+    /// The page's controls are children of the tab control.
     pub const fn page(page: usize, row: usize, part: usize) -> i32 {
         1000 + 100 * page as i32 + PARTS as i32 * row as i32 + part as i32
     }
 
     /// Ids per row.
-    pub const PARTS: usize = 4;
+    pub const PARTS: usize = 5;
 
     /// Every id the dialog uses.
     pub fn all() -> Vec<i32> {
-        let mut all = vec![CLOSE, LIST_LABEL, LIST, TAB, STATUS, EMPTY];
+        let mut all = vec![
+            CLOSE, LIST_LABEL, LIST, TAB, STATUS, EMPTY, OK, APPLY, ADD, DISCARD, NOTICE,
+        ];
         for (page_at, (tab, _)) in crate::dialog_model::TABS.iter().enumerate() {
             for row in 0..crate::dialog_model::rows(*tab).len() {
                 for part in 0..PARTS {
@@ -189,6 +208,101 @@ thread_local! {
     static DYING: Cell<bool> = const { Cell::new(false) };
     /// The language of the window being made (read in its `WM_INITDIALOG`).
     static MAKING: Cell<Option<Lang>> = const { Cell::new(None) };
+    /// The save the dialog asks for (Slice 2C-4): put here, then `EVENT_SAVE` is posted; the UI
+    /// takes it under its borrow (`take_save`). One at a time.
+    static SAVE_ASK: RefCell<Option<SaveAsk>> = const { RefCell::new(None) };
+}
+
+/// A save the dialog of `generation` asks for (Slice 2C-4): its draft as settings that passed the
+/// rules (`next`), the file the draft was made from (`basis`), and whether the dialog closes once
+/// it took (OK) or stays (Apply). `id` is unique in the process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveAsk {
+    pub generation: u64,
+    pub id: u64,
+    pub close_after: bool,
+    pub basis: Disk,
+    pub next: Settings,
+}
+
+/// The number of the next save asked for (never 0, never twice).
+static NEXT_SAVE: AtomicU64 = AtomicU64::new(1);
+/// The file picker of the target (Slice 2C-4) is open now, and how many were opened (self-test).
+static PICKER_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PICKERS: AtomicU64 = AtomicU64::new(0);
+/// Browse requests refused (one already open, the dialog closing, nothing editable): self-test.
+static BROWSE_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+pub fn browse_refused() -> u64 {
+    BROWSE_REFUSED.load(Ordering::SeqCst)
+}
+
+/// What the last picker's result became (self-test): `PICKED_*`.
+static PICKED: AtomicU8 = AtomicU8::new(PICKED_NONE);
+/// The dialog was to go while the picker was open: it goes once the picker returned.
+static DESTROY_AFTER_PICKER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// The quit's last step was reached while the picker was open: the tray's own window, destroyed
+/// once the picker returned (0: none).
+static OWNER_AFTER_PICKER: AtomicUsize = AtomicUsize::new(0);
+pub const PICKED_NONE: u8 = 0;
+/// A file was chosen and put in the draft.
+pub const PICKED_TAKEN: u8 = 1;
+/// The picker was cancelled: the draft is as it was.
+pub const PICKED_CANCELLED: u8 = 2;
+/// The dialog went (or another took its place) while the picker was open: the result is not used.
+pub const PICKED_STALE: u8 = 3;
+
+/// The save the dialog of `generation` asked for, taken (once). A save of another generation is
+/// dropped: never handed on for this one.
+pub fn take_save(generation: u64) -> Option<SaveAsk> {
+    SAVE_ASK.with(|ask| {
+        let taken = ask.borrow_mut().take()?;
+        (taken.generation == generation).then_some(taken)
+    })
+}
+
+/// Whether the target's file picker is open now (self-test).
+pub fn picker_open() -> bool {
+    PICKER_OPEN.load(Ordering::SeqCst)
+}
+
+/// How many pickers were opened, and what the last one's result became (self-test).
+pub fn pickers() -> (u64, u8) {
+    (
+        PICKERS.load(Ordering::SeqCst),
+        PICKED.load(Ordering::SeqCst),
+    )
+}
+
+/// What the self-test reads of the dialog's draft from its own thread: whether it differs from
+/// what is saved and its instances as typed (`None`: no draft), and whether a save's result is
+/// awaited. Written by the dialog's thread after each change (`publish_probe`).
+static DRAFT_PROBE: std::sync::Mutex<Option<(bool, Vec<DraftInstance>)>> =
+    std::sync::Mutex::new(None);
+static SAVING_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The dialog's draft now (self-test).
+pub fn draft_now() -> Option<(bool, Vec<DraftInstance>)> {
+    DRAFT_PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Whether the dialog waits for the result of a save (self-test).
+pub fn saving_now() -> bool {
+    SAVING_PROBE.load(Ordering::SeqCst)
+}
+
+fn publish_probe(gui: &Gui) {
+    *DRAFT_PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = gui
+        .draft
+        .as_ref()
+        .map(|draft| (draft.dirty(), draft.instances().to_vec()));
+    SAVING_PROBE.store(gui.saving.is_some(), Ordering::SeqCst);
 }
 
 /// The dialog's window now, or null.
@@ -348,6 +462,7 @@ pub fn control(id: i32) -> HWND {
 /// `None` when it is the one offered already (then nothing needs to be told). Called by the UI
 /// under its borrow: it only stores the snapshot.
 pub fn offer(generation: u64, snapshot: DialogSnapshot) -> Option<u64> {
+    CLOSING.store(false, Ordering::SeqCst);
     OFFER.with(|offer| {
         let mut offer = offer.borrow_mut();
         if let Some(current) = offer.as_ref() {
@@ -371,7 +486,47 @@ pub fn offer(generation: u64, snapshot: DialogSnapshot) -> Option<u64> {
 /// Nothing is offered any more (the dialog is closing or closed): a notice that comes late finds
 /// nothing to put on a window.
 pub fn withdraw() {
+    CLOSING.store(true, Ordering::SeqCst);
     OFFER.with(|offer| *offer.borrow_mut() = None);
+}
+
+/// Nothing is offered (the dialog closes, the tray quits, or none is shown): no file picker is
+/// opened, and the result of one that returns is not used (review round 1, S2C4-01 and -11).
+static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// How often a dialog window or the tray's own window was destroyed while the file picker was
+/// open (review round 1, P1): never, by contract. Counted where the destruction is seen
+/// (`WM_DESTROY`), for the self-test's log.
+static DESTROYED_DURING_PICKER: AtomicU64 = AtomicU64::new(0);
+
+/// A window is being destroyed (its `WM_DESTROY`): counted if the picker is open now.
+pub fn note_destroy() {
+    if PICKER_OPEN.load(Ordering::SeqCst) {
+        DESTROYED_DURING_PICKER.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub fn destroyed_during_picker() -> u64 {
+    DESTROYED_DURING_PICKER.load(Ordering::SeqCst)
+}
+
+/// The file picker is open, owned by the code that opened it: only one at a time (an atomic
+/// swap), and only that code ends it (dropped on every way out, review round 1, S2C4-01).
+struct PickerOpen;
+
+impl PickerOpen {
+    fn take() -> Option<Self> {
+        PICKER_OPEN
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| PickerOpen)
+    }
+}
+
+impl Drop for PickerOpen {
+    fn drop(&mut self) {
+        PICKER_OPEN.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Puts the latest offer on the window of `generation`, if that window exists, the offer is for it
@@ -456,19 +611,157 @@ pub unsafe fn create(owner: HWND, generation: u64, lang: Lang) -> bool {
 
 /// Destroys the dialog of `generation` if it exists. Its `WM_NCDESTROY` reports the end; whether
 /// it is gone is `!is_alive(generation)` afterwards, whatever this returned.
+///
+/// Slice 2C-4: while the target's file picker is open (its own modal loop runs on this thread,
+/// owned by the dialog), the dialog is not destroyed under it: the picker is asked to close, and
+/// the dialog is destroyed as soon as the picker has returned (`on_browse`). False then.
 pub fn destroy(generation: u64) -> bool {
     if !is_alive(generation) || fault::take(Fault::DestroyWindowFail) {
+        return false;
+    }
+    if close_picker() {
         return false;
     }
     // SAFETY: our own dialog, on the thread that made it; its procedure borrows nothing of the UI.
     unsafe { DestroyWindow(current()) != 0 }
 }
 
-/// Destroys whatever dialog exists (the quit's last step, before the owner goes).
+/// Destroys whatever dialog exists (the quit's last step, before the owner goes). While the file
+/// picker is open, as `destroy`: after it returned.
 pub fn destroy_current() -> bool {
     let dialog = current();
+    if dialog.is_null() || close_picker() {
+        return false;
+    }
     // SAFETY: as in `destroy`.
-    !dialog.is_null() && unsafe { DestroyWindow(dialog) != 0 }
+    unsafe { DestroyWindow(dialog) != 0 }
+}
+
+/// The dialog is to go while the file picker is open: the picker is asked to close (its Cancel,
+/// posted: it closes in its own loop, never destroyed from outside it), and the dialog goes once it
+/// returned. True when a picker was open.
+fn close_picker() -> bool {
+    if !PICKER_OPEN.load(Ordering::SeqCst) {
+        return false;
+    }
+    DESTROY_AFTER_PICKER.store(true, Ordering::SeqCst);
+    ask_picker_to_close();
+    true
+}
+
+/// While a picker is open and the dialog is to go: its Cancel is asked again (review round 1,
+/// S2C4-10b: its window may not have existed at the first request). Called by the UI's timer;
+/// false when no picker is open any more.
+pub fn retry_close_picker() -> bool {
+    if !PICKER_OPEN.load(Ordering::SeqCst) {
+        return false;
+    }
+    if DESTROY_AFTER_PICKER.load(Ordering::SeqCst) {
+        ask_picker_to_close();
+    }
+    true
+}
+
+/// Posts Cancel to the open picker's windows, the boxes it shows over itself first (a file not
+/// found, ...: the picker takes no command while one is up), then the picker. Never a window of
+/// another thread or process, never one that is not the picker or owned (directly or not) by it,
+/// never destroyed from here.
+fn ask_picker_to_close() {
+    if fault::take(Fault::PickerCloseLost) {
+        return;
+    }
+    let windows = picker_windows(current());
+    // SAFETY: Cancel posted to dialog windows of this thread that belong to the picker; never
+    // waits.
+    unsafe {
+        for window in windows {
+            PostMessageW(window, WM_COMMAND, IDCANCEL, 0);
+        }
+    }
+}
+
+/// The dialog windows (`#32770`) of this thread.
+fn thread_dialogs() -> Vec<HWND> {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
+    unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> i32 {
+        // SAFETY: `found` is the vector `thread_dialogs` passed, alive for the call.
+        unsafe { (*(found as *mut Vec<HWND>)).push(hwnd) };
+        1
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    // SAFETY: enumerates this thread's top-level windows into a vector of ours; questions only.
+    unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(each),
+            &mut all as *mut Vec<HWND> as LPARAM,
+        )
+    };
+    all.into_iter()
+        .filter(|hwnd| is_dialog_class(*hwnd))
+        .collect()
+}
+
+fn is_dialog_class(hwnd: HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut buffer = [0u16; 16];
+    // SAFETY: a question about a window of this thread; the buffer is ours.
+    let length = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+    String::from_utf16_lossy(&buffer[..length.max(0) as usize]) == "#32770"
+}
+
+fn owner_of(hwnd: HWND) -> HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindow, GW_OWNER};
+    // SAFETY: a question about a window.
+    unsafe { GetWindow(hwnd, GW_OWNER) }
+}
+
+/// The picker of the settings dialog `dialog` (a dialog window of this thread it owns), and every
+/// dialog window of this thread whose owner chain reaches the picker: those first, the deepest
+/// first, the picker last. Empty when there is none (yet).
+fn picker_windows(dialog: HWND) -> Vec<HWND> {
+    if dialog.is_null() {
+        return Vec::new();
+    }
+    let all = thread_dialogs();
+    let Some(picker) = all.iter().copied().find(|hwnd| owner_of(*hwnd) == dialog) else {
+        return Vec::new();
+    };
+    let depth = |hwnd: HWND| {
+        let mut at = owner_of(hwnd);
+        for level in 1..=8 {
+            if at.is_null() {
+                return None;
+            }
+            if at == picker {
+                return Some(level);
+            }
+            at = owner_of(at);
+        }
+        None
+    };
+    let mut over: Vec<(usize, HWND)> = all
+        .iter()
+        .copied()
+        .filter(|hwnd| *hwnd != picker)
+        .filter_map(|hwnd| depth(hwnd).map(|level| (level, hwnd)))
+        .collect();
+    over.sort_by_key(|(level, _)| std::cmp::Reverse(*level));
+    let mut windows: Vec<HWND> = over.into_iter().map(|(_, hwnd)| hwnd).collect();
+    windows.push(picker);
+    windows
+}
+
+/// The quit's last step found the file picker open (`ui::Ui::finish_now`): the tray's own window
+/// (`owner`, the dialog's owner) is destroyed once the picker has returned and the dialog went,
+/// never under the picker's loop. False when no picker is open (then the caller destroys it now).
+pub fn destroy_owner_after_picker(owner: HWND) -> bool {
+    if !close_picker() {
+        return false;
+    }
+    OWNER_AFTER_PICKER.store(owner as usize, Ordering::SeqCst);
+    true
 }
 
 /// Brings the dialog of `generation` to the front (a click on its menu item while it is shown).
@@ -484,17 +777,29 @@ pub fn front(generation: u64) -> bool {
     }
 }
 
-fn post(dialog: HWND, event: isize) {
-    // SAFETY: reads the generation stored at WM_INITDIALOG; 0 for a window that never got it.
-    let generation = unsafe { GetWindowLongPtrW(dialog, GWLP_USERDATA) } as u64;
+/// The generation of the dialog window `dialog` (0 for a window that never got it).
+fn generation_of(dialog: HWND) -> u64 {
+    // SAFETY: reads the generation stored at WM_INITDIALOG.
+    unsafe { GetWindowLongPtrW(dialog, GWLP_USERDATA) as u64 }
+}
+
+/// Posts an event of the dialog to the UI. False when it could not be posted.
+fn post(dialog: HWND, event: isize) -> bool {
+    let generation = generation_of(dialog);
     let owner = OWNER.load(Ordering::SeqCst) as HWND;
     if event == EVENT_DESTROYED && fault::take(Fault::DestroyedEventLost) {
-        return;
+        return true;
     }
-    if generation != 0 && !owner.is_null() {
-        // SAFETY: a posted message to the tray's own window; never waits.
-        unsafe { PostMessageW(owner, WM_DIALOG_EVENT, generation as WPARAM, event) };
-    }
+    // SAFETY: a posted message to the tray's own window; never waits.
+    generation != 0
+        && !owner.is_null()
+        && unsafe { PostMessageW(owner, WM_DIALOG_EVENT, generation as WPARAM, event) } != 0
+}
+
+/// The generation whose save waits to be taken by the UI (its notice may have been lost: the UI's
+/// watch timer looks here too).
+pub fn save_waiting() -> Option<u64> {
+    SAVE_ASK.with(|ask| ask.borrow().as_ref().map(|ask| ask.generation))
 }
 
 /// The dialog procedure. Called by Windows inside `CreateDialogIndirectParamW`, `DestroyWindow`,
@@ -537,16 +842,32 @@ unsafe extern "system" fn dialog_proc(
             0 // the focus is set once the window is shown (`show`)
         }
         WM_COMMAND => {
-            if is_close_command(wparam) {
-                // Esc arrives here as IDCANCEL (`IsDialogMessageW`). Only a request: the UI closes.
-                post(dialog, EVENT_CLOSE);
-                1
-            } else {
-                0
+            // The pages' controls are the tab control's children: their notifications reach here
+            // through its subclass (`tab_proc`). None is acted on while the window goes.
+            if DYING.with(Cell::get) {
+                return 0;
             }
+            let (id, code) = ((wparam & 0xFFFF) as i32, (wparam >> 16) & 0xFFFF);
+            if is_close_command(wparam) {
+                // Cancel, and Esc (`IsDialogMessageW` sends it as IDCANCEL).
+                on_cancel(dialog);
+                return 1;
+            }
+            match (id, code) {
+                (ids::OK, BN_CLICKED) => on_save(dialog, true),
+                (ids::APPLY, BN_CLICKED) => on_save(dialog, false),
+                (ids::ADD, BN_CLICKED) => on_add(),
+                (ids::DISCARD, BN_CLICKED) => on_discard(),
+                (id, BN_CLICKED) if is_browse(id) => on_browse(dialog),
+                (_, EN_CHANGE | BN_CLICKED) if lparam != 0 => on_field_changed(lparam as HWND),
+                // Enter (`IDOK`: no button has that id) and anything else: nothing.
+                _ => return 0,
+            }
+            1
         }
         WM_CLOSE => {
-            post(dialog, EVENT_CLOSE);
+            // The window's close button: as Cancel.
+            on_cancel(dialog);
             1
         }
         WM_SIZE => {
@@ -584,6 +905,8 @@ unsafe extern "system" fn dialog_proc(
             1
         }
         WM_DESTROY => {
+            // Never while its file picker is open (review round 1, P1): counted if it is.
+            note_destroy();
             // Its controls go now (the list tells of every item it drops): nothing of it is acted
             // on any more (review round 1, S2C3-07).
             DYING.with(|dying| dying.set(true));
@@ -629,6 +952,13 @@ unsafe extern "system" fn dialog_proc(
                 free_font(gui.font);
                 LAID_OUT_DPI.store(0, Ordering::SeqCst);
             }
+            // Its draft goes with it (never saved by its going), and a save it asked for that the
+            // UI did not take is not handed on any more.
+            SAVE_ASK.with(|ask| ask.borrow_mut().take());
+            *DRAFT_PROBE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            SAVING_PROBE.store(false, Ordering::SeqCst);
             DYING.with(|dying| dying.set(false));
             if generation != 0 {
                 if ATTEMPT_GENERATION.load(Ordering::SeqCst) == generation {
@@ -668,6 +998,28 @@ struct PageRow {
     /// a static of no size just before that edit: screen readers name an edit by the static before
     /// it (review round 1, S2C3-07). Null for other rows.
     second_name: HWND,
+    /// The field its first value edits (Slice 2C-4): that control is the draft's.
+    edit: Option<Field>,
+    /// Its push button (the target's Browse), or null.
+    button: HWND,
+}
+
+/// The dialog's save that waits for its result: its id, whether the dialog closes once it took,
+/// and whether it changes the target of a saved instance (said with its result).
+#[derive(Debug, Clone, Default)]
+struct Saving {
+    /// The saved instances whose target this save changes (whether one is held is read from the
+    /// manager's state when the result comes).
+    targets: Vec<String>,
+}
+
+/// What a click on a button decided, carried out after the state's borrow.
+enum Decision {
+    Nothing,
+    /// Change the window (`Plan`), and maybe ask the UI for something.
+    Plan(Box<Plan>, Option<isize>),
+    /// Ask the UI to close the dialog.
+    Close,
 }
 
 struct Gui {
@@ -678,16 +1030,26 @@ struct Gui {
     font: Font,
     list_label: HWND,
     list: HWND,
+    add: HWND,
+    discard: HWND,
     tab: HWND,
+    notice: HWND,
     status: HWND,
+    ok: HWND,
     close: HWND,
+    apply: HWND,
     empty: HWND,
     /// The rows of each page, in the order of `TABS`.
     pages: Vec<Vec<PageRow>>,
-    /// What each control shows now and whether it is visible: only a change is made (a value that
-    /// stays the same keeps its selection and scroll position).
+    /// The draft's controls and the field each edits (Slice 2C-4).
+    editors: Vec<(HWND, Field)>,
+    /// What each control shows now, whether it is visible, enabled and (a check box) checked: only
+    /// a change is made (a value that stays the same keeps its selection, scroll position and
+    /// caret). An editable control's entry is updated as it is typed in.
     texts: HashMap<usize, String>,
     visible: HashMap<usize, bool>,
+    enabled: HashMap<usize, bool>,
+    checks: HashMap<usize, bool>,
     /// The number of the snapshot shown, and the snapshot.
     version: u64,
     snapshot: Option<Rc<DialogSnapshot>>,
@@ -696,30 +1058,53 @@ struct Gui {
     selected: Option<String>,
     selected_row: Option<usize>,
     page: usize,
+    /// The draft (Slice 2C-4): made once the settings can be edited, kept whatever is shown,
+    /// replaced only by a save of it that took (or, while it changes nothing, by the settings now
+    /// in force). Never saved by closing, never applied by itself.
+    draft: Option<Draft>,
+    writable: Writable,
+    /// This dialog's save that waits for its result: nothing else can be asked for meanwhile.
+    saving: Option<Saving>,
+    /// Which result settles what (`dialog_model::SaveTrack`, review round 1, S2C4-08).
+    track: model::SaveTrack,
+    /// A save whose result came as "not known", and the draft as it was then.
+    unknown: Option<(Saving, Option<Draft>)>,
+    /// A refusal, a result, or the warning before unsaved changes are thrown away.
+    message: Option<String>,
+    /// Cancel was asked once with unsaved changes: the next one closes.
+    discard_armed: bool,
 }
+
+/// The state of a check box.
+const BST_CHECKED: usize = 1;
 
 impl Gui {
     fn controls(&self) -> Vec<HWND> {
         let mut all = vec![
             self.list_label,
             self.list,
+            self.add,
+            self.discard,
             self.tab,
+            self.notice,
             self.status,
+            self.ok,
             self.close,
+            self.apply,
             self.empty,
         ];
         for row in self.pages.iter().flatten() {
             all.extend(
                 std::iter::once(row.label)
                     .chain(row.values)
-                    .chain([row.second_name])
+                    .chain([row.second_name, row.button])
                     .filter(|hwnd| !hwnd.is_null()),
             );
         }
         all
     }
 
-    fn selected_instance(&self) -> Option<&InstanceSnapshot> {
+    fn selected_listed(&self) -> Option<&InstanceSnapshot> {
         let id = self.selected.as_deref()?;
         self.snapshot
             .as_ref()?
@@ -728,8 +1113,38 @@ impl Gui {
             .find(|instance| instance.status.id == id)
     }
 
-    /// The texts that changed: the status line, the empty page's text, the selected instance's
-    /// values (none is touched without a selection: its page is hidden then).
+    /// The selected instance in the draft.
+    fn selected_drafted(&self) -> Option<&DraftInstance> {
+        let id = self.selected.as_deref()?;
+        self.draft.as_ref()?.get(id)
+    }
+
+    /// Whether an instance is selected whose details can be shown (listed by the manager, or
+    /// added in the draft).
+    fn has_selection(&self) -> bool {
+        self.selected_listed().is_some() || self.selected_drafted().is_some()
+    }
+
+    /// The selected instance can be edited now: the draft has it, a save can be asked for, and
+    /// none waits for its result.
+    fn editable_now(&self) -> bool {
+        self.writable == Writable::Yes && self.saving.is_none() && self.selected_drafted().is_some()
+    }
+
+    fn notice_text(&self) -> String {
+        model::notice_text(
+            self.lang,
+            self.saving.is_some(),
+            self.message.as_deref(),
+            self.writable,
+            self.draft.as_ref(),
+        )
+    }
+
+    /// The texts that changed: the status line, the empty page's text, the draft's line, and the
+    /// selected instance's values (none is touched without a selection: its page is hidden then):
+    /// its editable ones from the draft (or, for an instance the draft does not have, the saved
+    /// ones), the others from the snapshot (a new instance's: "not saved").
     fn changed_texts(&mut self) -> Vec<(HWND, String)> {
         let Some(snapshot) = self.snapshot.clone() else {
             return Vec::new();
@@ -737,14 +1152,41 @@ impl Gui {
         let mut wanted = vec![
             (self.status, model::status_line(&snapshot, self.lang)),
             (self.empty, model::empty_text(&snapshot, self.lang)),
+            (self.notice, self.notice_text()),
         ];
-        if let Some(instance) = self.selected_instance() {
+        if self.has_selection() {
+            let id = self.selected.clone().unwrap_or_default();
+            let listed = self.selected_listed().cloned();
+            let is_new = self.draft.as_ref().is_some_and(|draft| draft.is_new(&id));
+            let typed = self.selected_drafted().cloned().or_else(|| {
+                listed
+                    .as_ref()
+                    .map(|l| DraftInstance::from_saved(&l.status.saved))
+            });
             for (at, (tab, _)) in TABS.iter().enumerate() {
-                let mut values = model::values(*tab, instance, self.lang).into_iter();
+                let shown = match (&listed, is_new) {
+                    (Some(listed), false) => model::values(*tab, listed, self.lang),
+                    _ => model::unsaved_values(*tab, &id, self.lang),
+                };
+                let mut values = shown.into_iter();
                 for row in self.pages[at].iter().filter(|row| row.holds_values) {
-                    for hwnd in row.values.iter().filter(|hwnd| !hwnd.is_null()) {
-                        if let Some(text) = values.next() {
-                            wanted.push((*hwnd, text));
+                    for (part, hwnd) in row.values.iter().enumerate() {
+                        if hwnd.is_null() {
+                            continue;
+                        }
+                        let Some(text) = values.next() else {
+                            continue;
+                        };
+                        match (part, row.edit) {
+                            (0, Some(Field::ServerAutostart)) => {} // a check box
+                            (0, Some(field)) => {
+                                let typed = typed
+                                    .as_ref()
+                                    .and_then(|typed| typed.text(field))
+                                    .unwrap_or_default();
+                                wanted.push((*hwnd, typed.to_owned()));
+                            }
+                            _ => wanted.push((*hwnd, text)),
                         }
                     }
                 }
@@ -763,16 +1205,41 @@ impl Gui {
             .collect()
     }
 
+    /// The check boxes whose state changes (the selected instance's, from the draft).
+    fn changed_checks(&mut self) -> Vec<(HWND, bool)> {
+        let on = self
+            .selected_drafted()
+            .map(|typed| typed.server_autostart)
+            .or_else(|| {
+                self.selected_listed()
+                    .map(|listed| listed.status.saved.server_autostart)
+            });
+        let Some(on) = on else {
+            return Vec::new();
+        };
+        let boxes: Vec<HWND> = self
+            .editors
+            .iter()
+            .filter(|(_, field)| *field == Field::ServerAutostart)
+            .map(|(hwnd, _)| *hwnd)
+            .collect();
+        boxes
+            .into_iter()
+            .filter(|hwnd| self.checks.insert(*hwnd as usize, on) != Some(on))
+            .map(|hwnd| (hwnd, on))
+            .collect()
+    }
+
     /// The controls whose visibility changes: the selected page's rows when an instance is
     /// selected, else the empty page's text.
     fn changed_visibility(&mut self) -> Vec<(HWND, bool)> {
-        let has = self.selected_instance().is_some();
+        let has = self.has_selection();
         let mut wanted = vec![(self.empty, !has)];
         for (at, rows) in self.pages.iter().enumerate() {
             for row in rows {
                 for hwnd in std::iter::once(row.label)
                     .chain(row.values)
-                    .chain([row.second_name])
+                    .chain([row.second_name, row.button])
                 {
                     if !hwnd.is_null() {
                         wanted.push((hwnd, has && at == self.page));
@@ -784,6 +1251,104 @@ impl Gui {
             .into_iter()
             .filter(|(hwnd, show)| self.visible.insert(*hwnd as usize, *show) != Some(*show))
             .collect()
+    }
+
+    /// The controls whose enabled state changes (Slice 2C-4): the draft's controls while the
+    /// selected instance can be edited; Add, Apply and the taking back while a save can be asked
+    /// for (and there is something for them to do); OK and Cancel unless a save waits for its
+    /// result (OK also not when there are changes that cannot be saved now).
+    fn changed_enables(&mut self) -> Vec<(HWND, bool)> {
+        let editable = self.editable_now();
+        let can_save = self.writable == Writable::Yes && self.saving.is_none();
+        let dirty = self.draft.as_ref().is_some_and(Draft::dirty);
+        let count = self
+            .draft
+            .as_ref()
+            .map_or(0, |draft| draft.instances().len());
+        let selected_new = self
+            .selected
+            .as_deref()
+            .zip(self.draft.as_ref())
+            .is_some_and(|(id, draft)| draft.is_new(id));
+        let mut wanted: Vec<(HWND, bool)> = self
+            .editors
+            .iter()
+            .map(|(hwnd, _)| (*hwnd, editable))
+            .collect();
+        for row in self.pages.iter().flatten() {
+            if !row.button.is_null() {
+                wanted.push((row.button, editable));
+            }
+        }
+        wanted.extend([
+            (
+                self.add,
+                can_save && self.draft.is_some() && count < crate::settings::MAX_INSTANCES,
+            ),
+            (self.discard, can_save && selected_new),
+            (self.apply, can_save && dirty),
+            (
+                self.ok,
+                self.saving.is_none() && !(dirty && self.writable != Writable::Yes),
+            ),
+            (self.close, self.saving.is_none()),
+        ]);
+        wanted
+            .into_iter()
+            .filter(|(hwnd, on)| self.enabled.insert(*hwnd as usize, *on) != Some(*on))
+            .collect()
+    }
+
+    /// The list as it is to be shown now (the draft's names and instances), into `plan`: single
+    /// cells when the same instances are listed in the same order, else the whole list again with
+    /// the selection following the instance id.
+    fn list_plan(&mut self, plan: &mut Plan) {
+        let Some(snapshot) = self.snapshot.clone() else {
+            return;
+        };
+        let rows = model::edit_rows(&snapshot, self.draft.as_ref(), self.lang);
+        plan.list = Some(self.list);
+        let same_order =
+            rows.len() == self.rows.len() && rows.iter().zip(&self.rows).all(|(a, b)| a.id == b.id);
+        if same_order {
+            for (at, (new, old)) in rows.iter().zip(&self.rows).enumerate() {
+                if new.name != old.name {
+                    plan.cells.push((at, 0, new.name.clone()));
+                }
+                if new.state != old.state {
+                    plan.cells.push((at, 1, new.state.clone()));
+                }
+            }
+            // A selection made by this module (an added instance) is shown in the list too.
+            let row = self
+                .selected
+                .as_deref()
+                .and_then(|id| rows.iter().position(|row| row.id == id));
+            if row != self.selected_row {
+                self.selected_row = row;
+                plan.select = Some(row);
+            }
+        } else {
+            let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+            let row = model::reselect(self.selected.as_deref(), self.selected_row, &ids);
+            self.selected = row.map(|at| ids[at].to_owned());
+            self.selected_row = row;
+            plan.rebuild = Some(rows.clone());
+            plan.select = Some(row);
+        }
+        self.rows = rows;
+    }
+
+    /// Everything a change of the draft, the selection or the save's state may change, into
+    /// `plan`, and the self-test's view of the draft.
+    fn refresh_plan(&mut self, plan: &mut Plan) {
+        plan.fallback = Some((self.dialog, self.list));
+        self.list_plan(plan);
+        plan.texts.extend(self.changed_texts());
+        plan.checks.extend(self.changed_checks());
+        plan.shows.extend(self.changed_visibility());
+        plan.enables.extend(self.changed_enables());
+        publish_probe(self);
     }
 }
 
@@ -808,6 +1373,14 @@ struct Plan {
     select: Option<Option<usize>>,
     texts: Vec<(HWND, String)>,
     shows: Vec<(HWND, bool)>,
+    /// Slice 2C-4: controls enabled or not, check boxes checked or not, the page to show (on this
+    /// tab control), and the control to give the focus to (in this dialog).
+    enables: Vec<(HWND, bool)>,
+    checks: Vec<(HWND, bool)>,
+    page: Option<(HWND, usize)>,
+    focus: Option<(HWND, HWND)>,
+    /// The dialog and its list: where a focus goes that is left on a control just disabled.
+    fallback: Option<(HWND, HWND)>,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -830,10 +1403,12 @@ impl Drop for Ours {
     }
 }
 
-/// Carries out a plan. The list's own notifications of these changes are ignored (`OURS`).
+/// Carries out a plan. The controls' own notifications of these changes (the list's, an edit's
+/// `EN_CHANGE` for a text set here, a check box's) are ignored (`OURS`): only a person's input
+/// changes the draft.
 fn run(plan: Plan) {
+    let ours = Ours::hold();
     if let Some(list) = plan.list {
-        let ours = Ours::hold();
         if let Some(rows) = &plan.rebuild {
             // SAFETY: messages to our own list view, with items that live for each call.
             unsafe {
@@ -879,17 +1454,49 @@ fn run(plan: Plan) {
                 }
             }
         }
-        drop(ours);
+    }
+    if let Some((tab, page)) = plan.page {
+        // SAFETY: a message to our own tab control (it sends no notification for it).
+        unsafe { SendMessageW(tab, TCM_SETCURSEL, page, 0) };
     }
     for (hwnd, text) in plan.texts {
         let text = wide(&text);
         // SAFETY: one of our own controls; the text lives for the call.
         unsafe { SetWindowTextW(hwnd, text.as_ptr()) };
     }
+    for (hwnd, on) in plan.checks {
+        // SAFETY: one of our own check boxes.
+        unsafe { SendMessageW(hwnd, BM_SETCHECK, usize::from(on) * BST_CHECKED, 0) };
+    }
     for (hwnd, show) in plan.shows {
         // SAFETY: one of our own controls.
         unsafe { ShowWindow(hwnd, if show { SW_SHOW } else { SW_HIDE }) };
     }
+    let disabled_any = plan.enables.iter().any(|(_, on)| !on);
+    for (hwnd, on) in plan.enables {
+        // SAFETY: one of our own controls.
+        unsafe { EnableWindow(hwnd, i32::from(on)) };
+    }
+    if let (true, Some((dialog, list))) = (disabled_any, plan.fallback) {
+        // A focus left on a control just disabled (Apply, while its save runs) goes to the list,
+        // never stays where the keyboard cannot use it.
+        // SAFETY: questions about, and the focus within, our own dialog.
+        unsafe {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
+            let focus = GetFocus();
+            if !focus.is_null()
+                && IsWindowEnabled(focus) == 0
+                && (focus == dialog || IsChild(dialog, focus) != 0)
+            {
+                SendMessageW(dialog, WM_NEXTDLGCTL, list as WPARAM, 1);
+            }
+        }
+    }
+    if let Some((dialog, control)) = plan.focus {
+        // SAFETY: the focus within our own dialog.
+        unsafe { SendMessageW(dialog, WM_NEXTDLGCTL, control as WPARAM, 1) };
+    }
+    drop(ours);
 }
 
 fn set_cell(list: HWND, row: usize, column: i32, text: &str) {
@@ -906,40 +1513,88 @@ fn set_cell(list: HWND, row: usize, column: i32, text: &str) {
 /// Puts a snapshot (offer number `version`) on the window: the list (kept in place when only its
 /// texts changed, so its focus and scroll stay; made again when the instances changed, the
 /// selection following the instance id), the selected instance's values and the status line.
+///
+/// Slice 2C-4: the draft is made from the first snapshot whose settings can be edited; while it
+/// changes nothing it follows the settings in force; otherwise nothing in a snapshot touches it (a
+/// supervisor's report changes the read-only values, never what is typed). A result of this
+/// dialog's own save is taken here: a save that took makes the settings now in force its new
+/// basis; any other result leaves the draft as it is, and says what happened.
 fn apply_snapshot(snapshot: Rc<DialogSnapshot>, version: u64) {
     let plan = with_gui(|gui| {
         if version <= gui.version {
             return None;
         }
         gui.version = version;
-        let rows = model::list_rows(&snapshot, gui.lang);
-        let same_order =
-            rows.len() == gui.rows.len() && rows.iter().zip(&gui.rows).all(|(a, b)| a.id == b.id);
-        let mut plan = Plan {
-            list: Some(gui.list),
-            ..Plan::default()
-        };
-        if same_order {
-            for (at, (new, old)) in rows.iter().zip(&gui.rows).enumerate() {
-                if new.name != old.name {
-                    plan.cells.push((at, 0, new.name.clone()));
-                }
-                if new.state != old.state {
-                    plan.cells.push((at, 1, new.state.clone()));
-                }
-            }
-        } else {
-            let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
-            let row = model::reselect(gui.selected.as_deref(), gui.selected_row, &ids);
-            gui.selected = row.map(|at| ids[at].to_owned());
-            gui.selected_row = row;
-            plan.rebuild = Some(rows.clone());
-            plan.select = Some(row);
-        }
-        gui.rows = rows;
         gui.snapshot = Some(Rc::clone(&snapshot));
-        plan.texts = gui.changed_texts();
-        plan.shows = gui.changed_visibility();
+        gui.writable = snapshot.edit.writable;
+        let basis = snapshot.edit.basis.as_ref();
+        // Held now: the instances whose target this save changed that the manager holds (review
+        // round 1, S2C4-11: a target set back to the one first known is not held, and not said to
+        // be).
+        let held = |targets: &[String]| {
+            snapshot.instances.iter().any(|instance| {
+                targets.contains(&instance.status.id)
+                    && instance.status.hold == Some(crate::manager::Hold::TargetChanged)
+            })
+        };
+        match gui.track.on_view(&snapshot.edit.save) {
+            Some(Resolution::Settled(Settled::NotSent)) => {
+                gui.saving = None;
+                gui.message = Some(t(gui.lang, Key::NoticeNotSent));
+            }
+            Some(Resolution::Settled(Settled::Done { outcome, applied })) => {
+                let saving = gui.saving.take();
+                if outcome == SaveOutcome::Saved {
+                    if let (Some(draft), Some(basis)) = (gui.draft.as_mut(), basis) {
+                        draft.rebase(basis.clone());
+                    }
+                }
+                if outcome == SaveOutcome::Unknown {
+                    // Its real result may still come (its thread ended first): what the draft
+                    // was then is kept, so a later edit is never lost by it.
+                    gui.unknown = Some((saving.clone().unwrap_or_default(), gui.draft.clone()));
+                }
+                let targets = saving.map(|s| s.targets).unwrap_or_default();
+                gui.message = Some(model::outcome_text(
+                    &outcome,
+                    applied,
+                    held(&targets),
+                    gui.lang,
+                ));
+            }
+            Some(Resolution::Late(Settled::Done { outcome, applied })) => {
+                // Once, for that request only; the dialog never closes by itself for it.
+                let (saving, then) = gui.unknown.take().unwrap_or_default();
+                if outcome == SaveOutcome::Saved {
+                    if let (Some(draft), Some(basis)) = (gui.draft.as_mut(), basis) {
+                        if then.as_ref() == Some(&*draft) {
+                            draft.rebase(basis.clone());
+                        } else {
+                            draft.rebase_keeping_edits(basis.clone());
+                        }
+                    }
+                }
+                gui.message = Some(format!(
+                    "{}{}",
+                    t(gui.lang, Key::NoticeSaveResolved),
+                    model::outcome_text(&outcome, applied, held(&saving.targets), gui.lang)
+                ));
+            }
+            Some(Resolution::Late(Settled::NotSent)) | None => {}
+        }
+        if gui.saving.is_none() {
+            match (gui.draft.as_mut(), basis) {
+                (None, Some(basis)) if gui.writable == Writable::Yes => {
+                    gui.draft = Some(Draft::new(basis.clone()));
+                }
+                (Some(draft), Some(basis)) if !draft.dirty() && draft.basis() != basis => {
+                    *draft = Draft::new(basis.clone());
+                }
+                _ => {}
+            }
+        }
+        let mut plan = Plan::default();
+        gui.refresh_plan(&mut plan);
         Some(plan)
     })
     .flatten();
@@ -963,15 +1618,17 @@ fn on_user_selection() {
             .filter(|row| *row < gui.rows.len());
         gui.selected_row = row;
         gui.selected = row.map(|at| gui.rows[at].id.clone());
-        (
-            Plan {
-                texts: gui.changed_texts(),
-                shows: gui.changed_visibility(),
-                ..Plan::default()
-            },
-            row.is_none(),
-            gui.tab,
-        )
+        // The draft's values of the instance now selected (each instance keeps its own).
+        let mut plan = Plan {
+            fallback: Some((gui.dialog, gui.list)),
+            ..Plan::default()
+        };
+        plan.texts = gui.changed_texts();
+        plan.checks = gui.changed_checks();
+        plan.shows = gui.changed_visibility();
+        plan.enables = gui.changed_enables();
+        publish_probe(gui);
+        (plan, row.is_none(), gui.tab)
     });
     let Some((plan, none, tab)) = plan else {
         return;
@@ -988,6 +1645,477 @@ fn on_user_selection() {
             }
         }
     }
+}
+
+/// `EN_CHANGE`: an edit's text changed.
+const EN_CHANGE: usize = 0x0300;
+
+/// What a control of the draft says now.
+enum Typed {
+    Text(String),
+    Check(bool),
+}
+
+/// A control's text, read on its own thread.
+fn text_of(hwnd: HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    // SAFETY: one of our own controls; the buffer lives for the call and is one longer than the
+    // text, for its NUL.
+    unsafe {
+        let length = GetWindowTextLengthW(hwnd).max(0) as usize;
+        let mut buffer = vec![0u16; length + 1];
+        let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32).max(0);
+        String::from_utf16_lossy(&buffer[..copied as usize])
+    }
+}
+
+/// A person typed in, or clicked, one of the draft's controls (Slice 2C-4): the draft of the
+/// selected instance takes it. A change made by this module itself (`OURS`) is not one.
+fn on_field_changed(control: HWND) {
+    if OURS.with(Cell::get) {
+        return;
+    }
+    let Some(field) = with_gui(|gui| {
+        gui.editors
+            .iter()
+            .find(|(hwnd, _)| *hwnd == control)
+            .map(|(_, field)| *field)
+    })
+    .flatten() else {
+        return;
+    };
+    // Read before the state is borrowed (a query to our own control; nothing comes back here).
+    let typed = if field == Field::ServerAutostart {
+        // SAFETY: a query to our own check box.
+        Typed::Check(unsafe { SendMessageW(control, BM_GETCHECK, 0, 0) } as usize == BST_CHECKED)
+    } else {
+        Typed::Text(text_of(control))
+    };
+    let plan = with_gui(|gui| {
+        let key = control as usize;
+        let id = gui.selected.clone();
+        let taken = match (gui.editable_now(), id, gui.draft.as_mut(), &typed) {
+            (true, Some(id), Some(draft), Typed::Text(text)) => {
+                gui.texts.insert(key, text.clone());
+                draft.set_text(&id, field, text);
+                true
+            }
+            (true, Some(id), Some(draft), Typed::Check(on)) => {
+                gui.checks.insert(key, *on);
+                draft.set_autostart(&id, *on);
+                true
+            }
+            _ => false,
+        };
+        if taken {
+            gui.message = None;
+            gui.discard_armed = false;
+        } else {
+            // Not editable now (a save runs): the control shows the draft again.
+            gui.texts.remove(&key);
+            gui.checks.remove(&key);
+        }
+        let mut plan = Plan::default();
+        gui.refresh_plan(&mut plan);
+        plan
+    });
+    if let Some(plan) = plan {
+        run(plan);
+    }
+}
+
+/// The ids of the pages' buttons (the target's Browse).
+fn is_browse(id: i32) -> bool {
+    let row = model::field_row(Field::TargetVault);
+    id == ids::page(model::field_page(Field::TargetVault), row, 4)
+}
+
+/// Cancel, Esc or the close button (Slice 2C-4): unsaved changes are thrown away only when Cancel
+/// is asked twice (the first time says what would be lost); never while a save waits for its result
+/// (that would look like the save was called off: it is not). What was saved before stays saved;
+/// the file is never written by closing.
+fn on_cancel(dialog: HWND) {
+    let decision = with_gui(|gui| {
+        let dirty = gui.draft.as_ref().is_some_and(Draft::dirty);
+        if gui.saving.is_some() {
+            gui.message = Some(t(gui.lang, Key::NoticeCloseWhileSaving));
+        } else if dirty && !gui.discard_armed {
+            gui.discard_armed = true;
+            gui.message = Some(t(gui.lang, Key::NoticeDiscardArmed));
+        } else {
+            return Decision::Close;
+        }
+        let mut plan = Plan::default();
+        gui.refresh_plan(&mut plan);
+        Decision::Plan(Box::new(plan), None)
+    })
+    .unwrap_or(Decision::Close);
+    carry_out(dialog, decision);
+}
+
+fn carry_out(dialog: HWND, decision: Decision) {
+    match decision {
+        Decision::Nothing => {}
+        Decision::Close => {
+            post(dialog, EVENT_CLOSE);
+        }
+        Decision::Plan(plan, event) => {
+            run(*plan);
+            if let Some(event) = event {
+                // Self-test: "posted", and never arrives (the UI's watch timer finds the request).
+                let lost = event == EVENT_SAVE && fault::take(Fault::SaveEventLost);
+                if !lost && !post(dialog, event) && event == EVENT_SAVE {
+                    // Not even posted: the UI never hears of it unless its watch timer looks
+                    // (`save_waiting`). Taken back now, and said so: nothing was written.
+                    let taken = SAVE_ASK.with(|ask| ask.borrow_mut().take()).is_some();
+                    if taken {
+                        if let Some(plan) = with_gui(|gui| {
+                            gui.saving = None;
+                            gui.message = Some(t(gui.lang, Key::NoticeNotSent));
+                            let mut plan = Plan::default();
+                            gui.refresh_plan(&mut plan);
+                            plan
+                        }) {
+                            run(plan);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Apply (`close_after` false) or OK (true), Slice 2C-4. Nothing while a save waits for its result.
+/// With no change: OK closes, Apply says there is nothing to save. A draft the rules refuse is not
+/// handed on: the refusal is said, and the instance and field it is about are shown and focused.
+/// Else the draft, as checked settings, and the file it was made from are handed to the UI
+/// (`SAVE_ASK`, `EVENT_SAVE`), which hands them to the operations thread; the dialog then waits for
+/// the result (nothing can be edited, added, applied or closed by the person meanwhile).
+fn on_save(dialog: HWND, close_after: bool) {
+    let generation = generation_of(dialog);
+    let decision = with_gui(|gui| {
+        if gui.saving.is_some() {
+            return Decision::Nothing;
+        }
+        let lang = gui.lang;
+        let Some(draft) = gui.draft.as_ref() else {
+            return if close_after {
+                Decision::Close
+            } else {
+                Decision::Nothing
+            };
+        };
+        let mut plan = Plan::default();
+        if !draft.dirty() {
+            if close_after {
+                return Decision::Close;
+            }
+            gui.message = Some(t(lang, Key::NoticeNoChanges));
+            gui.refresh_plan(&mut plan);
+            return Decision::Plan(Box::new(plan), None);
+        }
+        if gui.writable != Writable::Yes {
+            gui.message = model::read_only_text(gui.writable, lang);
+            gui.refresh_plan(&mut plan);
+            return Decision::Plan(Box::new(plan), None);
+        }
+        match draft.check() {
+            Err(problem) => {
+                gui.message = Some(model::problem_text(&problem, draft, lang));
+                gui.discard_armed = false;
+                // Shown where it is: its instance selected, its field's page, the field focused.
+                if let Some(id) = problem.id.clone() {
+                    gui.selected = Some(id);
+                }
+                if let Some(field) = problem.field {
+                    gui.page = model::field_page(field);
+                    plan.page = Some((gui.tab, gui.page));
+                    let row = model::field_row(field);
+                    let control = gui.pages[gui.page][row].values[0];
+                    plan.focus = Some((gui.dialog, control));
+                }
+                gui.refresh_plan(&mut plan);
+                Decision::Plan(Box::new(plan), None)
+            }
+            Ok(next) => {
+                let base = draft.base();
+                let targets: Vec<String> = next
+                    .instances
+                    .iter()
+                    .filter(|instance| {
+                        base.instance(&instance.id).is_some_and(|saved| {
+                            !crate::settings::same_target(&saved.vault_path, &instance.vault_path)
+                        })
+                    })
+                    .map(|instance| instance.id.clone())
+                    .collect();
+                let id = NEXT_SAVE.fetch_add(1, Ordering::SeqCst);
+                SAVE_ASK.with(|ask| {
+                    *ask.borrow_mut() = Some(SaveAsk {
+                        generation,
+                        id,
+                        close_after,
+                        basis: draft.basis().clone(),
+                        next,
+                    })
+                });
+                gui.saving = Some(Saving { targets });
+                gui.track.start(id);
+                gui.unknown = None;
+                gui.message = None;
+                gui.discard_armed = false;
+                gui.refresh_plan(&mut plan);
+                Decision::Plan(Box::new(plan), Some(EVENT_SAVE))
+            }
+        }
+    })
+    .unwrap_or(Decision::Nothing);
+    carry_out(dialog, decision);
+}
+
+/// Add (Slice 2C-4): a new instance in the draft, with a new id, selected, its name focused.
+/// Nothing is saved, started, made or approved by it; at the maximum, it says so.
+fn on_add() {
+    let plan = with_gui(|gui| {
+        if gui.writable != Writable::Yes || gui.saving.is_some() {
+            return None;
+        }
+        let lang = gui.lang;
+        let listed: Vec<String> = gui
+            .snapshot
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .instances
+                    .iter()
+                    .map(|instance| instance.status.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let draft = gui.draft.as_mut()?;
+        let mut plan = Plan::default();
+        // From the system's random source; if it fails, nothing is added (review round 1).
+        let made = draft::new_instance_id(|id| {
+            draft.taken_id(id) || listed.iter().any(|listed| listed == id)
+        });
+        let Ok(id) = made else {
+            gui.message = Some(t(lang, Key::NoticeIdFailed));
+            gui.refresh_plan(&mut plan);
+            return Some(plan);
+        };
+        match draft.add(id.clone(), &t(lang, Key::NewInstanceStem)) {
+            Ok(()) => {
+                gui.selected = Some(id);
+                gui.page = 0;
+                gui.message = None;
+                gui.discard_armed = false;
+                plan.page = Some((gui.tab, 0));
+                let name = gui.pages[0][model::field_row(Field::Name)].values[0];
+                plan.focus = Some((gui.dialog, name));
+            }
+            Err(_) => gui.message = Some(t(lang, Key::NoticeTooMany)),
+        }
+        gui.refresh_plan(&mut plan);
+        Some(plan)
+    })
+    .flatten();
+    if let Some(plan) = plan {
+        run(plan);
+    }
+}
+
+/// The taking back of the selected instance, if it was added in this draft (Slice 2C-4). A saved
+/// instance is never removed here.
+fn on_discard() {
+    let plan = with_gui(|gui| {
+        if gui.saving.is_some() {
+            return None;
+        }
+        let id = gui.selected.clone()?;
+        let draft = gui.draft.as_mut()?;
+        if !draft.discard_new(&id) {
+            return None;
+        }
+        gui.message = None;
+        gui.discard_armed = false;
+        let mut plan = Plan::default();
+        gui.refresh_plan(&mut plan);
+        plan.focus = Some((gui.dialog, gui.list));
+        Some(plan)
+    })
+    .flatten();
+    if let Some(plan) = plan {
+        run(plan);
+    }
+}
+
+/// Browse (Slice 2C-4): Windows' own file picker (`GetOpenFileNameW`) for the selected instance's
+/// target. Only a file that exists can be chosen; nothing is opened, read, made or approved: the
+/// chosen path goes into the draft, and nowhere else. Cancelled, the draft is as it was.
+///
+/// The picker runs its own modal loop on this thread (Windows' loop, not one of the tray's): it is
+/// called from the dialog procedure, with no borrow held (neither the UI's nor this module's), so
+/// whatever that loop dispatches meanwhile (the supervisors' reports, the controller's, the watch
+/// timer, a quit, the session's end) is handled as ever, and every tray operation is still refused
+/// (the dialog is shown). The settings dialog is the picker's owner, so it takes no input meanwhile.
+/// If the dialog went while the picker was open (a quit destroys it, and its picker with it), the
+/// result is not used; if the tray's own window went too, its loop's quit message is posted again
+/// (the picker's loop may have taken it).
+fn on_browse(dialog: HWND) {
+    let generation = generation_of(dialog);
+    // Refused while the dialog closes or the tray quits (nothing is offered then), and while
+    // nothing can be edited (a save runs, the file cannot be saved, ...).
+    if CLOSING.load(Ordering::SeqCst) {
+        BROWSE_REFUSED.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
+    let Some((id, current, lang)) = with_gui(|gui| {
+        if !gui.editable_now() {
+            return None;
+        }
+        let id = gui.selected.clone()?;
+        let current = gui.selected_drafted()?.vault_path.clone();
+        Some((id, current, gui.lang))
+    })
+    .flatten() else {
+        BROWSE_REFUSED.fetch_add(1, Ordering::SeqCst);
+        return;
+    };
+    // One picker at a time (review round 1, S2C4-01): a Browse delivered by the open picker's own
+    // loop is refused here and changes nothing (not the open state, not a pending destruction).
+    let Some(open) = PickerOpen::take() else {
+        BROWSE_REFUSED.fetch_add(1, Ordering::SeqCst);
+        return;
+    };
+    PICKERS.fetch_add(1, Ordering::SeqCst);
+    let picked = pick_vault(dialog, &current, lang);
+    // Ended by the one that opened it, on every way back (also when it could not be shown).
+    drop(open);
+    // The dialog was to go meanwhile (a quit, the session's end): it goes now, and with it the
+    // tray's own window if the quit's last step waited for it. Whatever was chosen is not used.
+    let owner_after = OWNER_AFTER_PICKER.swap(0, Ordering::SeqCst) as HWND;
+    if DESTROY_AFTER_PICKER.swap(false, Ordering::SeqCst) || !owner_after.is_null() {
+        PICKED.store(PICKED_STALE, Ordering::SeqCst);
+        // SAFETY: our own dialog and the tray's own window, on their thread, with no borrow held
+        // and no other modal loop of ours running; the owner's WM_DESTROY ends the message loop.
+        unsafe {
+            if is_alive(generation) {
+                DestroyWindow(dialog);
+            }
+            if !owner_after.is_null() {
+                DestroyWindow(owner_after);
+            }
+        }
+        return;
+    }
+    // The dialog closes (a Cancel posted before, the quit's destruction not yet run): not used.
+    if !is_alive(generation) || self::current() != dialog || CLOSING.load(Ordering::SeqCst) {
+        PICKED.store(PICKED_STALE, Ordering::SeqCst);
+        return;
+    }
+    let Some(path) = picked else {
+        PICKED.store(PICKED_CANCELLED, Ordering::SeqCst);
+        return;
+    };
+    let plan = with_gui(|gui| {
+        let still = gui.dialog == dialog
+            && gui.editable_now()
+            && gui.selected.as_deref() == Some(id.as_str());
+        let draft = gui.draft.as_mut().filter(|_| still)?;
+        draft.set_text(&id, Field::TargetVault, &path);
+        gui.message = None;
+        gui.discard_armed = false;
+        let mut plan = Plan::default();
+        gui.refresh_plan(&mut plan);
+        Some(plan)
+    })
+    .flatten();
+    PICKED.store(
+        if plan.is_some() {
+            PICKED_TAKEN
+        } else {
+            PICKED_STALE
+        },
+        Ordering::SeqCst,
+    );
+    if let Some(plan) = plan {
+        run(plan);
+    }
+}
+
+/// Self-test only (a run with faults enabled): the next Browse answers with this path at once, as
+/// if it had been chosen in the picker (the picker itself is opened, cancelled and closed under a
+/// quit by the self-test for real; typing into Windows' own picker is the person's acceptance).
+static SCRIPTED_PICK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Self-test: the next Browse "chooses" `path` (nothing in a run without faults enabled).
+pub fn script_pick(path: String) {
+    if fault::enabled() {
+        *SCRIPTED_PICK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
+    }
+}
+
+/// Windows' file picker for a vault: `.sqlite3` first, any file second; an existing file only.
+/// It starts in the folder of `current` when that is an absolute path. `None` when cancelled (or
+/// it could not be shown).
+fn pick_vault(owner: HWND, current: &str, lang: Lang) -> Option<String> {
+    if let Some(path) = SCRIPTED_PICK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        return Some(path);
+    }
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_DONTADDTORECENT, OFN_ENABLESIZING, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+        OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let filter: Vec<u16> = format!(
+        "{}\0*.sqlite3\0{}\0*.*\0\0",
+        t(lang, Key::PickerFilterVault),
+        t(lang, Key::PickerFilterAll)
+    )
+    .encode_utf16()
+    .collect();
+    let title = wide(&t(lang, Key::PickerTitle));
+    let folder = std::path::Path::new(current)
+        .parent()
+        .filter(|parent| parent.is_absolute())
+        .map(|parent| wide(&parent.to_string_lossy()));
+    let mut file = vec![0u16; 32_768];
+    // SAFETY: a zeroed OPENFILENAMEW with its size, every pointer to a buffer of ours that lives
+    // for the call; the owner is our own dialog.
+    let chosen = unsafe {
+        let mut request: OPENFILENAMEW = std::mem::zeroed();
+        request.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        request.hwndOwner = owner;
+        request.lpstrFilter = filter.as_ptr();
+        request.nFilterIndex = 1;
+        request.lpstrFile = file.as_mut_ptr();
+        request.nMaxFile = file.len() as u32;
+        request.lpstrTitle = title.as_ptr();
+        if let Some(folder) = &folder {
+            request.lpstrInitialDir = folder.as_ptr();
+        }
+        request.Flags = OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_HIDEREADONLY
+            | OFN_NOCHANGEDIR
+            | OFN_DONTADDTORECENT
+            | OFN_ENABLESIZING;
+        GetOpenFileNameW(&mut request) != 0
+    };
+    if !chosen {
+        return None;
+    }
+    let end = file
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(file.len());
+    Some(String::from_utf16_lossy(&file[..end])).filter(|path| !path.is_empty())
 }
 
 /// The keyboard's page switch (as in Windows' property sheets): Ctrl+Tab and Ctrl+PageDown go to
@@ -1102,7 +2230,12 @@ const SS_NOPREFIX: u32 = 0x80;
 const SS_ENDELLIPSIS: u32 = 0x4000;
 const ES_AUTOHSCROLL: u32 = 0x80;
 const ES_READONLY: u32 = 0x800;
+const ES_MULTILINE: u32 = 0x4;
+const ES_AUTOVSCROLL: u32 = 0x40;
+const ES_WANTRETURN: u32 = 0x1000;
+const WS_VSCROLL: u32 = 0x0020_0000;
 const BS_PUSHBUTTON: u32 = 0;
+const BS_AUTOCHECKBOX: u32 = 0x3;
 const LVS_REPORT: u32 = 0x1;
 const LVS_SINGLESEL: u32 = 0x4;
 const LVS_SHOWSELALWAYS: u32 = 0x8;
@@ -1413,19 +2546,34 @@ fn build(dialog: HWND, lang: Lang) -> Result<(), ()> {
         font,
         list_label: made.list_label,
         list: made.list,
+        add: made.add,
+        discard: made.discard,
         tab: made.tab,
+        notice: made.notice,
         status: made.status,
+        ok: made.ok,
         close: made.close,
+        apply: made.apply,
         empty: made.empty,
         pages: made.pages,
+        editors: made.editors,
         texts: HashMap::new(),
         visible: HashMap::new(),
+        enabled: HashMap::new(),
+        checks: HashMap::new(),
         version: 0,
         snapshot: None,
         rows: Vec::new(),
         selected: None,
         selected_row: None,
         page: 0,
+        draft: None,
+        writable: Writable::Reading,
+        saving: None,
+        track: model::SaveTrack::default(),
+        unknown: None,
+        message: None,
+        discard_armed: false,
     };
     let (font_handle, controls) = (gui.font.handle, gui.controls());
     GUI.with(|slot| *slot.borrow_mut() = Some(gui));
@@ -1434,8 +2582,10 @@ fn build(dialog: HWND, lang: Lang) -> Result<(), ()> {
         // SAFETY: our own control; the font outlives it (freed at the dialog's WM_NCDESTROY).
         unsafe { SendMessageW(control, WM_SETFONT, font_handle as WPARAM, 0) };
     }
+    // Nothing can be edited before a snapshot says it can (the draft is made from it).
     if let Some(plan) = with_gui(|gui| Plan {
         shows: gui.changed_visibility(),
+        enables: gui.changed_enables(),
         ..Plan::default()
     }) {
         run(plan);
@@ -1454,12 +2604,49 @@ fn build(dialog: HWND, lang: Lang) -> Result<(), ()> {
 struct Made {
     list_label: HWND,
     list: HWND,
+    add: HWND,
+    discard: HWND,
     tab: HWND,
     empty: HWND,
     pages: Vec<Vec<PageRow>>,
+    editors: Vec<(HWND, Field)>,
+    notice: HWND,
     status: HWND,
+    ok: HWND,
     close: HWND,
+    apply: HWND,
 }
+
+/// The tab control's subclass (Slice 2C-4): the pages' controls are its children, so their
+/// notifications (an edit's change, a click on the check box or on Browse) come to it; they are
+/// handed to the dialog (`data`), whose procedure decides. Removed when the tab control goes.
+unsafe extern "system" fn tab_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    data: usize,
+) -> isize {
+    match msg {
+        WM_COMMAND => {
+            // SAFETY: our own dialog (the tab control's parent, alive while its child is).
+            unsafe { SendMessageW(data as HWND, WM_COMMAND, wparam, lparam) };
+            0
+        }
+        WM_NCDESTROY => {
+            // SAFETY: our own subclass of this window, still alive during WM_NCDESTROY.
+            unsafe { RemoveWindowSubclass(hwnd, Some(tab_proc), TAB_SUBCLASS_ID) };
+            // SAFETY: the next handler of the chain.
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+        // SAFETY: the next handler of the chain (the tab control's own procedure).
+        _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// The id of the dialog's subclass of its tab control.
+const TAB_SUBCLASS_ID: usize = 0x4D44;
 
 /// Makes the window's controls, in their tab order: the list's label and the list, the tab control
 /// with its pages' controls (their parent, so that they are drawn on it and Tab goes through them
@@ -1483,6 +2670,27 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
             id,
         ))
     };
+    // Slice 2C-4: the draft's controls. A single line, or (the Host names) one per line: Enter
+    // there starts a new line, never OK.
+    let editable = |parent: HWND, id: i32, lines: bool| {
+        let style = if lines {
+            WS_TABSTOP | ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL
+        } else {
+            WS_TABSTOP | ES_AUTOHSCROLL
+        };
+        made(child(parent, edit, "", style, WS_EX_CLIENTEDGE, id))
+    };
+    let push = |parent: HWND, text: &str, id: i32| {
+        made(child(
+            parent,
+            button,
+            text,
+            WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            0,
+            id,
+        ))
+    };
+    let mut editors: Vec<(HWND, Field)> = Vec::new();
     let list_label = label(
         dialog,
         &t(lang, Key::DialogInstances),
@@ -1554,7 +2762,12 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                 RowKind::Header => PageRow {
                     label: null,
                     values: [
-                        label(tab, &t(lang, Key::DialogColumnSaved), id(1), SS_ENDELLIPSIS)?,
+                        label(
+                            tab,
+                            &t(lang, row.label.unwrap_or(Key::DialogColumnSaved)),
+                            id(1),
+                            SS_ENDELLIPSIS,
+                        )?,
                         label(
                             tab,
                             &t(lang, Key::DialogColumnApplied),
@@ -1564,25 +2777,83 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                     ],
                     holds_values: false,
                     second_name: null,
+                    edit: None,
+                    button: null,
                 },
+                // The server's start with the tray: a check box, named by its own text (its
+                // row's label is left empty, so it is not said twice).
+                RowKind::Single if row.edit == Some(Field::ServerAutostart) => {
+                    let caption = label(tab, "", id(0), SS_ENDELLIPSIS)?;
+                    let check = made(child(
+                        tab,
+                        button,
+                        &text,
+                        WS_TABSTOP | BS_AUTOCHECKBOX,
+                        0,
+                        id(1),
+                    ))?;
+                    editors.push((check, Field::ServerAutostart));
+                    PageRow {
+                        label: caption,
+                        values: [check, null],
+                        holds_values: true,
+                        second_name: null,
+                        edit: row.edit,
+                        button: null,
+                    }
+                }
                 RowKind::Single => PageRow {
                     label: label(tab, &text, id(0), SS_ENDELLIPSIS)?,
                     values: [value(tab, id(1), 0)?, null],
                     holds_values: true,
                     second_name: null,
+                    edit: None,
+                    button: null,
                 },
-                RowKind::Dual => {
-                    // In this order: the label names the saved value (the first edit after it);
-                    // the second value gets its own name, a static of no size just before it.
+                RowKind::Dual | RowKind::DualButton | RowKind::TallDual(_) => {
+                    // In this order: the label names the first value (the draft's, or the saved
+                    // one), the first control after it; the second value gets its own name, a
+                    // static of no size just before it; then the row's button.
+                    let lines = matches!(row.kind, RowKind::TallDual(_));
                     let caption = label(tab, &text, id(0), SS_ENDELLIPSIS)?;
-                    let first = value(tab, id(1), 0)?;
+                    let first = match row.edit {
+                        Some(field) => {
+                            let control = editable(tab, id(1), lines)?;
+                            editors.push((control, field));
+                            control
+                        }
+                        None => value(tab, id(1), 0)?,
+                    };
                     let applied_name = fill(lang, Key::DialogAppliedOf, &[("field", &text)]);
                     let second_name = label(tab, &applied_name, id(3), 0)?;
+                    let second = value(
+                        tab,
+                        id(2),
+                        if lines {
+                            ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL
+                        } else {
+                            0
+                        },
+                    )?;
+                    let row_button = if row.kind == RowKind::DualButton {
+                        made(child(
+                            tab,
+                            button,
+                            &t(lang, Key::DialogBrowse),
+                            WS_TABSTOP | BS_PUSHBUTTON,
+                            0,
+                            id(4),
+                        ))?
+                    } else {
+                        null
+                    };
                     PageRow {
                         label: caption,
-                        values: [first, value(tab, id(2), 0)?],
+                        values: [first, second],
                         holds_values: true,
                         second_name,
+                        edit: row.edit,
+                        button: row_button,
                     }
                 }
                 RowKind::Note(_) => PageRow {
@@ -1590,6 +2861,8 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                     values: [null, null],
                     holds_values: false,
                     second_name: null,
+                    edit: None,
+                    button: null,
                 },
             };
             rows.push(made_row);
@@ -1597,23 +2870,33 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
         pages.push(rows);
     }
     let empty = label(tab, "", ids::EMPTY, 0)?;
+    // In the tab order after the pages (Tab goes from the list into the page shown): Add and the
+    // taking back (under the list), the draft's line, the status line, OK, Cancel and Apply.
+    let add = push(dialog, &t(lang, Key::DialogAdd), ids::ADD)?;
+    let discard = push(dialog, &t(lang, Key::DialogDiscardNew), ids::DISCARD)?;
+    let notice = value(dialog, ids::NOTICE, WS_VISIBLE)?;
     let status = value(dialog, ids::STATUS, WS_VISIBLE)?;
-    let close = made(child(
-        dialog,
-        button,
-        &t(lang, Key::DialogClose),
-        WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        0,
-        ids::CLOSE,
-    ))?;
+    let ok = push(dialog, &t(lang, Key::DialogOk), ids::OK)?;
+    let close = push(dialog, &t(lang, Key::DialogCancel), ids::CLOSE)?;
+    let apply = push(dialog, &t(lang, Key::DialogApply), ids::APPLY)?;
+    // SAFETY: a subclass of our own tab control, on its thread; removed when it goes (`tab_proc`).
+    if unsafe { SetWindowSubclass(tab, Some(tab_proc), TAB_SUBCLASS_ID, dialog as usize) } == 0 {
+        return None; // without it no edit would reach the draft
+    }
     Some(Made {
         list_label,
         list,
+        add,
+        discard,
         tab,
         empty,
         pages,
+        editors,
+        notice,
         status,
+        ok,
         close,
+        apply,
     })
 }
 
@@ -1628,7 +2911,18 @@ fn relayout(dialog: HWND) {
         (
             gui.dpi,
             gui.line_px,
-            [gui.list_label, gui.list, gui.tab, gui.status, gui.close],
+            [
+                gui.list_label,
+                gui.list,
+                gui.add,
+                gui.discard,
+                gui.tab,
+                gui.notice,
+                gui.status,
+                gui.ok,
+                gui.close,
+                gui.apply,
+            ],
             gui.tab,
             gui.list,
         )
@@ -1642,9 +2936,14 @@ fn relayout(dialog: HWND) {
     for (hwnd, rect) in frame_controls.into_iter().zip([
         frame.list_label,
         frame.list,
+        frame.add,
+        frame.discard,
         frame.tab,
+        frame.notice,
         frame.status,
+        frame.ok,
         frame.close,
+        frame.apply,
     ]) {
         move_to(hwnd, rect);
     }
@@ -1700,6 +2999,9 @@ fn relayout(dialog: HWND) {
                     if let (false, Some(place)) = (hwnd.is_null(), place) {
                         moves.push((*hwnd, place));
                     }
+                }
+                if let (false, Some(place)) = (row.button.is_null(), rect.button) {
+                    moves.push((row.button, place));
                 }
             }
         }
@@ -2024,6 +3326,40 @@ mod tests {
         assert_eq!(ids::CLOSE, IDCANCEL as i32);
         assert!(!all.contains(&(IDOK as i32)));
         assert_eq!(all.iter().filter(|id| **id == IDCANCEL as i32).count(), 1);
+        // Slice 2C-4: OK is never the id Enter sends; the Browse button is the target row's.
+        assert_ne!(ids::OK, IDOK as i32);
+        assert!(all.contains(&ids::OK) && all.contains(&ids::APPLY) && all.contains(&ids::ADD));
+        let browse = (1000..2000).filter(|id| is_browse(*id)).collect::<Vec<_>>();
+        assert_eq!(browse.len(), 1);
+        assert!(all.contains(&browse[0]));
+    }
+
+    /// Slice 2C-4: a save asked for by one generation's dialog is never handed on for another's,
+    /// and is taken once.
+    #[test]
+    fn a_save_asked_for_is_taken_once_and_only_for_its_own_generation() {
+        let ask = |generation| SaveAsk {
+            generation,
+            id: 1,
+            close_after: false,
+            basis: Disk::Missing,
+            next: Settings::default(),
+        };
+        SAVE_ASK.with(|slot| *slot.borrow_mut() = Some(ask(3)));
+        assert_eq!(save_waiting(), Some(3));
+        assert_eq!(take_save(4), None, "another generation's");
+        assert_eq!(
+            save_waiting(),
+            None,
+            "and it is dropped, never handed on later"
+        );
+        SAVE_ASK.with(|slot| *slot.borrow_mut() = Some(ask(3)));
+        assert_eq!(take_save(3), Some(ask(3)));
+        assert_eq!(take_save(3), None, "once");
+        // Nothing is waited for and nothing is open without a dialog.
+        assert!(!saving_now() && !picker_open());
+        assert!(!close_picker());
+        assert!(!destroy_owner_after_picker(std::ptr::null_mut()));
     }
 
     #[test]

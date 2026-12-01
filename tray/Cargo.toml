@@ -37,6 +37,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    # Issue #105, Slice 2C-4 (review round 1, S2C4-03): new instance ids from the system's random
+    # source (`BCryptGenRandom`, bcrypt.dll), never from a generator of the tray's own.
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
@@ -52,6 +55,8 @@ windows-sys = { version = "0.61", features = [
     # Issue #105, Slice 2C-3: the settings dialog's list view and tab control (comctl32, already
     # imported for the window subclass; Common Controls v6 through the manifest, build.rs).
     "Win32_UI_Controls",
+    # Issue #105, Slice 2C-4: the target's file picker (`GetOpenFileNameW`, comdlg32).
+    "Win32_UI_Controls_Dialogs",
     # Slice 2C-3: the dialog's Ctrl+Tab page switch reads the Ctrl and Shift keys' state.
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

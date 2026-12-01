@@ -16,7 +16,8 @@
 //!   --selftest-scenario <name>
 //!                        with --selftest only: which scripted sequence (standard, start,
 //!                        operations, menu, unresponsive, close-while-busy, session-end-while-busy,
-//!                        gui)
+//!                        gui, controller-end, controller-panic, edit, edit-picker-quit,
+//!                        edit-picker-session-end, edit-picker-stuck, edit-save-panic)
 //!   --headless           Slice 1's host: no icon, no menu, no registration (`--no-autostart`
 //!                        does not start the server)
 //!
