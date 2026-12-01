@@ -14,7 +14,9 @@
 //!   --registry-root <id> use a private copy of the Run key under HKCU\Software\MemocampusTrayTest
 //!   --selftest           run a scripted sequence through the same actions as the menu, then quit
 //!   --selftest-scenario <name>
-//!                        with --selftest only: which scripted sequence (standard, start, operations)
+//!                        with --selftest only: which scripted sequence (standard, start,
+//!                        operations, menu, unresponsive, close-while-busy, session-end-while-busy,
+//!                        gui)
 //!   --headless           Slice 1's host: no icon, no menu, no registration (`--no-autostart`
 //!                        does not start the server)
 //!

@@ -19,6 +19,8 @@
 pub mod autostart;
 pub mod classify;
 pub mod controller;
+pub mod dialog_layout;
+pub mod dialog_model;
 pub mod fault;
 pub mod i18n;
 pub mod instance;
@@ -56,12 +58,14 @@ mod boundary {
             .join("\n")
     }
 
-    const SOURCES: [(&str, &str); 21] = [
+    const SOURCES: [(&str, &str); 24] = [
         ("autostart.rs", include_str!("autostart.rs")),
         ("classify.rs", include_str!("classify.rs")),
         ("cmdline.rs", include_str!("cmdline.rs")),
         ("controller.rs", include_str!("controller.rs")),
         ("dialog.rs", include_str!("dialog.rs")),
+        ("dialog_layout.rs", include_str!("dialog_layout.rs")),
+        ("dialog_model.rs", include_str!("dialog_model.rs")),
         ("fault.rs", include_str!("fault.rs")),
         ("i18n.rs", include_str!("i18n.rs")),
         ("instance.rs", include_str!("instance.rs")),
@@ -74,6 +78,7 @@ mod boundary {
         ("state.rs", include_str!("state.rs")),
         ("supervisor.rs", include_str!("supervisor.rs")),
         ("ui.rs", include_str!("ui.rs")),
+        ("ui/gui_selftest.rs", include_str!("ui/gui_selftest.rs")),
         ("uiflow.rs", include_str!("uiflow.rs")),
         ("view.rs", include_str!("view.rs")),
         ("wake.rs", include_str!("wake.rs")),
@@ -113,8 +118,15 @@ mod boundary {
                 assert!(!code.contains("http-token"), "{name}");
             }
         }
-        // The view and the manager decide; they open no file.
-        for name in ["view.rs", "manager.rs"] {
+        // The view, the manager and the settings dialog's model and layout decide; they open no
+        // file (Slice 2C-3: the dialog shows what the UI thread hands it, and reads nothing).
+        for name in [
+            "view.rs",
+            "manager.rs",
+            "dialog_model.rs",
+            "dialog_layout.rs",
+            "dialog.rs",
+        ] {
             let (_, source) = SOURCES.iter().find(|(n, _)| *n == name).unwrap();
             let code = code(source);
             assert!(!code.contains("fs::") && !code.contains("File::"), "{name}");

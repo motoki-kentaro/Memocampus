@@ -341,7 +341,7 @@ fn a_start_withdrawn_at_the_commit_never_lets_the_real_server_run() {
                 ticket: 0,
             })
         }
-        fn commit(&mut self, _ticket: u64) -> Result<(), Discard> {
+        fn commit(&mut self, _ticket: u64) -> Result<memocampus_tray::state::LaunchId, Discard> {
             Err(Discard::Refused(ErrorKind::Held(
                 "instance_target_changed".into(),
             )))

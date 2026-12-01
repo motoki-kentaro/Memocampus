@@ -49,6 +49,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    # Issue #105, Slice 2C-3: the settings dialog's list view and tab control (comctl32, already
+    # imported for the window subclass; Common Controls v6 through the manifest, build.rs).
+    "Win32_UI_Controls",
+    # Slice 2C-3: the dialog's Ctrl+Tab page switch reads the Ctrl and Shift keys' state.
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

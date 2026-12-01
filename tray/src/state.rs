@@ -80,9 +80,33 @@ pub enum VaultStatus {
     Refused(String),
 }
 
+/// Which start a server is (Issue #105, Slice 2C-3, review round 1): issued by the launch source
+/// when it commits a start (`LaunchSource::commit`), and carried by the supervisor's snapshots from
+/// the moment that start's child was resumed. It ties a reported state to the settings that very
+/// start was given, and nothing else: it is not the reports' `seq`, the supervisor's intent stamp or
+/// the board's epoch. Unique within one tray run: the supervisor's incarnation and a number counted
+/// per incarnation (never wrapped: a start that would need a number past the last is refused).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LaunchId {
+    pub incarnation: u64,
+    pub number: u64,
+}
+
+impl LaunchId {
+    /// A start of a source that records nothing (a plain function as the source, Slice 1's host):
+    /// never matched by any record.
+    pub const UNRECORDED: LaunchId = LaunchId {
+        incarnation: 0,
+        number: 0,
+    };
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub state: ServerState,
+    /// The start the reported child is (`LaunchId`), from its resume until it is gone; `None` while
+    /// a start is prepared or committed but not resumed, and with no child.
+    pub launch: Option<LaunchId>,
     pub vault: VaultStatus,
     /// The port the server reported, while it runs.
     pub port: Option<u16>,
@@ -110,6 +134,7 @@ impl Snapshot {
     pub fn initial() -> Self {
         Self {
             state: ServerState::Stopped,
+            launch: None,
             vault: VaultStatus::Unknown,
             port: None,
             pid: None,

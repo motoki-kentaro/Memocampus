@@ -64,9 +64,18 @@
 //!   and seen its child exit (`supervisor::Tracker`). The new supervisor is made at once and waits
 //!   in that state, rather than being made later: the menu keeps one entry per id, the refusal is
 //!   decided under the same lock as every other, and nothing needs to be scheduled.
+//!
+//! What runs (Slice 2C-3, review round 1). A commit issues the start's `LaunchId` (the slot's
+//! incarnation and a number counted per slot) and records it with what the start was given; the
+//! supervisor carries that id on its reports from the resume on. `statuses` tells, under the same
+//! lock, whether the start the latest report names is the one recorded (`applied_settings`): only
+//! then are the applied settings, "restart needed" and "hosts changed" known. A report of an earlier
+//! start, a start in progress or one stopping are "not confirmed"; a server that does not run has
+//! nothing applied. The commit boundary and the lock order are unchanged: the id is issued inside
+//! the commit's existing critical section.
 
 use crate::settings::{same_target, Instance, Settings};
-use crate::state::{ErrorKind, ServerState, Snapshot};
+use crate::state::{ErrorKind, LaunchId, ServerState, Snapshot};
 use crate::supervisor::{
     Command, Discard, Finish, LaunchSource, LaunchSpec, Prepared, SpecSource, Supervisor, Tracker,
 };
@@ -125,8 +134,11 @@ struct Slot {
     /// Bumped whenever the right to start is withdrawn: a start prepared under an older epoch is
     /// not committed.
     epoch: u64,
-    /// What its last committed start was given.
-    applied: Option<Instance>,
+    /// What its last committed start was given, with that start's id (Slice 2C-3, review round 1):
+    /// it says what runs only for the start a report names (`applied_settings`).
+    applied: Option<(LaunchId, Instance)>,
+    /// How many starts this slot (this incarnation) has committed: the last `LaunchId::number`.
+    launches: u64,
     /// Earlier supervisors of the same instance that must have ended (with their children) first.
     predecessors: Vec<Arc<Tracker>>,
 }
@@ -212,7 +224,10 @@ impl LaunchSource for BoardSource {
         })
     }
 
-    fn commit(&mut self, ticket: u64) -> Result<(), Discard> {
+    /// The commit boundary (unchanged), and the start's id: issued here, under the same lock, and
+    /// recorded with what the start was given. A number is never used twice within an incarnation:
+    /// past the last one the start is refused, never wrapped.
+    fn commit(&mut self, ticket: u64) -> Result<LaunchId, Discard> {
         let mut board = lock(&self.board);
         let prepared = self.prepared.take();
         let epoch = board.verdict(self.incarnation)?.epoch;
@@ -220,10 +235,19 @@ impl LaunchSource for BoardSource {
         else {
             return Err(Discard::Superseded);
         };
-        if let Some(slot) = board.slots.get_mut(&self.incarnation) {
-            slot.applied = Some(instance);
-        }
-        Ok(())
+        let Some(slot) = board.slots.get_mut(&self.incarnation) else {
+            return Err(Discard::Superseded);
+        };
+        let Some(number) = slot.launches.checked_add(1) else {
+            return Err(Discard::Refused(ErrorKind::LaunchFailed));
+        };
+        slot.launches = number;
+        let launch = LaunchId {
+            incarnation: self.incarnation,
+            number,
+        };
+        slot.applied = Some((launch, instance));
+        Ok(launch)
     }
 }
 
@@ -253,14 +277,50 @@ pub struct Status {
     pub saved: Instance,
     pub snapshot: Snapshot,
     pub hold: Option<Hold>,
-    /// It runs (or is starting) with server settings that differ from the saved ones.
+    /// What its running server was started with, as far as it is known (Slice 2C-3, review round
+    /// 1): decided under the board's lock, from the start the supervisor's report names.
+    pub applied: AppliedSettings,
+    /// Its running server was started with server settings that differ from the saved ones (known:
+    /// `applied` is confirmed; never decided from another start's record).
     pub restart_needed: bool,
-    /// It runs (or is starting) with other allowed Host names than the saved ones: the ones it was
-    /// started with are still the ones in effect.
+    /// Its running server was started with other allowed Host names than the saved ones: the ones
+    /// it was started with are still the ones in effect (known, as above).
     pub hosts_changed: bool,
     /// The supervisor of its earlier form (before it was removed) and that one's server.
     pub previous: Previous,
     pub incarnation: Incarnation,
+}
+
+/// What an instance's running server was started with, as far as it is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppliedSettings {
+    /// No server runs (stopped, in error): nothing is applied.
+    NotRunning,
+    /// A server starts or stops, or the start reported running is not the one recorded (a report
+    /// of an earlier start not yet replaced by the newer one's): not known now. Never "the same as
+    /// saved", never "different".
+    Unconfirmed,
+    /// The start the supervisor reports running is the one the board recorded: what it was given.
+    Confirmed(Instance),
+}
+
+/// What runs, from a supervisor's report and the board's record of its last committed start: the
+/// record counts only for the very start the report names (incarnation and number), and only while
+/// that start is reported running.
+pub fn applied_settings(
+    snapshot: &Snapshot,
+    record: Option<&(LaunchId, Instance)>,
+) -> AppliedSettings {
+    match snapshot.state {
+        ServerState::Running => match (snapshot.launch, record) {
+            (Some(reported), Some((recorded, settings))) if reported == *recorded => {
+                AppliedSettings::Confirmed(settings.clone())
+            }
+            _ => AppliedSettings::Unconfirmed,
+        },
+        ServerState::Starting | ServerState::Stopping => AppliedSettings::Unconfirmed,
+        ServerState::Stopped | ServerState::Error(_) => AppliedSettings::NotRunning,
+    }
 }
 
 /// Whether an instance named again after its removal still waits for its earlier supervisor.
@@ -415,6 +475,7 @@ impl InstanceManager {
                             retired: false,
                             epoch: 0,
                             applied: None,
+                            launches: 0,
                             predecessors: Vec::new(),
                         },
                     ));
@@ -447,6 +508,7 @@ impl InstanceManager {
                             retired: false,
                             epoch: 0,
                             applied: None,
+                            launches: 0,
                             predecessors,
                         },
                     ));
@@ -775,24 +837,34 @@ impl InstanceManager {
             })
     }
 
+    /// Every instance as the menu and the settings dialog show it, made at once: the saved settings,
+    /// the supervisor's last report taken, and what its running server was started with, all read
+    /// in one critical section of the board (Slice 2C-3, review round 1), so a report of one start is
+    /// never joined with the record of another. Nothing else is done under the lock: no Windows
+    /// call, no message, no command, no file.
     pub fn statuses(&self) -> Vec<Status> {
         let board = lock(&self.board);
         self.entries
             .iter()
             .map(|entry| {
                 let slot = board.slots.get(&entry.incarnation);
-                let applied = slot.and_then(|slot| slot.applied.as_ref());
-                let live = is_live(&entry.snapshot.state);
+                let record = slot.and_then(|slot| slot.applied.as_ref());
+                let applied = applied_settings(&entry.snapshot, record);
+                let (restart_needed, hosts_changed) = match &applied {
+                    AppliedSettings::Confirmed(running) => (
+                        server_fields_differ(running, &entry.saved),
+                        hosts_differ(running, &entry.saved),
+                    ),
+                    AppliedSettings::NotRunning | AppliedSettings::Unconfirmed => (false, false),
+                };
                 Status {
                     id: entry.saved.id.clone(),
                     saved: entry.saved.clone(),
                     snapshot: entry.snapshot.clone(),
                     hold: entry.hold,
-                    restart_needed: live
-                        && applied
-                            .is_some_and(|applied| server_fields_differ(applied, &entry.saved)),
-                    hosts_changed: live
-                        && applied.is_some_and(|applied| hosts_differ(applied, &entry.saved)),
+                    applied,
+                    restart_needed,
+                    hosts_changed,
                     previous: match slot {
                         Some(slot) if !entry.removed => slot.previous(),
                         _ => Previous::Ended,

@@ -6,17 +6,29 @@
 //! here, without `rc.exe` or another crate, and handed to the MSVC linker, which accepts `.res`
 //! inputs directly. Only the executable's static icon: the notification-area icons (green, yellow,
 //! red "M" for the MCP server's state) are drawn at run time (`src/ui.rs`) and use no resource.
+//!
+//! Issue #105, Slice 2C-3: the same `.res` also carries the application manifest
+//! (`memocampus-tray.manifest`) as `RT_MANIFEST` 1, the one Windows reads for an executable:
+//! Common Controls v6, Per-Monitor V2 DPI awareness, `asInvoker`. The linker is told to make no
+//! manifest of its own (`/MANIFEST:NO`), so there is exactly one. With another toolchain (GNU) no
+//! resource is embedded: the tray then runs DPI-unaware with the classic controls, which the
+//! dialog's code handles (it lays itself out for whatever DPI Windows reports, 96 there).
 
 use std::{env, fs, path::PathBuf};
 
 const ICON: &str = "../assets/memocampus.ico";
+const MANIFEST: &str = "memocampus-tray.manifest";
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
+const RT_MANIFEST: u16 = 24;
 /// Resource id of the icon group; Explorer shows the first group.
 const GROUP_ID: u16 = 1;
+/// `CREATEPROCESS_MANIFEST_RESOURCE_ID`: the manifest Windows reads when it starts an executable.
+const MANIFEST_ID: u16 = 1;
 
 fn main() {
     println!("cargo:rerun-if-changed={ICON}");
+    println!("cargo:rerun-if-changed={MANIFEST}");
     println!("cargo:rerun-if-changed=build.rs");
     let windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
@@ -24,13 +36,23 @@ fn main() {
         return;
     }
     if !msvc {
-        println!("cargo:warning=the executable icon is only embedded with the MSVC toolchain");
+        println!(
+            "cargo:warning=the executable icon and manifest are only embedded with the MSVC toolchain"
+        );
         return;
     }
     let ico = fs::read(ICON).unwrap_or_else(|error| panic!("{ICON}: {error}"));
+    let manifest = fs::read(MANIFEST).unwrap_or_else(|error| panic!("{MANIFEST}: {error}"));
+    assert!(
+        !manifest.starts_with(&[0xEF, 0xBB, 0xBF]) && std::str::from_utf8(&manifest).is_ok(),
+        "{MANIFEST} is UTF-8 without a byte order mark"
+    );
     let res = PathBuf::from(env::var("OUT_DIR").unwrap()).join("memocampus-tray-icon.res");
-    fs::write(&res, icon_resources(&ico)).unwrap();
+    let mut resources = icon_resources(&ico);
+    resource(&mut resources, RT_MANIFEST, MANIFEST_ID, 0x1030, &manifest);
+    fs::write(&res, resources).unwrap();
     println!("cargo:rustc-link-arg-bins={}", res.display());
+    println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
 }
 
 /// One ICO directory entry: the 12 header bytes Windows keeps in the group, and the image data.

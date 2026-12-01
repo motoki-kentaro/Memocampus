@@ -19,7 +19,8 @@
 
 use crate::classify::{classify_line, Diag, EXIT_REFUSED};
 use crate::state::{
-    error_for_refusal, ErrorKind, LastExit, RestartPolicy, ServerState, Snapshot, VaultStatus,
+    error_for_refusal, ErrorKind, LastExit, LaunchId, RestartPolicy, ServerState, Snapshot,
+    VaultStatus,
 };
 use std::ffi::OsString;
 use std::io;
@@ -96,9 +97,15 @@ pub struct Prepared {
 ///
 /// A source must decide each step in one critical section of its own state, so that no change is
 /// seen half made.
+///
+/// `commit` names the start it lets through (`LaunchId`, Slice 2C-3 review round 1): the source
+/// records with that id what the start was given. The supervisor puts the id on its snapshots only
+/// once the child was resumed, so a state it reports and a record of the source are of the same
+/// start exactly when their ids are equal. (A commit whose child then fails to resume leaves a
+/// record no snapshot ever carries.)
 pub trait LaunchSource: Send {
     fn prepare(&mut self) -> Result<Prepared, Discard>;
-    fn commit(&mut self, ticket: u64) -> Result<(), Discard>;
+    fn commit(&mut self, ticket: u64) -> Result<LaunchId, Discard>;
 }
 
 /// A plain function is a source whose answer never goes stale: it refuses in `prepare` or never.
@@ -111,8 +118,8 @@ where
             .map(|spec| Prepared { spec, ticket: 0 })
             .map_err(Discard::Refused)
     }
-    fn commit(&mut self, _ticket: u64) -> Result<(), Discard> {
-        Ok(())
+    fn commit(&mut self, _ticket: u64) -> Result<LaunchId, Discard> {
+        Ok(LaunchId::UNRECORDED)
     }
 }
 
@@ -522,6 +529,7 @@ impl Core {
     fn fail(&mut self, kind: ErrorKind) {
         self.snap.port = None;
         self.snap.pid = None;
+        self.snap.launch = None;
         self.set_state(ServerState::Error(kind));
     }
 
@@ -565,6 +573,7 @@ impl Core {
         self.snap.vault = VaultStatus::Unknown;
         self.snap.port = None;
         self.snap.pid = None;
+        self.snap.launch = None;
         self.set_state(ServerState::Starting);
         let prepared = match self.source.prepare() {
             Ok(prepared) => prepared,
@@ -581,18 +590,24 @@ impl Core {
         let verdict = if guard.outdated(stamp) {
             Err(Discard::Superseded)
         } else {
-            self.source.commit(prepared.ticket).and_then(|()| {
+            self.source.commit(prepared.ticket).and_then(|launch| {
                 child
                     .resume()
+                    .map(|()| launch)
                     .map_err(|_| Discard::Refused(ErrorKind::LaunchFailed))
             })
         };
         drop(guard);
-        if let Err(discard) = verdict {
-            self.end_child(child.as_mut());
-            return self.not_started(discard);
-        }
+        let launch = match verdict {
+            Ok(launch) => launch,
+            Err(discard) => {
+                self.end_child(child.as_mut());
+                return self.not_started(discard);
+            }
+        };
         self.snap.pid = Some(child.pid());
+        // From here on every report is about this start (until its child is gone).
+        self.snap.launch = Some(launch);
         self.live = Some(Live {
             child,
             lines,
@@ -608,6 +623,7 @@ impl Core {
             Discard::Superseded => {
                 self.snap.port = None;
                 self.snap.pid = None;
+                self.snap.launch = None;
                 self.set_state(ServerState::Stopped);
             }
         }
@@ -691,6 +707,7 @@ impl Core {
         }
         let said = self.live.take().and_then(|live| live.said);
         self.snap.pid = None;
+        self.snap.launch = None;
         self.snap.port = None;
         self.snap.last_exit = code.map(LastExit::Code);
         let was_starting = self.snap.state == ServerState::Starting;
@@ -742,6 +759,7 @@ impl Core {
             thread::sleep(Duration::from_millis(10));
         };
         self.snap.pid = None;
+        self.snap.launch = None;
         self.snap.port = None;
         self.snap.last_exit = Some(match (forced, code) {
             (true, _) => LastExit::Forced,
@@ -1539,7 +1557,7 @@ mod tests {
                     ticket: 1,
                 })
             }
-            fn commit(&mut self, _ticket: u64) -> Result<(), Discard> {
+            fn commit(&mut self, _ticket: u64) -> Result<LaunchId, Discard> {
                 Err(Discard::Refused(ErrorKind::Held(
                     "instance_target_changed".into(),
                 )))
@@ -1849,12 +1867,12 @@ mod tests {
                     ticket: 0,
                 })
             }
-            fn commit(&mut self, _ticket: u64) -> Result<(), Discard> {
+            fn commit(&mut self, _ticket: u64) -> Result<LaunchId, Discard> {
                 if let Some(entered) = self.0.lock().unwrap().take() {
                     let _ = entered.send(());
                     let _ = self.1.lock().unwrap().recv_timeout(Duration::from_secs(5));
                 }
-                Ok(())
+                Ok(LaunchId::UNRECORDED)
             }
         }
         let (entered_tx, entered) = mpsc::channel();

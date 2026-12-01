@@ -62,7 +62,14 @@
 //!   the UI borrowed is posted again, never dropped (`with_ui`, `post_again`; `WM_WAKE` too);
 //! - the quit drops a waiting request, destroys a shown dialog (posted, so the supervisors' stop
 //!   is not held up), and `finish_now` destroys whatever is left before the window goes. The quit's
-//!   contract (the menu wait, the abandon, its exit codes) is unchanged.
+//!   contract (the menu wait, the abandon, its exit codes) is unchanged;
+//! - what it shows (Slice 2C-3, read only) is a snapshot the UI makes under its borrow from what it
+//!   owns (`Ui::dialog_snapshot`: the manager's instances and the settings their servers were
+//!   started with, the settings file's state, the operations thread's), offered to the dialog of
+//!   the open generation whenever the view is refreshed (`Ui::offer_dialog`) and put on its window
+//!   by a posted notice outside the borrow (`WM_DIALOG_REFRESH`), or by the watch timer if that
+//!   notice is lost. It is withdrawn while the dialog closes. Nothing the dialog does reaches the
+//!   manager, the controller or a supervisor.
 //!
 //! Notifications are reasons to look, not proof (Slice 2C-2, review round 1). A posted message can
 //! be refused or lost, so nothing here depends on one arriving:
@@ -98,6 +105,7 @@ use crate::controller::{Controller, ControllerState, Opener};
 use crate::dialog::{
     self, EVENT_CLOSE, EVENT_CREATED, EVENT_CREATE_FAILED, EVENT_DESTROYED, WM_DIALOG_EVENT,
 };
+use crate::dialog_model::{self, ControllerHealth, DialogSnapshot};
 use crate::fault::{self, Fault};
 use crate::i18n::{t, Key, Lang};
 use crate::manager::{finish_all, Incarnation, InstanceManager, Spawner, Status};
@@ -139,17 +147,21 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::UI::Controls::{
+    InitCommonControlsEx, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
+    INITCOMMONCONTROLSEX,
+};
 use windows_sys::Win32::UI::Shell::{
     DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW, Shell_NotifyIconW,
     NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EndMenu, GetCursorPos,
-    GetDlgItem, GetMessageW, IsDialogMessageW, KillTimer, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetTimer, TrackPopupMenu,
-    TranslateMessage, MSG, SW_SHOWNORMAL, TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_ENDSESSION, WM_ENTERMENULOOP, WM_EXITMENULOOP, WM_KEYDOWN, WM_NCDESTROY, WM_QUERYENDSESSION,
-    WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    GetMessageW, IsDialogMessageW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SendMessageW, SetTimer, TrackPopupMenu, TranslateMessage, MSG,
+    SW_SHOWNORMAL, TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION,
+    WM_ENTERMENULOOP, WM_EXITMENULOOP, WM_KEYDOWN, WM_NCDESTROY, WM_QUERYENDSESSION, WM_TIMER,
+    WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 const WM_WAKE: u32 = WM_APP + 1;
@@ -164,6 +176,10 @@ const WM_PROBE_MENU: u32 = WM_APP + 3;
 const WM_DIALOG_CREATE: u32 = WM_APP + 4;
 const WM_DIALOG_DESTROY: u32 = WM_APP + 5;
 const WM_DIALOG_FRONT: u32 = WM_APP + 6;
+/// Slice 2C-3: a new snapshot was offered to the dialog of the generation in `wparam`; it is put
+/// on that window (only that one) outside the UI's borrow (`dialog::sync`). A lost notice is made
+/// up for by the watch timer, which syncs too. (`WM_APP + 7` is `dialog::WM_DIALOG_EVENT`.)
+const WM_DIALOG_REFRESH: u32 = WM_APP + 8;
 /// The id of the tray's subclass of the icon's window (muda's own ids are 200 and 202).
 const MENU_LOOP_SUBCLASS_ID: usize = 0x4D43;
 /// Where the menu's modal loop is (`uiflow::MenuStage` as a number): set by the icon window's
@@ -276,6 +292,11 @@ pub enum Msg {
     /// For the self-test: send this message to our own window from inside a UI handler (while the
     /// UI is borrowed), then try an operation in the same handler (review round 2, R2-F3).
     SendWhileBusy(u32, WPARAM, LPARAM),
+    /// For the self-test (Slice 2C-3, review round 1): the operations thread ends while the
+    /// settings dialog is shown, which no user operation can bring about (they are refused then):
+    /// `true` by a panic in a reload handed to it here, `false` by closing its queue (as the quit
+    /// does), so it ends in order.
+    EndOperationsProbe(bool),
 }
 
 impl Kind for Msg {
@@ -293,6 +314,7 @@ impl Kind for Msg {
                 | Msg::OpenMenuProbe
                 | Msg::CloseMenuProbe
                 | Msg::SendWhileBusy(..)
+                | Msg::EndOperationsProbe(_)
         )
     }
 }
@@ -349,6 +371,13 @@ pub enum Scenario {
     CloseWhileBusy,
     /// `WM_ENDSESSION` arrives while the UI is borrowed (R2-F3).
     SessionEndWhileBusy,
+    /// The settings dialog's contents (Slice 2C-3): the list, the pages, the keyboard, resizing,
+    /// DPI changes, updates while it is shown and their lost notices, its fonts and GDI objects.
+    Gui,
+    /// The operations thread ends in order while the dialog is shown (review round 1, S2C3-04).
+    ControllerEnd,
+    /// It panics while the dialog is shown, and its end notice is lost (S2C3-04).
+    ControllerPanic,
 }
 
 impl Scenario {
@@ -361,6 +390,9 @@ impl Scenario {
             "unresponsive" => Some(Self::Unresponsive),
             "close-while-busy" => Some(Self::CloseWhileBusy),
             "session-end-while-busy" => Some(Self::SessionEndWhileBusy),
+            "gui" => Some(Self::Gui),
+            "controller-end" => Some(Self::ControllerEnd),
+            "controller-panic" => Some(Self::ControllerPanic),
             _ => None,
         }
     }
@@ -669,8 +701,11 @@ impl Ui {
                 self.try_open_dialog();
             }
             Msg::ControllerEnded => {
-                // It will finish nothing more: whatever the dialog waited for is over.
-                self.take_controller_end();
+                // It will finish nothing more: whatever the dialog waited for is over, and what the
+                // dialog shows says so (review round 1, S2C3-04: drawn once, when it changed).
+                if self.controller_end_seen() {
+                    self.refresh();
+                }
                 self.try_open_dialog();
             }
             Msg::Menu(id) => match click(&id, self.build) {
@@ -715,6 +750,22 @@ impl Ui {
                 unsafe { SendMessageW(self.hwnd, message, wparam, lparam) };
                 // An operation handled after it, in the same handler: refused once a quit was asked.
                 self.act(Action::StartAll);
+            }
+            Msg::EndOperationsProbe(panic) => {
+                self.log(&format!("probe end_operations panic={panic}"));
+                if panic {
+                    // A reload, handed on past the dialog's refusal (a probe, not a user's), whose
+                    // publication panics: the thread ends abnormally.
+                    fault::arm(Fault::OperationPanic, 1);
+                    if let Some(ops) = &self.ops {
+                        if ops.send(Op::Act(Action::Reload)).is_ok() {
+                            self.ops_sent += 1;
+                        }
+                    }
+                } else {
+                    // The queue closed: the thread finishes and ends in order.
+                    self.ops = None;
+                }
             }
         }
     }
@@ -1006,6 +1057,10 @@ impl Ui {
             Err(TryRecvError::Empty) => return,
         };
         self.controller_ended = Some(ended);
+        // Its one report is read (review round 2, R2-03): the receiver says no more than that it
+        // was disconnected, so it is let go. The quit is handed `controller_ended` as it is; were
+        // the receiver kept, a reading after the quit took that would log an end "lost".
+        self.controller_done = None;
         self.log(&format!(
             "operations_thread_ended early=true exit={} sent={} done={}",
             match ended {
@@ -1087,6 +1142,13 @@ impl Ui {
                 "dialog_create_skipped generation={generation} phase={:?}",
                 self.dialog.phase()
             ));
+        } else {
+            // Made with what is known now (whatever changed while it was asked for), read in its
+            // WM_INITDIALOG (Slice 2C-3).
+            // An end of the operations thread not yet seen is seen now (read, not lost).
+            self.take_controller_end();
+            let snapshot = self.dialog_snapshot(self.manager.statuses());
+            dialog::offer(generation, snapshot);
         }
         self.store_dialog_probe();
         due.then_some(self.lang)
@@ -1264,6 +1326,12 @@ impl Ui {
             return;
         }
         self.reconcile_dialog(true);
+        // The operations thread's end is looked for here too (review round 1, S2C3-04): its notice
+        // may never come; what it said on `done` is there. Drawn (and offered to the dialog) once.
+        if self.controller_end_seen() {
+            self.log("operations_thread_end_seen via=watch_timer");
+            self.refresh();
+        }
         self.try_open_dialog();
         self.update_watch();
     }
@@ -1329,17 +1397,81 @@ impl Ui {
         self.log(&format!("copy {op:?} ok={}", !self.copy_failed));
     }
 
-    fn inputs(&self) -> Inputs {
-        let controller = self.controller.as_ref();
-        let settings_note = match self.manager.settings_error() {
+    fn settings_note(&self) -> SettingsNote {
+        match self.manager.settings_error() {
             Some(code) => SettingsNote::Invalid {
                 code,
                 kept: self.manager.has_loaded(),
             },
             None => SettingsNote::InForce,
-        };
+        }
+    }
+
+    /// The operations thread as the dialog says it: still reading the file, reading it, or ended.
+    fn controller_health(&self) -> ControllerHealth {
+        if self.controller_ended.is_some() {
+            ControllerHealth::Ended
+        } else if self.controller.is_none() {
+            ControllerHealth::Reading
+        } else {
+            ControllerHealth::Live
+        }
+    }
+
+    /// What the settings dialog shows, made from `statuses` (one reading of the manager, the one
+    /// the menu is drawn from in the same refresh, review round 1), the settings file's state, and
+    /// whether the operations thread still reads it. No secret is in it (`dialog_model`).
+    fn dialog_snapshot(&self, statuses: Vec<Status>) -> DialogSnapshot {
+        dialog_model::snapshot(
+            statuses,
+            self.settings_note(),
+            self.controller_health(),
+            self.manager.has_loaded(),
+        )
+    }
+
+    /// Whether the operations thread is seen to have ended now (and was not before): read without
+    /// losing it for the quit (`take_controller_end`). Review round 1 (S2C3-04): the end changes what
+    /// the dialog says, whether its notice came or the watch timer found it.
+    fn controller_end_seen(&mut self) -> bool {
+        let before = self.controller_ended.is_some();
+        self.take_controller_end();
+        !before && self.controller_ended.is_some()
+    }
+
+    /// Offers the open dialog what it shows now (`statuses`: this refresh's one reading), and tells
+    /// it (a posted notice, handled outside this borrow) when that changed; while the dialog
+    /// closes, nothing is offered any more.
+    fn offer_dialog(&mut self, statuses: Vec<Status>) {
+        match self.dialog.phase() {
+            DialogPhase::Open { generation } => {
+                let snapshot = self.dialog_snapshot(statuses);
+                if dialog::offer(generation, snapshot).is_none() {
+                    return; // what it shows already
+                }
+                let posted = if fault::take(Fault::RefreshPostLost) {
+                    true // self-test: "posted", and never arrives
+                } else {
+                    self.post(WM_DIALOG_REFRESH, generation as WPARAM)
+                };
+                if !posted {
+                    // The watch timer puts it on the window.
+                    self.log(&format!(
+                        "dialog_refresh_post_failed generation={generation}"
+                    ));
+                }
+            }
+            // Made with the latest snapshot when its creation runs (`dialog_create_due`).
+            DialogPhase::Requested { .. } => {}
+            DialogPhase::Closing { .. } | DialogPhase::Closed => dialog::withdraw(),
+        }
+    }
+
+    fn inputs(&self, instances: Vec<Status>) -> Inputs {
+        let controller = self.controller.as_ref();
+        let settings_note = self.settings_note();
         Inputs {
-            instances: self.manager.statuses(),
+            instances,
             settings_note,
             autostart_setting: controller
                 .map_or(Settings::default().autostart, |c| c.autostart_setting),
@@ -1399,8 +1531,11 @@ impl Ui {
 
     fn refresh(&mut self) {
         self.store_dialog_probe();
-        let view = view(&self.inputs(), self.lang);
-        *self.probes.statuses.lock().expect("statuses") = self.manager.statuses();
+        // One reading of the instances (one critical section of the manager's board) for the
+        // menu, the probes and the settings dialog alike (review round 1, S2C3-03).
+        let statuses = self.manager.statuses();
+        let view = view(&self.inputs(statuses.clone()), self.lang);
+        *self.probes.statuses.lock().expect("statuses") = statuses.clone();
         self.rebuild_if_needed(&view);
         if self.last_view.as_ref() == Some(&view) {
             // Still re-assert the check mark: a click flipped it without changing the view.
@@ -1437,6 +1572,8 @@ impl Ui {
         // The icon and tooltip are drawn (or drawn again) whether or not the view changed: an
         // earlier draw may have been refused by the shell.
         self.draw(false);
+        // The settings dialog shows the same state (Slice 2C-3), from the same reading.
+        self.offer_dialog(statuses);
         self.update_watch();
     }
 
@@ -1937,6 +2074,12 @@ unsafe extern "system" fn window_proc(
             dialog::front(wparam as u64);
             0
         }
+        WM_DIALOG_REFRESH => {
+            // Only the window of that generation, only with an offer for it (Slice 2C-3): a notice
+            // of an earlier dialog, or one that comes after the offer was withdrawn, does nothing.
+            dialog::sync(wparam as u64);
+            0
+        }
         WM_DIALOG_EVENT => {
             deliver_dialog_event(hwnd, wparam as u64, lparam);
             0
@@ -1955,6 +2098,11 @@ unsafe extern "system" fn window_proc(
                 MENU_WATCH_TIMER => ui.check_menu_close(),
                 _ => {}
             });
+            if wparam == WATCH_TIMER {
+                // Outside the borrow: the dialog shows the latest offer even if its notice was
+                // lost (Slice 2C-3). Nothing when it shows it already, or nothing is offered.
+                dialog::sync_current();
+            }
             0
         }
         message if message != 0 && message == TASKBAR_CREATED.load(Ordering::SeqCst) => {
@@ -2280,6 +2428,9 @@ struct EndNotice {
 impl Drop for EndNotice {
     fn drop(&mut self) {
         drop(self.done.take());
+        if fault::take(Fault::ControllerEndedLost) {
+            return; // self-test: the notice is lost; the watch timer finds the end (S2C3-04)
+        }
         self.wake.send(Msg::ControllerEnded);
     }
 }
@@ -2462,6 +2613,15 @@ fn abandon(wake: &Wake, hwnd: HWND) {
 /// self-test step failed, 7 the quit did not finish cleanly.
 pub fn run(config: UiConfig) -> i32 {
     let log = config.log.clone();
+    // The settings dialog's list view and tab control (Slice 2C-3; Common Controls v6 through the
+    // executable's manifest). Without them the dialog's creation fails, and says so.
+    let classes = INITCOMMONCONTROLSEX {
+        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES,
+    };
+    // SAFETY: registers comctl32's window classes for this process; reads only the struct.
+    let registered = unsafe { InitCommonControlsEx(&classes) } != 0;
+    append_log(&log, &format!("common_controls={registered}"));
     let hwnd = match create_window() {
         Ok(hwnd) => hwnd,
         Err(_) => {
@@ -2694,6 +2854,9 @@ pub fn run(config: UiConfig) -> i32 {
             Scenario::Unresponsive => selftest_unresponsive(wake, log),
             Scenario::CloseWhileBusy => selftest_while_busy(wake, log, WM_CLOSE, 0),
             Scenario::SessionEndWhileBusy => selftest_while_busy(wake, log, WM_ENDSESSION, 1),
+            Scenario::Gui => gui_selftest::run(wake, log, app_dir, probes),
+            Scenario::ControllerEnd => gui_selftest::controller_end(wake, log, probes, false),
+            Scenario::ControllerPanic => gui_selftest::controller_end(wake, log, probes, true),
             Scenario::Standard if dialog_at_quit => selftest_dialog_at_quit(wake, log, probes),
             Scenario::Standard => selftest(wake, log, app_dir, probes),
         })
@@ -2707,7 +2870,9 @@ pub fn run(config: UiConfig) -> i32 {
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
             let settings_dialog = dialog::current();
-            if !settings_dialog.is_null() && IsDialogMessageW(settings_dialog, &message) != 0 {
+            if !settings_dialog.is_null()
+                && (dialog::page_key(&message) || IsDialogMessageW(settings_dialog, &message) != 0)
+            {
                 continue;
             }
             TranslateMessage(&message);
@@ -2911,9 +3076,19 @@ fn selftest_start(wake: Wake, log: Option<PathBuf>, probes: Arc<Probes>) -> bool
         "dialog_opens_once_the_start_ended_without_another_message",
         wait_until(&dialog_open, 20) && fault::taken(Fault::StartPanic) == 1,
     );
+    // Slice 2C-3: what changed while it was only asked for (the operations thread ended) is what
+    // it shows when it is made.
+    let ended = t(Lang::detect(), Key::DialogControllerEnded);
+    ok &= step(
+        "dialog_shows_what_changed_while_it_was_asked_for",
+        wait_until(
+            &|| gui_selftest::text_of(dialog::control(dialog::ids::STATUS)).starts_with(&ended),
+            10,
+        ),
+    );
     ok &= step(
         "dialog_closes",
-        post_to_dialog(WM_COMMAND, dialog::IDOK)
+        post_to_dialog(WM_COMMAND, dialog::IDCANCEL)
             && wait_until(
                 &|| phase() == DIALOG_CLOSED && dialog::current().is_null(),
                 10,
@@ -2957,9 +3132,19 @@ fn selftest_operations(wake: Wake, log: Option<PathBuf>, probes: Arc<Probes>) ->
         "dialog_opens_once_the_operations_thread_ended_without_another_message",
         wait_until(&dialog_open, 20) && fault::taken(Fault::OperationPanic) == 1,
     );
+    // Slice 2C-3: the dialog says the settings are not read any more (the last reading is shown,
+    // never as the current file).
+    let ended = t(Lang::detect(), Key::DialogControllerEnded);
+    ok &= step(
+        "dialog_says_the_settings_are_not_read_any_more",
+        wait_until(
+            &|| gui_selftest::text_of(dialog::control(dialog::ids::STATUS)).starts_with(&ended),
+            10,
+        ),
+    );
     ok &= step(
         "dialog_closes",
-        post_to_dialog(WM_COMMAND, dialog::IDOK)
+        post_to_dialog(WM_COMMAND, dialog::IDCANCEL)
             && wait_until(
                 &|| phase() == DIALOG_CLOSED && dialog::current().is_null(),
                 10,
@@ -3011,7 +3196,7 @@ fn selftest_menu(wake: Wake, log: Option<PathBuf>, probes: Arc<Probes>) -> bool 
         wait_until(&|| !menu_open(), 5)
     };
     let close_dialog = || {
-        post_to_dialog(WM_COMMAND, dialog::IDOK)
+        post_to_dialog(WM_COMMAND, dialog::IDCANCEL)
             && wait_until(
                 &|| phase() == DIALOG_CLOSED && dialog::current().is_null(),
                 10,
@@ -3178,6 +3363,9 @@ fn selftest_while_busy(wake: Wake, log: Option<PathBuf>, message: u32, wparam: W
     wake.send(Msg::SendWhileBusy(message, wparam, 0));
     step("sent_while_busy", true)
 }
+
+/// `--selftest-scenario gui` (Slice 2C-3).
+mod gui_selftest;
 
 /// Outcomes of the self-test's icon-loss injection.
 const ICON_LOSS_NONE: u8 = 0;
@@ -3489,25 +3677,47 @@ fn selftest(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Arc<Prob
     );
     let close = |how: &str| {
         let shown = dialog::current();
-        // SAFETY: messages posted to the dialog's own window (or its OK button), as a click, a key
-        // or the close button would; nothing waits.
+        // SAFETY: messages posted to the dialog's own window (or one of its controls), as a click,
+        // a key or the window's close button would; nothing waits. A control that is not there is
+        // a failure here, never a message to no window.
         let posted = unsafe {
             match how {
-                "ok" => PostMessageW(shown, WM_COMMAND, dialog::IDOK, 0),
-                "cancel" => PostMessageW(shown, WM_COMMAND, dialog::IDCANCEL, 0),
-                // The key goes to the focused button; `IsDialogMessageW` makes it IDCANCEL.
-                "escape" => PostMessageW(
-                    GetDlgItem(shown, dialog::IDOK as i32),
-                    WM_KEYDOWN,
-                    0x1B, // VK_ESCAPE
-                    0,
+                // Close clicked: BN_CLICKED from the button itself.
+                "close_button" => PostMessageW(
+                    shown,
+                    WM_COMMAND,
+                    dialog::IDCANCEL,
+                    dialog::control(dialog::ids::CLOSE) as LPARAM,
                 ),
+                "cancel" => PostMessageW(shown, WM_COMMAND, dialog::IDCANCEL, 0),
+                // The key goes to the focused list; `IsDialogMessageW` makes it IDCANCEL.
+                "escape" => {
+                    let list = dialog::control(dialog::ids::LIST);
+                    if list.is_null() {
+                        0
+                    } else {
+                        PostMessageW(list, WM_KEYDOWN, 0x1B /* VK_ESCAPE */, 0)
+                    }
+                }
                 _ => PostMessageW(shown, WM_CLOSE, 0, 0),
             }
         } != 0;
         posted && wait_flag(&dialog_gone, 10)
     };
-    step("dialog_closes_with_ok", close("ok"));
+    // Slice 2C-3: Enter (the key, and the IDOK it becomes) closes nothing and applies nothing.
+    let list = dialog::control(dialog::ids::LIST);
+    // SAFETY: messages posted to the dialog's own list and window; nothing waits.
+    let entered = !list.is_null()
+        && unsafe {
+            PostMessageW(list, WM_KEYDOWN, 0x0D /* VK_RETURN */, 0)
+        } != 0
+        && post_to_dialog(WM_COMMAND, dialog::IDOK);
+    std::thread::sleep(Duration::from_millis(700));
+    step(
+        "dialog_enter_does_not_close",
+        entered && dialog_open() && dialog::windows_alive() == 1,
+    );
+    step("dialog_closes_with_close_button", close("close_button"));
     let before_reload = revision();
     wake.send(Msg::Act(Action::Reload));
     step(
@@ -3540,17 +3750,17 @@ fn selftest(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Arc<Prob
     fault::arm(Fault::CreatePostFail, 1);
     step(
         "dialog_creation_post_failure_is_scheduled_again",
-        open_dialog() && fault::taken(Fault::CreatePostFail) == 1 && close("ok"),
+        open_dialog() && fault::taken(Fault::CreatePostFail) == 1 && close("close_button"),
     );
     fault::arm(Fault::CreatePostLost, 1);
     step(
         "dialog_creation_lost_on_its_way_is_scheduled_again",
-        open_dialog() && fault::taken(Fault::CreatePostLost) == 1 && close("ok"),
+        open_dialog() && fault::taken(Fault::CreatePostLost) == 1 && close("close_button"),
     );
     fault::arm(Fault::CreatedEventLost, 1);
     step(
         "dialog_made_without_its_report_is_seen_open",
-        open_dialog() && fault::taken(Fault::CreatedEventLost) == 1 && close("ok"),
+        open_dialog() && fault::taken(Fault::CreatedEventLost) == 1 && close("close_button"),
     );
     fault::arm(Fault::CreateWindowFail, 1);
     fault::arm(Fault::CreateFailedEventLost, 1);
@@ -3569,7 +3779,7 @@ fn selftest(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Arc<Prob
     let shown = open_dialog();
     fault::arm(Fault::DestroyPostFail, 1);
     fault::arm(Fault::DestroyedEventLost, 1);
-    let closed = shown && close("ok");
+    let closed = shown && close("close_button");
     fault::clear(Fault::WatchTimerFail);
     step(
         "dialog_destruction_post_failure_closes_at_once",
@@ -3586,7 +3796,7 @@ fn selftest(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Arc<Prob
     step(
         "dialog_destruction_and_its_report_lost_still_close",
         shown
-            && close("ok")
+            && close("close_button")
             && fault::taken(Fault::DestroyPostLost) == 1
             && fault::taken(Fault::DestroyedEventLost) == 2
             && accepted_now(),
@@ -3597,7 +3807,7 @@ fn selftest(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Arc<Prob
     let shown = open_dialog();
     fault::arm(Fault::DestroyedEventLost, 1);
     let gone = shown
-        && post_to_dialog(WM_COMMAND, dialog::IDOK)
+        && post_to_dialog(WM_COMMAND, dialog::IDCANCEL)
         && wait_flag(&|| dialog::current().is_null(), 10);
     let first_accepted = gone && accepted_now();
     fault::clear(Fault::WatchTimerFail);
@@ -3611,7 +3821,7 @@ fn selftest(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Arc<Prob
     let fails = 1 + u32::from(crate::uiflow::DESTROY_RETRIES);
     fault::arm(Fault::DestroyWindowFail, fails);
     let back_open = shown
-        && post_to_dialog(WM_COMMAND, dialog::IDOK)
+        && post_to_dialog(WM_COMMAND, dialog::IDCANCEL)
         && wait_flag(
             &|| fault::taken(Fault::DestroyWindowFail) == fails && phase() == DIALOG_OPEN,
             10,
@@ -3626,7 +3836,7 @@ fn selftest(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Arc<Prob
             && probes.refused.load(Ordering::SeqCst) == refused_before + 1
             && revision() == revision_before
             && dialog_open()
-            && close("ok"),
+            && close("close_button"),
     );
     // Reports of an earlier dialog, and other notifications of the buttons, change nothing.
     let shown = open_dialog();
@@ -3653,7 +3863,7 @@ fn selftest(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Arc<Prob
     std::thread::sleep(Duration::from_millis(700));
     step(
         "other_button_notifications_do_not_close",
-        dialog_open() && dialog::current_generation() == Some(current) && close("ok"),
+        dialog_open() && dialog::current_generation() == Some(current) && close("close_button"),
     );
     step(
         "one_window_at_most_none_left_after_the_faults",

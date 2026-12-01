@@ -38,6 +38,8 @@ enum Mode {
     /// then recorded as a failure): asked one at a time, the first would wait for the others in
     /// vain. Parallelism without a clock.
     Meet,
+    /// Its start is committed, then resuming it fails (it never runs).
+    ResumeFails,
 }
 
 /// Where `Mode::Meet` children wait for each other.
@@ -78,6 +80,9 @@ impl ManagedChild for FakeChild {
         4242
     }
     fn resume(&mut self) -> io::Result<()> {
+        if self.mode == Mode::ResumeFails {
+            return Err(io::Error::other("scripted: the resume fails"));
+        }
         self.resumed.lock().unwrap().push(self.id.clone());
         *self.running.lock().unwrap() = Some(Instant::now());
         Ok(())
@@ -779,6 +784,404 @@ fn a_changed_name_port_or_host_list_needs_a_restart_and_restarts_nothing() {
     rig.settle(100);
     assert!(is(&rig.manager, B, ServerState::Running));
     assert_eq!(rig.launches_of(B).len(), 1);
+}
+
+fn applied_of(manager: &InstanceManager, id: &str) -> AppliedSettings {
+    status_of(manager, id).applied
+}
+
+/// Waits (without taking any report) until `count` starts of `id` have been committed and resumed.
+fn wait_resumed(rig: &Rig, id: &str, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rig.resumed_of(id) < count {
+        assert!(Instant::now() < deadline, "{id}: {count} resumes");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Every report waiting for the manager, taken now (the tests decide when reports arrive).
+fn deliver(rig: &mut Rig) -> Vec<Report> {
+    let mut taken = Vec::new();
+    while let Ok(report) = rig.reports.try_recv() {
+        rig.manager
+            .on_snapshot(&report.0, report.1, report.2.clone());
+        taken.push(report);
+    }
+    taken
+}
+
+#[test]
+fn what_a_server_was_started_with_is_kept_apart_from_the_saved_settings() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    // Never started: nothing applied.
+    assert_eq!(applied_of(&rig.manager, A), AppliedSettings::NotRunning);
+    rig.manager.autostart();
+    rig.until("both running", |m| {
+        is(m, A, ServerState::Running) && is(m, B, ServerState::Running)
+    });
+    assert_eq!(
+        applied_of(&rig.manager, A),
+        AppliedSettings::Confirmed(two().instances[0].clone())
+    );
+    // The file changes: the saved settings follow it, the applied ones stay what the server has.
+    let mut edited = two();
+    edited.instances[0].listen_port = 9100;
+    edited.instances[0].name = "Personal 2".into();
+    rig.manager.apply(&edited);
+    let a = status_of(&rig.manager, A);
+    assert_eq!(a.saved, edited.instances[0]);
+    assert_eq!(
+        a.applied,
+        AppliedSettings::Confirmed(two().instances[0].clone())
+    );
+    assert!(a.restart_needed);
+    // A restart applies the saved settings.
+    rig.manager.restart(A).unwrap();
+    rig.until("A on the new port", |m| {
+        status_of(m, A).snapshot.port == Some(9100) && is(m, A, ServerState::Running)
+    });
+    assert_eq!(
+        applied_of(&rig.manager, A),
+        AppliedSettings::Confirmed(edited.instances[0].clone())
+    );
+    assert_eq!(
+        applied_of(&rig.manager, B),
+        AppliedSettings::Confirmed(two().instances[1].clone())
+    );
+}
+
+/// Review round 1 (S2C3-01, 11.1): start 1 runs config 1; the file says config 2; start 2 is
+/// committed (and resumed) while the manager still holds start 1's "running" report. What runs is
+/// then not confirmed: start 2's record is never joined with start 1's report, and nothing is said
+/// to need a restart or to have other hosts. Once start 2's own report comes, config 2 is confirmed.
+/// The order is decided by the test: reports reach the manager only when it delivers them.
+#[test]
+fn a_report_of_one_start_is_never_joined_with_the_record_of_another() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    let first = status_of(&rig.manager, A)
+        .snapshot
+        .launch
+        .expect("start 1's id");
+    let mut config2 = two();
+    config2.instances[0].listen_port = 9100;
+    config2.instances[0].allow_hosts = vec!["mcp.example:443".into()];
+    rig.manager.apply(&config2);
+    let before = status_of(&rig.manager, A);
+    assert!(
+        before.restart_needed && before.hosts_changed,
+        "start 1 vs config 2"
+    );
+    rig.manager.restart(A).unwrap();
+    // Start 2 is committed and resumed; none of its reports has been taken.
+    wait_resumed(&rig, A, 2);
+    let mixed = status_of(&rig.manager, A);
+    assert_eq!(mixed.snapshot.state, ServerState::Running);
+    assert_eq!(mixed.snapshot.launch, Some(first), "still start 1's report");
+    assert_eq!(mixed.applied, AppliedSettings::Unconfirmed);
+    assert!(!mixed.restart_needed && !mixed.hosts_changed);
+    // The menu says neither "applied" nor "changed".
+    assert_eq!(
+        crate::view::instance_note(crate::i18n::Lang::En, &mixed),
+        crate::i18n::t(
+            crate::i18n::Lang::En,
+            crate::i18n::Key::NoteAppliedUnconfirmed
+        )
+    );
+    // Start 2's own reports: config 2 is what runs.
+    rig.until("start 2 running", |m| {
+        let a = status_of(m, A);
+        a.snapshot.state == ServerState::Running && a.snapshot.launch != Some(first)
+    });
+    let second = status_of(&rig.manager, A);
+    let id = second.snapshot.launch.unwrap();
+    assert_eq!(
+        (id.incarnation, id.number),
+        (first.incarnation, first.number + 1)
+    );
+    assert_eq!(
+        second.applied,
+        AppliedSettings::Confirmed(config2.instances[0].clone())
+    );
+    assert!(!second.restart_needed && !second.hosts_changed);
+}
+
+/// Delivers reports until one says `id` runs; returns its start's id and what was applied right
+/// after that report was taken (before any later one).
+fn deliver_until_running(rig: &mut Rig, id: &str) -> (LaunchId, AppliedSettings) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline, "{id} reported running");
+        if let Ok((owner, incarnation, snapshot)) =
+            rig.reports.recv_timeout(Duration::from_millis(20))
+        {
+            rig.manager
+                .on_snapshot(&owner, incarnation, snapshot.clone());
+            if owner == id && snapshot.state == ServerState::Running {
+                let launch = snapshot.launch.expect("a running start has its id");
+                return (launch, applied_of(&rig.manager, id));
+            }
+        }
+    }
+}
+
+/// 11.2: a restart after a crash is another start (another id); a committed start whose resume
+/// fails never counts as running, its settings are never shown as applied, and the next start that
+/// runs is confirmed.
+///
+/// The order is the test's (review round 2, R2-03): the restart's launch waits inside (`Paused`)
+/// until released, so it cannot be committed before start 1's "running" is taken, however late the
+/// test thread runs; start 1's crash and the backoff are never raced against.
+#[test]
+fn a_crash_restart_is_another_start_and_a_failed_resume_is_never_running() {
+    let mut rig = rig();
+    rig.mode(A, Mode::Crash);
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    // Start 1 read its mode once resumed; the restart after its crash will wait inside.
+    wait_resumed(&rig, A, 1);
+    rig.mode(A, Mode::Paused);
+    let (first, applied) = deliver_until_running(&mut rig, A);
+    assert_eq!(
+        applied,
+        AppliedSettings::Confirmed(two().instances[0].clone())
+    );
+    rig.wait_entered(A);
+    rig.release();
+    let (second, applied) = deliver_until_running(&mut rig, A);
+    assert_eq!(
+        applied,
+        AppliedSettings::Confirmed(two().instances[0].clone())
+    );
+    assert_ne!(
+        first, second,
+        "the restart after the crash is another start"
+    );
+    assert_eq!(
+        (second.incarnation, second.number),
+        (first.incarnation, first.number + 1)
+    );
+    let running = [first, second];
+    rig.manager.stop(A).unwrap();
+    rig.until("A stopped", |m| is(m, A, ServerState::Stopped));
+    // config 2, and a start whose resume fails: committed, never running.
+    let mut config2 = two();
+    config2.instances[0].listen_port = 9100;
+    rig.manager.apply(&config2);
+    rig.mode(A, Mode::ResumeFails);
+    rig.manager.start(A).unwrap();
+    rig.until("A failed to start", |m| {
+        state_of(m, A) == ServerState::Error(ErrorKind::LaunchFailed)
+    });
+    let failed = status_of(&rig.manager, A);
+    assert_eq!(failed.snapshot.launch, None);
+    assert_eq!(failed.applied, AppliedSettings::NotRunning);
+    assert!(!failed.restart_needed);
+    // The next start runs, with its own id, and is confirmed.
+    rig.mode(A, Mode::Serve);
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    let up = status_of(&rig.manager, A);
+    assert!(up.snapshot.launch.unwrap().number > running[1].number + 1);
+    assert_eq!(
+        up.applied,
+        AppliedSettings::Confirmed(config2.instances[0].clone())
+    );
+}
+
+/// 11.3: config 1 ran, stopped; config 2 starts. While it starts, the record of config 1 is never
+/// shown as what runs (no "hosts changed", no "restart needed", never "the same"); a start withdrawn
+/// before its commit leaves nothing applied either.
+#[test]
+fn while_a_start_is_in_progress_an_earlier_starts_settings_are_never_shown() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    rig.manager.stop(A).unwrap();
+    rig.until("A stopped", |m| is(m, A, ServerState::Stopped));
+    assert_eq!(applied_of(&rig.manager, A), AppliedSettings::NotRunning);
+    let mut config2 = two();
+    config2.instances[0].allow_hosts = vec!["mcp.example:443".into()];
+    config2.instances[0].listen_port = 9100;
+    rig.manager.apply(&config2);
+    rig.mode(A, Mode::Paused);
+    rig.manager.start(A).unwrap();
+    rig.wait_entered(A);
+    rig.until("A starting", |m| is(m, A, ServerState::Starting));
+    let starting = status_of(&rig.manager, A);
+    assert_eq!(starting.applied, AppliedSettings::Unconfirmed);
+    assert!(!starting.hosts_changed && !starting.restart_needed);
+    let lang = crate::i18n::Lang::En;
+    assert_eq!(
+        crate::view::instance_note(lang, &starting),
+        crate::i18n::t(lang, crate::i18n::Key::NoteAppliedUnconfirmed)
+    );
+    // Withdrawn before its commit (a stop): nothing of it, nothing of config 1.
+    rig.manager.stop(A).unwrap();
+    rig.release();
+    rig.until("A stopped", |m| is(m, A, ServerState::Stopped));
+    rig.settle(100);
+    assert_eq!(rig.resumed_of(A), 1, "the withdrawn start never ran");
+    assert_eq!(applied_of(&rig.manager, A), AppliedSettings::NotRunning);
+    // A start that runs: config 2, confirmed.
+    rig.mode(A, Mode::Serve);
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    let up = status_of(&rig.manager, A);
+    assert_eq!(
+        up.applied,
+        AppliedSettings::Confirmed(config2.instances[0].clone())
+    );
+    assert!(!up.hosts_changed && !up.restart_needed);
+}
+
+/// 11.4: removed and named again: another incarnation, whose starts are counted from 1 again; an
+/// id of the old incarnation never confirms a record of the new one (the incarnation is part of
+/// the id), and the old supervisor's late reports are not taken.
+#[test]
+fn an_instance_named_again_never_mixes_its_old_starts_with_its_new_ones() {
+    let mut rig = rig();
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    let old = status_of(&rig.manager, A).snapshot.launch.unwrap();
+    rig.manager
+        .apply(&settings(vec![instance(B, "Work", 8766)]));
+    rig.until("old A stopped", |m| {
+        m.statuses()
+            .iter()
+            .any(|s| s.id == A && s.snapshot.state == ServerState::Stopped)
+    });
+    let mut again = two();
+    again.instances[0].listen_port = 9100;
+    rig.manager.apply(&again);
+    rig.until("old supervisor ended", |m| {
+        status_of(m, A).previous == Previous::Ended
+    });
+    rig.manager.start(A).unwrap();
+    rig.until("new A running", |m| is(m, A, ServerState::Running));
+    let new = status_of(&rig.manager, A);
+    let id = new.snapshot.launch.unwrap();
+    assert_ne!(id.incarnation, old.incarnation);
+    assert_eq!(
+        id.number, old.number,
+        "numbers are per incarnation: only the pair is unique"
+    );
+    assert_eq!(
+        new.applied,
+        AppliedSettings::Confirmed(again.instances[0].clone())
+    );
+    // A late report of the old supervisor is not taken.
+    let mut late = new.snapshot.clone();
+    late.seq += 100;
+    late.launch = Some(old);
+    assert!(!rig.manager.on_snapshot(A, old.incarnation, late));
+    assert_eq!(status_of(&rig.manager, A).snapshot.launch, Some(id));
+    let _ = deliver(&mut rig);
+}
+
+/// What runs is decided from the report and the record alone: the same start (incarnation and
+/// number), reported running. Anything else is not confirmed, or nothing runs.
+#[test]
+fn only_the_very_start_reported_running_confirms_its_record() {
+    let settings_of = instance(A, "Personal", 8765);
+    let start = |incarnation, number| LaunchId {
+        incarnation,
+        number,
+    };
+    let report = |state: ServerState, launch: Option<LaunchId>| Snapshot {
+        state,
+        launch,
+        ..Snapshot::initial()
+    };
+    let record = (start(3, 2), settings_of.clone());
+    assert_eq!(
+        applied_settings(
+            &report(ServerState::Running, Some(start(3, 2))),
+            Some(&record)
+        ),
+        AppliedSettings::Confirmed(settings_of.clone())
+    );
+    for other in [
+        start(3, 1),
+        start(3, 3),
+        start(2, 2),
+        start(4, 2),
+        LaunchId::UNRECORDED,
+    ] {
+        assert_eq!(
+            applied_settings(&report(ServerState::Running, Some(other)), Some(&record)),
+            AppliedSettings::Unconfirmed,
+            "{other:?}"
+        );
+    }
+    assert_eq!(
+        applied_settings(&report(ServerState::Running, None), Some(&record)),
+        AppliedSettings::Unconfirmed
+    );
+    assert_eq!(
+        applied_settings(&report(ServerState::Running, Some(start(3, 2))), None),
+        AppliedSettings::Unconfirmed
+    );
+    for state in [ServerState::Starting, ServerState::Stopping] {
+        assert_eq!(
+            applied_settings(&report(state.clone(), Some(start(3, 2))), Some(&record)),
+            AppliedSettings::Unconfirmed
+        );
+    }
+    for state in [
+        ServerState::Stopped,
+        ServerState::Error(ErrorKind::LaunchFailed),
+    ] {
+        assert_eq!(
+            applied_settings(&report(state.clone(), Some(start(3, 2))), Some(&record)),
+            AppliedSettings::NotRunning
+        );
+    }
+}
+
+/// A commit issues the next number of its incarnation; past the last number the start is refused,
+/// never given an id used before.
+#[test]
+fn a_start_past_the_last_number_is_refused_never_given_a_used_id() {
+    let board: SharedBoard = Arc::default();
+    lock(&board).slots.insert(
+        7,
+        Slot {
+            instance: instance(A, "Personal", 8765),
+            hold: None,
+            retired: false,
+            epoch: 0,
+            applied: None,
+            launches: u64::MAX - 1,
+            predecessors: Vec::new(),
+        },
+    );
+    let mut source = BoardSource {
+        board: Arc::clone(&board),
+        incarnation: 7,
+        prepared: None,
+    };
+    let ticket = source.prepare().unwrap().ticket;
+    assert_eq!(
+        source.commit(ticket),
+        Ok(LaunchId {
+            incarnation: 7,
+            number: u64::MAX
+        })
+    );
+    let ticket = source.prepare().unwrap().ticket;
+    assert_eq!(
+        source.commit(ticket),
+        Err(Discard::Refused(ErrorKind::LaunchFailed))
+    );
+    let board = lock(&board);
+    assert_eq!(board.slots[&7].launches, u64::MAX);
+    assert_eq!(board.slots[&7].applied.as_ref().unwrap().0.number, u64::MAX);
 }
 
 #[test]

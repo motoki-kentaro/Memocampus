@@ -26,7 +26,7 @@ fn main() {
 mod preview {
     use memocampus_tray::autostart::{Approval, Autostart};
     use memocampus_tray::i18n::Lang;
-    use memocampus_tray::manager::{Hold, Previous, Status};
+    use memocampus_tray::manager::{AppliedSettings, Hold, Previous, Status};
     use memocampus_tray::settings::Instance;
     use memocampus_tray::state::{ErrorKind, ServerState, Snapshot, VaultStatus};
     use memocampus_tray::ui::build_menu;
@@ -54,19 +54,27 @@ mod preview {
     }
 
     fn status(id: &str, name: &str, port: u16, snapshot: Snapshot, hold: Option<Hold>) -> Status {
+        let saved = Instance {
+            id: id.into(),
+            name: name.into(),
+            description: None,
+            vault_path: format!(r"C:\Vaults\{name}.sqlite3"),
+            listen_port: port,
+            allow_hosts: Vec::new(),
+            server_autostart: true,
+        };
+        // A running server of the preview was started with the saved settings.
+        let applied = match snapshot.state {
+            ServerState::Running => AppliedSettings::Confirmed(saved.clone()),
+            ServerState::Starting | ServerState::Stopping => AppliedSettings::Unconfirmed,
+            _ => AppliedSettings::NotRunning,
+        };
         Status {
             id: id.into(),
-            saved: Instance {
-                id: id.into(),
-                name: name.into(),
-                description: None,
-                vault_path: format!(r"C:\Vaults\{name}.sqlite3"),
-                listen_port: port,
-                allow_hosts: Vec::new(),
-                server_autostart: true,
-            },
+            saved,
             snapshot,
             hold,
+            applied,
             restart_needed: false,
             hosts_changed: false,
             previous: Previous::Ended,

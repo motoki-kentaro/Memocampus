@@ -42,10 +42,14 @@ fn stub() -> PathBuf {
     exe
 }
 
+/// A name no other test of this run uses: the clock alone is not enough (two tests starting in the
+/// same 100 ns tick got the same directory, and the second tray was refused as already running).
 fn unique(name: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     format!(
-        "{name}-{}-{}",
+        "{name}-{}-{}-{}",
         std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -318,7 +322,8 @@ fn the_scripted_menu_actions_drive_the_server_and_the_settings_and_the_tray_quit
         "dialog_not_doubled",
         "operations_refused_while_dialog_open",
         "crash_restarts_while_dialog_open",
-        "dialog_closes_with_ok",
+        "dialog_enter_does_not_close",
+        "dialog_closes_with_close_button",
         "operations_accepted_after_dialog_closed",
         "dialog_closes_with_cancel",
         "dialog_closes_with_escape",
@@ -678,6 +683,7 @@ fn a_dialog_asked_for_while_the_operations_thread_starts_waits_for_it_and_opens_
         "dialog_waits_for_the_start",
         "operations_refused_while_the_dialog_is_asked_for",
         "dialog_opens_once_the_start_ended_without_another_message",
+        "dialog_shows_what_changed_while_it_was_asked_for",
         "dialog_closes",
     ] {
         assert!(
@@ -738,6 +744,7 @@ fn an_operations_thread_that_panics_releases_the_dialog_and_a_lost_quit_wake_up_
         "operations_thread_started",
         "dialog_waits_for_the_operation",
         "dialog_opens_once_the_operations_thread_ended_without_another_message",
+        "dialog_says_the_settings_are_not_read_any_more",
         "dialog_closes",
     ] {
         assert!(
@@ -981,6 +988,246 @@ fn a_session_end_that_comes_while_the_ui_is_busy_is_handled_within_its_bound() {
         "bounded from its arrival: {waited} ms: {log}"
     );
     assert!(log.contains("exit=done"), "{log}");
+}
+
+/// Slice 2C-3: the settings dialog shows the instances and their details read only, saved and
+/// applied apart, and follows the keyboard, resizing, DPI changes and the state while it is shown
+/// (its notices lost too), with one font at a time and no GDI object left; logical modality and
+/// the quit as before.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn the_settings_dialog_shows_the_instances_read_only_and_follows_keyboard_resize_dpi_and_state() {
+    let registry = Isolated::new("dialog-gui");
+    let apps = Temp::new("dialog-gui-app");
+    let app = app_with_two(&apps, true);
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "gui"],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 180);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    for step in [
+        "gui_operations_thread_started",
+        "gui_both_running",
+        "gui_file_edited_before_the_dialog",
+        "gui_opens",
+        "gui_every_control_is_made_with_one_font_of_its_own",
+        "gui_list_keeps_the_settings_order_with_their_states",
+        "gui_first_instance_selected_and_the_list_focused",
+        "gui_saved_and_applied_settings_are_shown_apart",
+        "gui_keyboard_selects_the_next_instance",
+        "gui_tab_and_shift_tab_move_the_focus",
+        "gui_keyboard_switches_the_page_and_the_selection_stays",
+        "gui_operations_refused_while_it_is_shown",
+        "gui_state_changes_reach_the_open_dialog",
+        "gui_lost_update_notices_are_made_up_for_by_the_watch_timer",
+        "gui_notices_for_another_generation_change_nothing",
+        "gui_resize_lays_out_again_and_keeps_the_minimum",
+        "gui_notes_are_whole_at_the_minimum_size",
+        "gui_dpi_changes_keep_the_window_selection_page_and_one_font",
+        "gui_dpi_changes_leave_no_gdi_object",
+        "gui_enter_does_nothing",
+        "gui_escape_closes_and_frees_its_font",
+        "gui_reopens_new_and_closes_with_its_close_button",
+        "gui_a_control_that_cannot_be_made_leaves_nothing",
+        "gui_stock_font_fallback_is_never_deleted",
+        "gui_open_and_close_leave_no_gdi_object",
+        "gui_dialog_changes_no_file",
+        "gui_shown_at_the_quit",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={step} ok")),
+            "{step}: {log}"
+        );
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    assert_manifest_in_effect(&log);
+    assert!(log.contains("common_controls=true"), "{log}");
+    // The GDI counts the self-test measured (shown with `--nocapture`).
+    for line in log.lines().filter(|line| {
+        line.starts_with("selftest gdi_") || line.starts_with("selftest first_focus")
+    }) {
+        eprintln!("{line}");
+    }
+    // The quit took the shown dialog with it, in order.
+    assert!(log.contains("dialog_destroy reason=quit"), "{log}");
+    assert!(
+        log.contains("quit_done supervisor=stopped controller=completed")
+            && log.contains("exit=done"),
+        "{log}"
+    );
+    assert!(log.contains("alive=0 peak=1"), "{log}");
+    // What the self-test wrote before the dialog; nothing after it.
+    let saved = settings::load(&app).unwrap();
+    assert_eq!(saved.instances[0].description.as_deref(), Some("R&D notes"));
+}
+
+/// Slice 2C-3: with no instance configured the dialog shows its empty state and no details.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn the_settings_dialog_with_no_instance_shows_its_empty_state() {
+    let registry = Isolated::new("dialog-empty");
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "gui"],
+        None,
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 90);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    for step in [
+        "gui_operations_thread_started",
+        "gui_empty_dialog_opens",
+        "gui_empty_state_is_shown_and_no_details",
+        "gui_empty_dialog_closes_with_escape",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={step} ok")),
+            "{step}: {log}"
+        );
+    }
+    for line in log
+        .lines()
+        .filter(|line| line.starts_with("selftest first_focus"))
+    {
+        eprintln!("{line}");
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    assert_manifest_in_effect(&log);
+    assert!(log.contains("alive=0 peak=1"), "{log}");
+}
+
+/// The manifest's effect at run time is checked where it is embedded: an MSVC build (`build.rs`);
+/// a GNU build embeds none and runs with the system's DPI and the classic controls.
+fn assert_manifest_in_effect(log: &str) {
+    if cfg!(target_env = "msvc") {
+        assert!(
+            log.contains(
+                "selftest step=gui_manifest_in_effect_per_monitor_v2_and_common_controls_6 ok"
+            ),
+            "{log}"
+        );
+    }
+}
+
+/// Review round 1 (S2C3-04): the operations thread ends in order while the settings dialog is
+/// shown: its end notice is handled, the dialog says the settings are not read any more, keeps the
+/// last ones read, and goes on showing the servers' states. The quit is clean.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn the_open_dialog_shows_the_operations_thread_ending_in_order() {
+    let registry = Isolated::new("controller-end");
+    let apps = Temp::new("controller-end-app");
+    let app = app_with_two(&apps, true);
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "controller-end"],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 120);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    for step in [
+        "controller_started",
+        "controller_instances_running",
+        "controller_dialog_opens",
+        "controller_dialog_shows_the_file_as_read",
+        "controller_end_is_shown_in_the_open_dialog",
+        "controller_end_was_drawn_by_its_notice_with_no_watch_timer",
+        "controller_end_keeps_the_last_settings_read",
+        "controller_end_leaves_the_servers_watched_and_shown",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={step} ok")),
+            "{step}: {log}"
+        );
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    // Review round 2 (R2-02): no watch timer ran while the dialog was shown, so the notice alone
+    // found the end and drew it; it is seen once, and never read again as "lost" (R2-03).
+    assert!(
+        !log.contains("operations_thread_end_seen via=watch_timer"),
+        "{log}"
+    );
+    assert_eq!(
+        log.matches("operations_thread_ended early=true exit=completed")
+            .count(),
+        1,
+        "{log}"
+    );
+    assert!(!log.contains("exit=lost"), "{log}");
+    assert!(
+        log.contains("quit_done supervisor=stopped controller=completed"),
+        "{log}"
+    );
+}
+
+/// Review round 1 (S2C3-04): it panics while the dialog is shown, and its end notice is lost: the
+/// watch timer finds the end by itself, and the open dialog says so. The quit is incomplete (7),
+/// as for any panic of the operations thread.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn the_open_dialog_shows_the_operations_thread_panicking_even_when_its_notice_is_lost() {
+    let registry = Isolated::new("controller-panic");
+    let apps = Temp::new("controller-panic-app");
+    let app = app_with_two(&apps, true);
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "controller-panic"],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 120);
+    let log = run.log();
+    assert_eq!(status.code(), Some(7), "{log}");
+    for step in [
+        "controller_started",
+        "controller_dialog_opens",
+        "controller_dialog_shows_the_file_as_read",
+        "controller_end_is_shown_in_the_open_dialog",
+        "controller_end_notice_was_lost_and_found_by_the_watch_timer",
+        "controller_end_keeps_the_last_settings_read",
+        "controller_end_leaves_the_servers_watched_and_shown",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={step} ok")),
+            "{step}: {log}"
+        );
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    assert!(
+        log.contains("operations_thread_end_seen via=watch_timer"),
+        "{log}"
+    );
+    assert_eq!(
+        log.matches("operations_thread_ended early=true exit=panicked")
+            .count(),
+        1,
+        "{log}"
+    );
+    assert!(!log.contains("exit=lost"), "{log}");
+    assert!(log.contains("controller=panicked"), "{log}");
 }
 
 #[test]

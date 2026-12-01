@@ -121,6 +121,10 @@ catalog! {
         ja: "設定: 変更あり（再起動で反映）",
         en: "Configuration: changed (restart to apply)",
     }
+    NoteAppliedUnconfirmed {
+        ja: "設定: 実行中の設定は確認中です（起動・停止の処理中）",
+        en: "Configuration: what runs is not confirmed yet (starting or stopping)",
+    }
     NoteTargetChanged {
         ja: "Target変更: 承認管理での確定が必要です（旧Targetの公開承認は失効していません）",
         en: "Target changed: confirm it in approval management (the previous target's approval is not revoked)",
@@ -252,13 +256,95 @@ catalog! {
         ja: "設定ダイアログを表示中（クリックで前面に表示。閉じるまでトレイ操作はできません）",
         en: "Settings dialog is open (click to bring it to the front; tray actions are unavailable until it is closed)",
     }
-    DialogTitle { ja: "Memocampus — MCPサーバー設定", en: "Memocampus — MCP Server Settings" }
-    DialogDescription {
-        ja: "MCPサーバーの設定は今後この画面で管理します。現在のバージョンでは、この画面で設定は変更されません。OKまたはキャンセルで閉じてください。",
-        en: "MCP server settings will be managed in this window. In this version nothing is changed here. Close it with OK or Cancel.",
+    DialogTitle { ja: "Memocampus MCPサーバー設定", en: "Memocampus MCP Server Settings" }
+
+    // The settings dialog's contents (Slice 2C-3; read only). Its frame: the list, the tabs, Close.
+    DialogInstances { ja: "MCPインスタンス", en: "MCP instances" }
+    DialogColumnName { ja: "名前", en: "Name" }
+    DialogColumnState { ja: "状態", en: "Status" }
+    DialogTabGeneral { ja: "全般", en: "General" }
+    DialogTabAccess { ja: "アクセス", en: "Access" }
+    DialogTabConnect { ja: "接続", en: "Connect" }
+    DialogClose { ja: "閉じる", en: "Close" }
+    DialogStatus { ja: "{settings} ／ {summary}", en: "{settings} / {summary}" }
+    DialogReading { ja: "設定ファイルを読み込み中…", en: "Reading the configuration file…" }
+    DialogNotRead {
+        ja: "設定ファイルを読み込めていないため、インスタンスを表示できません。",
+        en: "The configuration file could not be read, so no instance can be shown.",
     }
-    DialogOk { ja: "OK", en: "OK" }
-    DialogCancel { ja: "キャンセル", en: "Cancel" }
+    DialogControllerEnded {
+        ja: "設定の処理が停止しました。表示している設定は最後に読み込んだ内容で、現在のファイルの内容は確認できません（稼働状態は引き続き更新されます）",
+        en: "Configuration processing has stopped. The settings shown are the last ones read; the file's current content cannot be checked (the runtime status is still updated)",
+    }
+    DialogNoSelection {
+        ja: "インスタンスを選択すると、ここに詳細が表示されます。",
+        en: "Select an instance to see its details here.",
+    }
+    // The two value columns: what the file says, and what the running server was started with.
+    DialogColumnSaved { ja: "保存済みの設定", en: "Saved configuration" }
+    DialogColumnApplied { ja: "実行中のサーバーに適用中", en: "Applied to the running server" }
+    // The name a screen reader gives a two-value row's second value.
+    DialogAppliedOf { ja: "{field}（実行中のサーバーに適用中）", en: "{field} (applied to the running server)" }
+    FieldName { ja: "インスタンス名", en: "Instance name" }
+    FieldDescription { ja: "説明", en: "Description" }
+    FieldInstanceId { ja: "インスタンスID", en: "Instance ID" }
+    FieldTargetVault { ja: "対象Vault", en: "Target vault" }
+    FieldListenPort { ja: "待受ポート", en: "Listen port" }
+    FieldServerAutostart { ja: "トレイ起動時にサーバーを起動", en: "Start the server with the tray" }
+    FieldRuntimeStatus { ja: "稼働状態", en: "Runtime status" }
+    FieldApplied { ja: "適用状態", en: "Applied configuration" }
+    FieldAttention { ja: "注意事項", en: "Notes" }
+    FieldAllowHosts { ja: "許可Hostヘッダー", en: "Allowed Host headers" }
+    FieldHostsDifference { ja: "許可Hostの差異", en: "Allowed hosts difference" }
+    FieldPublication { ja: "Vault公開承認", en: "Vault publication" }
+    FieldLastRefusal { ja: "直近の起動時の拒否", en: "Refusal at the last start" }
+    FieldEndpoint { ja: "HTTPエンドポイント", en: "HTTP endpoint" }
+    FieldConnectState { ja: "接続情報の適用状態", en: "Connection details applied" }
+    NoteAllowHostsMeaning {
+        ja: "許可Hostは、HTTPリクエストのHostヘッダーとして受け付けるホスト名とポートです。接続元IPアドレスの許可リストではありません。",
+        en: "Allowed hosts are the host names and ports accepted in the Host header of an HTTP request. They are not a list of allowed client IP addresses.",
+    }
+    NoteConnectLoopback {
+        ja: "サーバーは 127.0.0.1（ループバック）でのみ待ち受けます。アクセストークンはこの画面では表示しません。",
+        en: "The server listens on 127.0.0.1 (loopback) only. The access token is not shown in this dialog.",
+    }
+    ValuePublicationUnknown {
+        ja: "Vaultの公開承認状態は、この画面ではまだ確認できません。",
+        en: "Vault publication status is not yet available in this dialog.",
+    }
+    ValueNone { ja: "（なし）", en: "(none)" }
+    ValueYes { ja: "はい", en: "Yes" }
+    ValueNo { ja: "いいえ", en: "No" }
+    ValueNotRunning { ja: "実行中のサーバーはありません", en: "No server is running" }
+    ValueStarting { ja: "起動処理中のため確認できません", en: "Not known while the server is starting" }
+    ValueStopping { ja: "停止処理中のため表示しません", en: "Not shown while the server is stopping" }
+    ValueUnknown { ja: "確認できません", en: "Not known" }
+    AppliedSame { ja: "保存済みの設定で稼働中です", en: "Running with the saved configuration" }
+    AppliedDiffers {
+        ja: "保存済みの設定と異なります（再起動で反映）: {fields}",
+        en: "Differs from the saved configuration (restart to apply): {fields}",
+    }
+    AppliedNone {
+        ja: "稼働していないため、適用中の設定はありません",
+        en: "Not running, so no configuration is applied",
+    }
+    AppliedStarting {
+        ja: "起動処理中です（適用中の設定はまだ確認できません）",
+        en: "Starting (the applied configuration is not known yet)",
+    }
+    AppliedStopping { ja: "停止処理中です", en: "Stopping" }
+    HostsSame { ja: "保存済みの設定と同じです", en: "Same as the saved configuration" }
+    HostsDiffer {
+        ja: "保存済みの設定と異なります。再起動するまで以前の許可設定が有効です。",
+        en: "Differs from the saved configuration. The previous permissions remain effective until restart.",
+    }
+    RefusalCode { ja: "{code}（サーバーが起動を拒否しました）", en: "{code} (the server refused to start)" }
+    ConnectSame { ja: "保存済みのエンドポイントで待受中です", en: "Listening on the saved endpoint" }
+    ConnectDiffers {
+        ja: "保存済みと異なるエンドポイントで待受中です（再起動で反映）",
+        en: "Listening on another endpoint than the saved one (restart to apply)",
+    }
+    ListSeparator { ja: "、", en: ", " }
 
     // The tooltip. `{state}` is the summary of all instances, or why nothing can run.
     Tooltip { ja: "Memocampus MCP: {state}", en: "Memocampus MCP: {state}" }
@@ -330,12 +416,11 @@ mod tests {
 
     /// The texts that are the same in both languages on purpose: a product name, an address, and
     /// the frames whose words are filled in from translated keys or from the user's own settings.
-    const SAME_IN_BOTH: [Key; 5] = [
+    const SAME_IN_BOTH: [Key; 4] = [
         Key::Title,
         Key::AddressRunning,
         Key::Tooltip,
         Key::InstanceLabel,
-        Key::DialogOk,
     ];
 
     #[test]

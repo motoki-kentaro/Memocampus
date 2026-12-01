@@ -58,12 +58,21 @@ pub enum Fault {
     MenuWatchTimerFail,
     /// `PostMessageW` of a message kept while the UI was borrowed fails.
     DeferredPostFail,
+    /// The settings dialog's update is posted, but the message never arrives (Slice 2C-3).
+    RefreshPostLost,
+    /// One of the dialog's controls cannot be made (its window goes again, nothing leaks).
+    ControlCreateFail,
+    /// The dialog's font cannot be made (the stock GUI font is used, and never deleted).
+    FontCreateFail,
+    /// The operations thread's end notice (`Msg::ControllerEnded`) is never sent (review round 1:
+    /// the watch timer finds the end by itself).
+    ControllerEndedLost,
 }
 
 /// How many wake-ups `QuitDoneWakeLost` loses: the report's own and the first nudges.
 pub const QUIT_WAKES_LOST: u32 = 5;
 
-const COUNT: usize = 22;
+const COUNT: usize = 26;
 /// `arm` with this many: the fault stays until `clear`.
 pub const ALWAYS: u32 = u32::MAX;
 
@@ -163,7 +172,7 @@ mod tests {
         clear(Fault::StartPanic);
         assert!(!take(Fault::StartPanic));
         assert_eq!(
-            index(Fault::DeferredPostFail),
+            index(Fault::ControllerEndedLost),
             COUNT - 1,
             "every fault has its slot"
         );

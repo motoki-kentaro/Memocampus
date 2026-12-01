@@ -27,12 +27,19 @@ fn status(id: &str, name: &str, port: u16, state: ServerState) -> Status {
     if let ServerState::Error(ErrorKind::VaultRefused(code)) = &state {
         snapshot.vault = VaultStatus::Refused(code.clone());
     }
+    // A running server here was started with the saved settings (and its report names that start).
+    let applied = match state {
+        ServerState::Running => AppliedSettings::Confirmed(instance(id, name, port)),
+        ServerState::Starting | ServerState::Stopping => AppliedSettings::Unconfirmed,
+        _ => AppliedSettings::NotRunning,
+    };
     snapshot.state = state;
     Status {
         id: id.into(),
         saved: instance(id, name, port),
         snapshot,
         hold: None,
+        applied,
         restart_needed: false,
         hosts_changed: false,
         previous: Previous::Ended,
@@ -429,6 +436,123 @@ fn the_endpoint_is_the_running_one_while_running_and_says_which_it_is() {
         stopped.token_file,
         format!(r"C:\Users\x\AppData\Local\Memocampus\mcp\instances\{A}\http-token")
     );
+}
+
+/// Slice 2C-3, review round 2 (R2-01): the menu shows and copies an endpoint as the running one
+/// only for the very start the board recorded and the supervisor reports running. A report of
+/// another start (an earlier one's port, or a report naming no start) is never shown nor copied as
+/// what runs: the saved endpoint is offered instead, labelled as the saved one.
+#[test]
+fn only_the_confirmed_start_s_port_is_shown_and_copied_as_the_running_endpoint() {
+    use crate::manager::applied_settings;
+    use crate::state::LaunchId;
+    const OLD_PORT: u16 = 9001; // the earlier start's, still in the report
+    const SAVED_PORT: u16 = 9100; // the record's and the saved one
+    let first = LaunchId {
+        incarnation: 1,
+        number: 1,
+    };
+    let second = LaunchId {
+        incarnation: 1,
+        number: 2,
+    };
+    let record = (first, instance(A, "Personal", SAVED_PORT));
+    let case = |state: ServerState, port: Option<u16>, launch: Option<LaunchId>| {
+        let mut i = one(ServerState::Stopped);
+        let s = &mut i.instances[0];
+        s.saved.listen_port = SAVED_PORT;
+        s.snapshot.state = state;
+        s.snapshot.port = port;
+        s.snapshot.launch = launch;
+        s.applied = applied_settings(&s.snapshot, Some(&record));
+        i
+    };
+    let saved_endpoint = settings::endpoint(SAVED_PORT);
+    for lang in [Lang::Ja, Lang::En] {
+        let running_label = |port: u16| {
+            fill(
+                lang,
+                Key::CopyEndpointRunning,
+                &[("endpoint", &settings::endpoint(port))],
+            )
+        };
+        let saved_label = fill(
+            lang,
+            Key::CopyEndpointSaved,
+            &[("endpoint", &saved_endpoint)],
+        );
+        let running_address =
+            |port: u16| fill(lang, Key::AddressRunning, &[("port", &port.to_string())]);
+        let saved_address = fill(
+            lang,
+            Key::AddressPlanned,
+            &[("port", &SAVED_PORT.to_string())],
+        );
+
+        // 1. Running, confirmed, with its port: that port, shown and copied as the running one.
+        let confirmed = case(ServerState::Running, Some(SAVED_PORT), Some(first));
+        assert!(matches!(
+            confirmed.instances[0].applied,
+            AppliedSettings::Confirmed(_)
+        ));
+        let v = view(&confirmed, lang).instances[0].clone();
+        assert_eq!(v.endpoint, saved_endpoint, "{lang:?}");
+        assert_eq!(v.copy_endpoint_label, running_label(SAVED_PORT), "{lang:?}");
+        assert_eq!(v.address, running_address(SAVED_PORT), "{lang:?}");
+        assert!(v.copy, "{lang:?}: the endpoint stays copyable");
+
+        // 2. Running, but the report names another start than the record's, with its old port;
+        // 3. running, and the report names no start at all.
+        for (what, launch) in [("another start", Some(second)), ("no start", None)] {
+            let unconfirmed = case(ServerState::Running, Some(OLD_PORT), launch);
+            assert_eq!(
+                unconfirmed.instances[0].applied,
+                AppliedSettings::Unconfirmed,
+                "{what}"
+            );
+            let v = view(&unconfirmed, lang).instances[0].clone();
+            assert_ne!(v.address, running_address(OLD_PORT), "{lang:?} {what}");
+            assert_ne!(
+                v.copy_endpoint_label,
+                running_label(OLD_PORT),
+                "{lang:?} {what}"
+            );
+            assert!(
+                !v.endpoint.contains(&OLD_PORT.to_string()),
+                "{lang:?} {what}: {}",
+                v.endpoint
+            );
+            // The saved endpoint, said to be the saved one, is shown and copied instead.
+            assert_eq!(v.address, saved_address, "{lang:?} {what}");
+            assert_eq!(v.copy_endpoint_label, saved_label, "{lang:?} {what}");
+            assert_eq!(v.endpoint, saved_endpoint, "{lang:?} {what}");
+            assert!(v.copy, "{lang:?} {what}");
+            assert_eq!(
+                v.note,
+                t(lang, Key::NoteAppliedUnconfirmed),
+                "{lang:?} {what}"
+            );
+        }
+
+        // 4. Starting, stopping; 5. stopped, in error: the saved endpoint, even with a port left
+        // in the report.
+        for state in [
+            ServerState::Starting,
+            ServerState::Stopping,
+            ServerState::Stopped,
+            ServerState::Error(ErrorKind::LaunchFailed),
+        ] {
+            let other = case(state.clone(), Some(OLD_PORT), Some(first));
+            assert!(!matches!(
+                other.instances[0].applied,
+                AppliedSettings::Confirmed(_)
+            ));
+            let v = view(&other, lang).instances[0].clone();
+            assert_eq!(v.address, saved_address, "{lang:?} {state:?}");
+            assert_eq!(v.copy_endpoint_label, saved_label, "{lang:?} {state:?}");
+            assert_eq!(v.endpoint, saved_endpoint, "{lang:?} {state:?}");
+        }
+    }
 }
 
 #[test]

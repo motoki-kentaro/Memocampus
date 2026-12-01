@@ -21,7 +21,7 @@
 use crate::autostart::{Approval, Autostart};
 use crate::controller::OpError;
 use crate::i18n::{fill, t, Key, Lang};
-use crate::manager::{Hold, Previous, Status};
+use crate::manager::{AppliedSettings, Hold, Previous, Status};
 use crate::settings;
 use crate::state::{ErrorKind, ServerState, VaultStatus};
 pub use crate::uiflow::DialogShown;
@@ -215,8 +215,9 @@ fn state_word(lang: Lang, state: &ServerState) -> String {
     }
 }
 
-/// An instance's word: a held instance that is not stopping says it needs attention.
-fn instance_word(lang: Lang, status: &Status) -> String {
+/// An instance's word: a held instance that is not stopping says it needs attention. (Also the
+/// settings dialog's state column, Slice 2C-3: one vocabulary for both.)
+pub fn instance_word(lang: Lang, status: &Status) -> String {
     let settled = matches!(
         status.snapshot.state,
         ServerState::Stopped | ServerState::Error(_)
@@ -325,12 +326,74 @@ pub fn counts(instances: &[Status]) -> (usize, usize, usize) {
     (configured.len(), running, errors)
 }
 
+/// An instance's settings or hold, in a line (the menu's note, and the settings dialog's).
+pub fn instance_note(lang: Lang, status: &Status) -> String {
+    match (status.hold, status.previous) {
+        (Some(Hold::TargetChanged), _) => t(lang, Key::NoteTargetChanged),
+        (Some(Hold::Removed), _) => t(lang, Key::NoteRemoved),
+        (None, Previous::Unconfirmed) => t(lang, Key::NotePreviousUnconfirmed),
+        (None, Previous::Stopping) => t(lang, Key::NotePreviousStopping),
+        // Its own warning, ahead of the general one: the Host names it was started with are the
+        // ones that still let clients in.
+        (None, Previous::Ended) if status.hosts_changed => t(lang, Key::NoteHostsChanged),
+        (None, Previous::Ended) if status.restart_needed => t(lang, Key::NoteRestartNeeded),
+        // Starting, stopping, or a report of an earlier start (Slice 2C-3, review round 1): what
+        // runs is not known, so neither "applied" nor "changed" is said.
+        (None, Previous::Ended) if status.applied == AppliedSettings::Unconfirmed => {
+            t(lang, Key::NoteAppliedUnconfirmed)
+        }
+        (None, Previous::Ended) => t(lang, Key::NoteInForce),
+    }
+}
+
+/// All instances in a line: none configured, or how many run (and need attention).
+pub fn summary_text(lang: Lang, instances: &[Status]) -> String {
+    let (configured, running, errors) = counts(instances);
+    if configured == 0 && instances.is_empty() {
+        t(lang, Key::NoInstances)
+    } else if errors > 0 {
+        fill(
+            lang,
+            Key::SummaryWithErrors,
+            &[
+                ("running", &running.to_string()),
+                ("configured", &configured.to_string()),
+                ("errors", &errors.to_string()),
+            ],
+        )
+    } else {
+        fill(
+            lang,
+            Key::Summary,
+            &[
+                ("running", &running.to_string()),
+                ("configured", &configured.to_string()),
+            ],
+        )
+    }
+}
+
+/// What the settings file says, without the operations' failures (the settings dialog's line).
+pub fn settings_file_line(lang: Lang, note: &SettingsNote) -> String {
+    match note {
+        SettingsNote::InForce => t(lang, Key::SettingsInForce),
+        SettingsNote::Invalid { code, .. } if code == "settings_v1_needs_update" => {
+            t(lang, Key::SettingsLegacy)
+        }
+        SettingsNote::Invalid { kept: true, .. } => t(lang, Key::SettingsInvalid),
+        SettingsNote::Invalid { kept: false, .. } => t(lang, Key::SettingsInvalidNothing),
+    }
+}
+
 fn instance_view(status: &Status, inputs: &Inputs, lang: Lang, usable: bool) -> InstanceView {
     let live = inputs.live();
     let state = &status.snapshot.state;
     let word = instance_word(lang, status);
-    let running_port = match (state, status.snapshot.port) {
-        (ServerState::Running, Some(port)) => Some(port),
+    // The port of the very start reported running, and only that (Slice 2C-3, review round 2): a
+    // report of another start than the record's is not shown, nor copied, as what runs; the saved
+    // endpoint is then offered for what it is.
+    let running_port = match (state, &status.applied, status.snapshot.port) {
+        (ServerState::Running, AppliedSettings::Confirmed(_), Some(port)) => Some(port),
         _ => None,
     };
     let address = match running_port {
@@ -349,17 +412,7 @@ fn instance_view(status: &Status, inputs: &Inputs, lang: Lang, usable: bool) -> 
         }
         (VaultStatus::Unknown, _) => t(lang, Key::VaultNotChecked),
     };
-    let note = match (status.hold, status.previous) {
-        (Some(Hold::TargetChanged), _) => t(lang, Key::NoteTargetChanged),
-        (Some(Hold::Removed), _) => t(lang, Key::NoteRemoved),
-        (None, Previous::Unconfirmed) => t(lang, Key::NotePreviousUnconfirmed),
-        (None, Previous::Stopping) => t(lang, Key::NotePreviousStopping),
-        // Its own warning, ahead of the general one: the Host names it was started with are the
-        // ones that still let clients in.
-        (None, Previous::Ended) if status.hosts_changed => t(lang, Key::NoteHostsChanged),
-        (None, Previous::Ended) if status.restart_needed => t(lang, Key::NoteRestartNeeded),
-        (None, Previous::Ended) => t(lang, Key::NoteInForce),
-    };
+    let note = instance_note(lang, status);
     let (endpoint, copy_endpoint_label) = match running_port {
         Some(port) => {
             let endpoint = settings::endpoint(port);
@@ -431,29 +484,7 @@ pub fn view(inputs: &Inputs, lang: Lang) -> View {
         .iter()
         .map(|status| instance_view(status, inputs, lang, usable))
         .collect();
-    let (configured, running, errors) = counts(&inputs.instances);
-    let summary = if configured == 0 && inputs.instances.is_empty() {
-        t(lang, Key::NoInstances)
-    } else if errors > 0 {
-        fill(
-            lang,
-            Key::SummaryWithErrors,
-            &[
-                ("running", &running.to_string()),
-                ("configured", &configured.to_string()),
-                ("errors", &errors.to_string()),
-            ],
-        )
-    } else {
-        fill(
-            lang,
-            Key::Summary,
-            &[
-                ("running", &running.to_string()),
-                ("configured", &configured.to_string()),
-            ],
-        )
-    };
+    let summary = summary_text(lang, &inputs.instances);
     let (autostart_note, mismatch) =
         autostart_note(lang, inputs.autostart_setting, inputs.autostart);
     let failed = |error: OpError| {
@@ -467,12 +498,7 @@ pub fn view(inputs: &Inputs, lang: Lang) -> View {
         (Some(error), _) => failed(*error),
         // A failed copy never hides the state of the file or a failed operation.
         (None, SettingsNote::InForce) if inputs.copy_failed => failed(OpError::CopyFailed),
-        (None, SettingsNote::InForce) => t(lang, Key::SettingsInForce),
-        (None, SettingsNote::Invalid { code, .. }) if code == "settings_v1_needs_update" => {
-            t(lang, Key::SettingsLegacy)
-        }
-        (None, SettingsNote::Invalid { kept: true, .. }) => t(lang, Key::SettingsInvalid),
-        (None, SettingsNote::Invalid { kept: false, .. }) => t(lang, Key::SettingsInvalidNothing),
+        (None, note) => settings_file_line(lang, note),
     };
     let tooltip = limited(if inputs.quitting {
         t(lang, Key::TooltipQuitting)
