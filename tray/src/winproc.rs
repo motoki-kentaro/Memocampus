@@ -59,7 +59,7 @@ const MAX_LINE: u64 = 4096;
 
 /// Handles are inheritable only while a child is being created; one creation at a time keeps a
 /// second thread's `CreateProcess` from inheriting them in that moment.
-static SPAWN: Mutex<()> = Mutex::new(());
+pub(crate) static SPAWN: Mutex<()> = Mutex::new(());
 
 pub struct WinLauncher {
     pub exe: PathBuf,
@@ -157,11 +157,11 @@ impl ManagedChild for WinChild {
     }
 }
 
-fn wide(text: &OsStr) -> Vec<u16> {
+pub(crate) fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
 
-fn inheritable() -> SECURITY_ATTRIBUTES {
+pub(crate) fn inheritable() -> SECURITY_ATTRIBUTES {
     SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: std::ptr::null_mut(),
@@ -169,7 +169,7 @@ fn inheritable() -> SECURITY_ATTRIBUTES {
     }
 }
 
-fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
+pub(crate) fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
@@ -178,7 +178,7 @@ fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
 }
 
 /// A pipe with the child's end inheritable and the tray's end not: `(read, write)`.
-fn pipe(child_reads: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
+pub(crate) fn pipe(child_reads: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let attributes = inheritable();
     let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
     // SAFETY: two live out-pointers and a live attribute block.
@@ -195,7 +195,7 @@ fn pipe(child_reads: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
     Ok((read, write))
 }
 
-fn job() -> io::Result<OwnedHandle> {
+pub(crate) fn job() -> io::Result<OwnedHandle> {
     // SAFETY: no attributes and no name: an anonymous job nothing else can open.
     let job = owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })?;
     // SAFETY: a zeroed plain-data struct, then one flag set.
@@ -218,11 +218,19 @@ fn job() -> io::Result<OwnedHandle> {
 
 /// The environment block of the child: the tray's, with `changes` applied (names compare
 /// case-insensitively, as Windows does). `None` when nothing changes: the child then inherits as is.
-fn environment(changes: &[(OsString, Option<OsString>)]) -> Option<Vec<u16>> {
+pub(crate) fn environment(changes: &[(OsString, Option<OsString>)]) -> Option<Vec<u16>> {
     if changes.is_empty() {
         return None;
     }
-    let mut vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    Some(environment_block(std::env::vars_os().collect(), changes))
+}
+
+/// The block of `vars` with `changes` applied (Issue #105, Slice 2C-5: apart from the process's own
+/// environment, so what a child sees can be checked).
+pub(crate) fn environment_block(
+    mut vars: Vec<(OsString, OsString)>,
+    changes: &[(OsString, Option<OsString>)],
+) -> Vec<u16> {
     for (name, value) in changes {
         let same = |other: &OsString| {
             other.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase()
@@ -244,7 +252,7 @@ fn environment(changes: &[(OsString, Option<OsString>)]) -> Option<Vec<u16>> {
     if block.len() == 1 {
         block.push(0);
     }
-    Some(block)
+    block
 }
 
 fn spawn_managed(

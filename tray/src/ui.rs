@@ -100,6 +100,8 @@
 //! `DETACHED_PROCESS` (Slice 1), and files and folders are opened through `ShellExecuteW`, never
 //! through a shell.
 
+use crate::admin::CancelToken;
+use crate::adminproc::{exe_beside, ProcessAdmin};
 use crate::autostart::WinRegistry;
 use crate::controller::SaveRequest;
 use crate::controller::{Controller, ControllerState, Opener};
@@ -112,7 +114,8 @@ use crate::fault::{self, Fault};
 use crate::i18n::{t, Key, Lang};
 use crate::manager::{finish_all, Incarnation, InstanceManager, Spawner, Status};
 use crate::quit::{
-    await_quit, ended_receiver, serve, ControllerEnd, ControllerExit, Op, QuitReport, ReportReceipt,
+    await_quit, close_operations, ended_receiver, serve, ControllerEnd, ControllerExit, Op,
+    QuitReport, ReportReceipt,
 };
 use crate::render::{Drawing, Renderer, Timer, TrayPort};
 use crate::settings::{self, Settings};
@@ -652,6 +655,9 @@ struct Ui {
     menu_watch: MenuCloseWatch,
     /// Whether the quit's report was taken (shared with the quit thread's bound, R2-F2).
     quit_receipt: Arc<ReportReceipt>,
+    /// Slice 2C-5: set by the quit before the operations queue closes, so an MCP administration
+    /// request still queued never starts the Native Host and one that runs is ended at once.
+    admin_cancel: CancelToken,
     /// The session's end was handled (once only, R2-F3).
     session_ended: bool,
     quit_report: Option<QuitReport>,
@@ -2004,9 +2010,11 @@ impl Ui {
         self.stop_timer(RETRY_TIMER);
         self.stop_timer(SETTLE_TIMER);
         self.log("quit_begin");
-        // Dropping the sender closes the queue: what is already in it is performed, nothing new
-        // can be put in, and the thread then ends and reports.
-        self.ops = None;
+        // Slice 2C-5: no MCP administration request starts the Native Host from here on, and one
+        // that runs is ended (its result is then not known, and reported so); never retried.
+        // Then dropping the sender closes the queue: what is already in it is performed, nothing
+        // new can be put in, and the thread then ends and reports.
+        close_operations(&self.admin_cancel, &mut self.ops);
         let supervisors = self.manager.begin_quit();
         self.log(&format!("quit_supervisors count={}", supervisors.len()));
         self.refresh();
@@ -3076,12 +3084,23 @@ pub fn run(config: UiConfig) -> i32 {
     }));
 
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("memocampus-tray.exe"));
-    let controller = Controller::new(
+    // Slice 2C-5: MCP administration runs the Native Host beside this executable (its full path;
+    // none if this one's path is not known), in this tray's application directory.
+    let admin_cancel = CancelToken::default();
+    let admin_host = exe_beside(&exe);
+    let mut controller = Controller::new(
         config.app_dir.clone(),
         exe,
         Box::new(config.registry.clone()),
         Box::new(ShellOpener),
     );
+    if let Some(host) = admin_host {
+        controller = controller.with_admin(Box::new(ProcessAdmin::new(
+            host,
+            config.app_dir.clone(),
+            admin_cancel.clone(),
+        )));
+    }
     // Faults are possible only in a self-test run, and only its own code arms them (`fault`).
     if config.selftest {
         fault::enable();
@@ -3183,6 +3202,7 @@ pub fn run(config: UiConfig) -> i32 {
         draining: "wake",
         menu_watch: MenuCloseWatch::default(),
         quit_receipt: Arc::new(ReportReceipt::default()),
+        admin_cancel,
         session_ended: false,
         quit_report: None,
         picker_deadline: None,

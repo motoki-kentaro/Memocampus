@@ -16,6 +16,7 @@
 //! publish anything, change the transport or the listen address beyond a loopback port, or stop a
 //! process it did not start.
 
+pub mod admin;
 pub mod autostart;
 pub mod classify;
 pub mod controller;
@@ -36,6 +37,8 @@ pub mod uiflow;
 pub mod view;
 pub mod wake;
 
+#[cfg(windows)]
+pub mod adminproc;
 #[cfg(windows)]
 pub mod cmdline;
 #[cfg(windows)]
@@ -59,7 +62,9 @@ mod boundary {
             .join("\n")
     }
 
-    const SOURCES: [(&str, &str); 26] = [
+    const SOURCES: [(&str, &str); 28] = [
+        ("admin.rs", include_str!("admin.rs")),
+        ("adminproc.rs", include_str!("adminproc.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("classify.rs", include_str!("classify.rs")),
         ("cmdline.rs", include_str!("cmdline.rs")),

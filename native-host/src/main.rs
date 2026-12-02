@@ -18,6 +18,7 @@ mod item_delete;
 mod launch;
 mod location;
 mod manage;
+mod mcp_admin;
 mod page_manage;
 mod page_protocol;
 mod pages;
@@ -566,6 +567,14 @@ fn port_open() -> bool {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Issue #105, Slice 2C-5: the MCP administration mode (`mcp_admin`) is decided from the
+    // arguments before anything else is read or done; Chrome never passes `--mcp-admin`. One
+    // request, one response, and the process ends: it never enters the Native Messaging loop.
+    match mcp_admin::invocation(std::env::args_os().skip(1)) {
+        mcp_admin::Invocation::NativeMessaging => {}
+        mcp_admin::Invocation::Admin => std::process::exit(mcp_admin::run()),
+        mcp_admin::Invocation::Refused => std::process::exit(mcp_admin::EXIT_USAGE),
+    }
     // Double-clicked in Explorer: explain and exit before touching stdin, stdout or the vault.
     if launch::guide_if_direct() {
         return Ok(());

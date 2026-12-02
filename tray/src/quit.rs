@@ -14,6 +14,7 @@
 //! Its report says what happened to each side; only "both finished normally" is a clean quit. A panic
 //! of either side, a lost thread and a timeout are reported as what they are, never as done.
 
+use crate::admin::{AdminRequest, CancelToken};
 use crate::controller::{Controller, ControllerState, SaveRequest};
 use crate::view::Action;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -27,15 +28,31 @@ pub const CONTROLLER_WAIT: Duration = Duration::from_secs(30);
 /// An operation for the operations thread: a click on one of the tray's own items, or a save asked
 /// for by the settings dialog (Issue #105, Slice 2C-4). A save is an operation like the others: it
 /// is done to its end before the next one, and the quit waits for it.
+///
+/// Slice 2C-5: an MCP administration request (`Admin`) is one too, with one difference at the
+/// quit: the quit's `CancelToken` (set before the queue is closed) keeps a queued request from
+/// starting the host at all, and ends one that runs (its result is then not known, and said so).
+/// So the quit waits for it a moment at most, never for its whole `ADMIN_TIMEOUT`.
 pub enum Op {
     Act(Action),
     Save(SaveRequest),
+    Admin(AdminRequest),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControllerExit {
     Completed,
     Panicked,
+}
+
+/// The quit's closing of the operations queue (Slice 2C-5): the administration `cancel` first, so a
+/// request still queued never starts the Native Host and one that runs is ended at once, then the
+/// queue itself (what is in it is still performed, nothing new can be put in). In this order, and
+/// only together: the quit then waits for the queue a moment at most, never for an administration
+/// request's whole `ADMIN_TIMEOUT`.
+pub fn close_operations(cancel: &CancelToken, ops: &mut Option<Sender<Op>>) {
+    cancel.cancel();
+    *ops = None;
 }
 
 /// The operations thread. Everything queued before the sender is dropped is performed, in order,
@@ -57,6 +74,7 @@ pub fn serve(
             match op {
                 Op::Act(action) => controller.perform(action),
                 Op::Save(request) => controller.save(request),
+                Op::Admin(request) => controller.admin(request),
             }
             publish(controller.state());
         }
@@ -189,6 +207,20 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::sync::{Arc, Condvar, Mutex};
+
+    #[test]
+    fn closing_the_operations_cancels_administration_before_the_queue_closes() {
+        let cancel = CancelToken::default();
+        let (tx, rx) = mpsc::channel::<Op>();
+        let mut ops = Some(tx);
+        close_operations(&cancel, &mut ops);
+        assert!(cancel.is_cancelled());
+        assert!(ops.is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
 
     /// A latch a registry call can wait on until the test opens it.
     #[derive(Clone, Default)]

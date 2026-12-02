@@ -14,7 +14,14 @@
 //! Each reading of the file is published with a new `revision`: the instances of a valid file are
 //! then taken by the instance manager (`manager`), and a file that cannot be used is reported there,
 //! changing no instance. Nothing else applies instances.
+//!
+//! Issue #105, Slice 2C-5: MCP administration requests (`admin`) run here too, one at a time in
+//! the same queue as saves and reloads (so none of them interleaves with another), by starting the
+//! Native Host's administration mode (`adminproc`). A request is run at most once, never retried;
+//! its report (`ControllerState::admin`) changes neither the settings, nor their revision, nor any
+//! server: what to do about it is the UI's (a later slice).
 
+use crate::admin::{AdminOutcome, AdminReport, AdminRequest, AdminRunner, NotStarted};
 use crate::autostart::{self, Autostart, RunRegistry};
 use crate::fault::{self, Fault};
 use crate::settings::{self, Disk, SaveOutcome, Settings};
@@ -93,6 +100,8 @@ pub struct ControllerState {
     pub present: bool,
     /// The last save asked for by the settings dialog, and what became of it.
     pub save: Option<SaveReport>,
+    /// The last MCP administration request, and what became of it (Slice 2C-5).
+    pub admin: Option<AdminReport>,
 }
 
 pub struct Controller {
@@ -110,6 +119,9 @@ pub struct Controller {
     last_error: Option<OpError>,
     present: bool,
     save: Option<SaveReport>,
+    /// Runs administration requests; `None` where the Native Host cannot be found.
+    admin_runner: Option<Box<dyn AdminRunner>>,
+    admin: Option<AdminReport>,
 }
 
 impl Controller {
@@ -132,6 +144,8 @@ impl Controller {
             last_error: None,
             present: false,
             save: None,
+            admin_runner: None,
+            admin: None,
         };
         controller.load();
         controller.autostart = autostart::status(controller.registry.as_ref(), &controller.exe);
@@ -165,7 +179,26 @@ impl Controller {
             last_error: self.last_error,
             present: self.present,
             save: self.save.clone(),
+            admin: self.admin.clone(),
         }
+    }
+
+    /// The runner of administration requests (Slice 2C-5). Without one, every request is reported
+    /// as never started (`NotStarted::Unavailable`).
+    pub fn with_admin(mut self, runner: Box<dyn AdminRunner>) -> Self {
+        self.admin_runner = Some(runner);
+        self
+    }
+
+    /// One administration request, run once (never again, whatever became of it) and reported
+    /// under its own id. Nothing else of the controller changes: not the settings in force, not
+    /// their revision, not the logon entry, and no server is started or stopped.
+    pub fn admin(&mut self, request: AdminRequest) {
+        let outcome = match &mut self.admin_runner {
+            Some(runner) => runner.run(&request),
+            None => AdminOutcome::NotStarted(NotStarted::Unavailable),
+        };
+        self.admin = Some(AdminReport { request, outcome });
     }
 
     /// A save from the settings dialog (Slice 2C-4): `settings::save_over` decides and writes. Only

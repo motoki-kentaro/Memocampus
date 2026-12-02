@@ -1,7 +1,8 @@
 //! Approving a vault for one MCP server instance (Issue #105, Slice 2A): the Native Host's only
-//! way to record an approval. It is internal: no message of the extension and no command line
-//! reaches it yet (the tray asks for it in a later slice, after the user confirmed). Selecting a
-//! target, starting a server or making its token never approves anything.
+//! way to record an approval. No message of the extension reaches it; since Slice 2C-5 the
+//! administration mode (`memocampus-native-host.exe --mcp-admin`, `crate::mcp_admin`) calls
+//! `grant`, `revoke` and `forget_instance` for the tray. Selecting a target, starting a server or
+//! making its token never approves anything.
 //!
 //! Round 1, F-05: the writers of `mcp-publications.json` (`store`) live in this executable only,
 //! not in the library the MCP server and VisibleStore link, so no other program has code that can
