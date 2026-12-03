@@ -116,8 +116,41 @@ pub struct Snapshot {
     pub restarts: u32,
     /// How the last child ended, when it has.
     pub last_exit: Option<LastExit>,
+    /// The approval generation the child of `launch` said it pinned (Issue #105, Slice 2C-6B):
+    /// always about that very start, and `None` whenever `launch` is.
+    pub generation: RunningGeneration,
     /// Increases on every change, so an observer can tell a new snapshot from a repeat.
     pub seq: u64,
+}
+
+/// What the running child said of the approval generation it pinned at its start (Issue #105,
+/// Slice 2C-6B: `notice`). Set by the supervisor together with `Snapshot::launch`, never carried
+/// from one start to another: a new start begins `Unverified`, and a child that is gone leaves
+/// `None`. Never the Ledger's generation, and never a statement that a read succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunningGeneration {
+    /// No resumed child.
+    None,
+    /// The child of this start runs; its notice has not come, will not come, or was not valid.
+    Unverified(LaunchId),
+    /// The child of this start said, on its own notice channel, that it holds this generation.
+    Confirmed {
+        launch: LaunchId,
+        generation: String,
+    },
+}
+
+impl RunningGeneration {
+    /// The generation, only when it was confirmed for the very start `launch` names.
+    pub fn of(&self, launch: Option<LaunchId>) -> Option<&str> {
+        match self {
+            Self::Confirmed {
+                launch: confirmed,
+                generation,
+            } if Some(*confirmed) == launch => Some(generation),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +173,7 @@ impl Snapshot {
             pid: None,
             restarts: 0,
             last_exit: None,
+            generation: RunningGeneration::None,
             seq: 0,
         }
     }

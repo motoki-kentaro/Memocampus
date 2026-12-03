@@ -305,7 +305,15 @@ catalog! {
     FieldTargetState { ja: "Target確認", en: "Target check" }
     FieldApprovalGeneration { ja: "現在の承認世代", en: "Current approval generation" }
     FieldLastAdmin { ja: "直近の管理結果", en: "Last administration result" }
-    AdminHelp { ja: "公開承認は設定保存とは別の即時操作です。実行中サーバーの承認世代と読み取り可否は未確認です。", en: "Publication is immediate and separate from saving. The running server's generation and ability to read are unverified." }
+    FieldRunningGeneration { ja: "実行中の承認世代", en: "Running approval generation" }
+    FieldGenerationCheck { ja: "承認世代の照合", en: "Generation check" }
+    GenerationNotRunning { ja: "停止中", en: "Not running" }
+    GenerationUnverified { ja: "未確認", en: "Unverified" }
+    GenerationNoApproval { ja: "承認なし（未承認または失効）", en: "No approval (not granted or revoked)" }
+    GenerationMatch { ja: "承認世代一致（最後に取得した状態との照合。読み取りの成功は保証しません）", en: "Approval generations match (as of the last status check; reads are not guaranteed)" }
+    GenerationMismatch { ja: "承認世代不一致：実行中Serverは起動時の世代を保持します。現在の承認世代で動かすには再起動が必要です（再起動で読み取れるとは限りません）", en: "Approval generation mismatch: the running server keeps the generation it started with. Running under the current one needs a restart (which may still not allow reads)" }
+    GenerationAppliedTarget { ja: "実行中Serverの起動時Targetは保存済みTargetと異なります: {target}", en: "the running server was started for another target than the saved one: {target}" }
+    AdminHelp { ja: "公開承認は設定保存とは別の即時操作です。世代の照合は取得済みの状態との比較で、読み取り可否は未確認です。", en: "Publication is immediate and separate from saving. The generation check uses the last status read; the ability to read is unverified." }
     AdminRefresh { ja: "再確認(&H)", en: "Refres&h" }
     AdminGrant { ja: "公開を承認(&G)", en: "&Approve" }
     AdminRegrant { ja: "再承認(&G)", en: "Re&approve" }

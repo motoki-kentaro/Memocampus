@@ -16,11 +16,17 @@
 //!   suspended, the source is asked once more, and only then does the child run (`Core::start`).
 //! - The newest intent wins: a stop (Stop, Halt, Quit) outdates every start asked before it, queued
 //!   or in flight; the quit is irreversible (`Intent`). Commands are otherwise taken in order.
+//! - The generation a child says it pinned (Issue #105, Slice 2C-6B, `notice`) is read from that
+//!   child's own channel without waiting, within the start's budget (`start_timeout` from its
+//!   resume), and is recorded for that child's start only (`RunningGeneration`): a new start, an
+//!   exit or a stop clears it, and a confirmed one is never replaced. It is never what makes a
+//!   server `Running`.
 
 use crate::classify::{classify_line, Diag, EXIT_REFUSED};
+use crate::notice::NoticePoll;
 use crate::state::{
-    error_for_refusal, ErrorKind, LastExit, LaunchId, RestartPolicy, ServerState, Snapshot,
-    VaultStatus,
+    error_for_refusal, ErrorKind, LastExit, LaunchId, RestartPolicy, RunningGeneration,
+    ServerState, Snapshot, VaultStatus,
 };
 use std::ffi::OsString;
 use std::io;
@@ -55,6 +61,13 @@ pub trait ManagedChild: Send {
     fn request_stop(&mut self) -> io::Result<()>;
     /// Ends this child now. Only ever this child: it is the handle the supervisor created.
     fn terminate(&mut self) -> io::Result<()>;
+    /// What its generation notice channel holds now (Slice 2C-6B), without waiting for anything.
+    /// A child with no such channel has nothing to say.
+    fn poll_notice(&mut self) -> NoticePoll {
+        NoticePoll::Absent
+    }
+    /// Gives its notice channel up: nothing more is read from it (its end is closed).
+    fn end_notice(&mut self) {}
 }
 
 pub struct Launched {
@@ -260,6 +273,8 @@ struct Live {
     started: Instant,
     /// The last refusal-type thing the server said.
     said: Option<Diag>,
+    /// Its generation notice is still looked for (Slice 2C-6B).
+    notice: bool,
 }
 
 struct Core {
@@ -530,6 +545,7 @@ impl Core {
         self.snap.port = None;
         self.snap.pid = None;
         self.snap.launch = None;
+        self.snap.generation = RunningGeneration::None;
         self.set_state(ServerState::Error(kind));
     }
 
@@ -574,6 +590,7 @@ impl Core {
         self.snap.port = None;
         self.snap.pid = None;
         self.snap.launch = None;
+        self.snap.generation = RunningGeneration::None;
         self.set_state(ServerState::Starting);
         let prepared = match self.source.prepare() {
             Ok(prepared) => prepared,
@@ -606,13 +623,16 @@ impl Core {
             }
         };
         self.snap.pid = Some(child.pid());
-        // From here on every report is about this start (until its child is gone).
+        // From here on every report is about this start (until its child is gone), its generation
+        // included: unverified until its own child says it (never another start's).
         self.snap.launch = Some(launch);
+        self.snap.generation = RunningGeneration::Unverified(launch);
         self.live = Some(Live {
             child,
             lines,
             started: Instant::now(),
             said: None,
+            notice: true,
         });
         self.publish();
     }
@@ -624,6 +644,7 @@ impl Core {
                 self.snap.port = None;
                 self.snap.pid = None;
                 self.snap.launch = None;
+                self.snap.generation = RunningGeneration::None;
                 self.set_state(ServerState::Stopped);
             }
         }
@@ -653,6 +674,7 @@ impl Core {
                 }
             }
             Ok(None) => {
+                self.watch_notice();
                 if self.snap.state == ServerState::Starting
                     && started.elapsed() >= self.timings.start_timeout
                 {
@@ -660,6 +682,33 @@ impl Core {
                     self.fail(ErrorKind::StartTimeout);
                 }
             }
+        }
+    }
+
+    /// The live child's generation notice, looked at without waiting (Slice 2C-6B). Taken only as
+    /// that child's start's (`snap.launch`), and only while that start's generation is unverified;
+    /// given up when it is invalid, when the channel is absent, or once `start_timeout` has passed
+    /// since the resume (the server says it before it listens, inside the same budget).
+    fn watch_notice(&mut self) {
+        let Some(live) = self.live.as_mut().filter(|live| live.notice) else {
+            return;
+        };
+        let poll = live.child.poll_notice();
+        let expired = live.started.elapsed() >= self.timings.start_timeout;
+        if poll == NoticePoll::Waiting && !expired {
+            return;
+        }
+        live.notice = false;
+        live.child.end_notice();
+        let NoticePoll::Generation(generation) = poll else {
+            return;
+        };
+        let Some(launch) = self.snap.launch else {
+            return;
+        };
+        if self.snap.generation == RunningGeneration::Unverified(launch) {
+            self.snap.generation = RunningGeneration::Confirmed { launch, generation };
+            self.publish();
         }
     }
 
@@ -708,6 +757,7 @@ impl Core {
         let said = self.live.take().and_then(|live| live.said);
         self.snap.pid = None;
         self.snap.launch = None;
+        self.snap.generation = RunningGeneration::None;
         self.snap.port = None;
         self.snap.last_exit = code.map(LastExit::Code);
         let was_starting = self.snap.state == ServerState::Starting;
@@ -760,6 +810,7 @@ impl Core {
         };
         self.snap.pid = None;
         self.snap.launch = None;
+        self.snap.generation = RunningGeneration::None;
         self.snap.port = None;
         self.snap.last_exit = Some(match (forced, code) {
             (true, _) => LastExit::Forced,
@@ -797,6 +848,9 @@ mod tests {
         keep_open: Option<Arc<AtomicBool>>,
         /// Polling it once it runs panics (in the supervisor's thread).
         panic_when_running: bool,
+        /// What its notice channel holds from this many ms after it runs (before that: `Waiting`);
+        /// `None`: it has no notice channel (Slice 2C-6B).
+        notice: Option<(u64, NoticePoll)>,
     }
 
     impl Script {
@@ -834,6 +888,13 @@ mod tests {
                 unkillable: false,
                 keep_open: None,
                 panic_when_running: false,
+                notice: None,
+            }
+        }
+        fn noticing(self, after: u64, poll: NoticePoll) -> Self {
+            Self {
+                notice: Some((after, poll)),
+                ..self
             }
         }
         fn refused(line: &'static str) -> Self {
@@ -860,6 +921,9 @@ mod tests {
         terminated: AtomicBool,
         /// Exits of its own (a crash, a refusal) the supervisor has seen.
         exits_seen: AtomicUsize,
+        /// Notice channels given up, and polls of one after it was given up (Slice 2C-6B).
+        notice_ends: AtomicUsize,
+        notice_polls_after_end: AtomicUsize,
     }
 
     struct FakeChild {
@@ -872,6 +936,8 @@ mod tests {
         stopped: bool,
         killed: bool,
         flags: Arc<Flags>,
+        notice: Option<(u64, NoticePoll)>,
+        notice_ended: bool,
     }
 
     impl ManagedChild for FakeChild {
@@ -913,6 +979,25 @@ mod tests {
             self.flags.terminated.store(true, Ordering::SeqCst);
             self.killed = !self.unkillable;
             Ok(())
+        }
+        fn poll_notice(&mut self) -> NoticePoll {
+            if self.notice_ended {
+                self.flags
+                    .notice_polls_after_end
+                    .fetch_add(1, Ordering::SeqCst);
+                return NoticePoll::Absent;
+            }
+            let Some((after, poll)) = &self.notice else {
+                return NoticePoll::Absent;
+            };
+            match *self.running.lock().unwrap() {
+                Some(born) if born.elapsed() >= Duration::from_millis(*after) => poll.clone(),
+                _ => NoticePoll::Waiting,
+            }
+        }
+        fn end_notice(&mut self) {
+            self.notice_ended = true;
+            self.flags.notice_ends.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1003,6 +1088,8 @@ mod tests {
                     stopped: false,
                     killed: false,
                     flags: Arc::clone(&self.flags),
+                    notice: script.notice.clone(),
+                    notice_ended: false,
                 }),
                 lines,
             })
@@ -1907,5 +1994,226 @@ mod tests {
             "and then stopped"
         );
         assert_eq!(rig.supervisor.snapshot().pid, None);
+    }
+
+    // --- Slice 2C-6B: the generation a child says it pinned.
+
+    const G1: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+    const G2: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    /// A source that names every start it commits with a new number, as the instance manager does.
+    struct Numbered(Arc<AtomicUsize>);
+
+    impl LaunchSource for Numbered {
+        fn prepare(&mut self) -> Result<Prepared, Discard> {
+            Ok(Prepared {
+                spec: spec(),
+                ticket: 0,
+            })
+        }
+        fn commit(&mut self, _ticket: u64) -> Result<LaunchId, Discard> {
+            let number = self.0.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+            Ok(LaunchId {
+                incarnation: 7,
+                number,
+            })
+        }
+    }
+
+    fn numbered(scripts: Vec<Result<Script, LaunchError>>) -> Rig {
+        rig_with(
+            scripts,
+            Box::new(Numbered(Arc::default())),
+            RestartPolicy::new(3, Duration::from_secs(60), vec![Duration::from_millis(10)]),
+        )
+    }
+
+    fn launch(number: u64) -> LaunchId {
+        LaunchId {
+            incarnation: 7,
+            number,
+        }
+    }
+
+    #[test]
+    fn a_childs_notice_is_its_own_starts_generation_and_is_never_replaced() {
+        let rig = numbered(vec![Ok(
+            Script::listening(8765).noticing(30, NoticePoll::Generation(G1.into()))
+        )]);
+        rig.supervisor.send(Command::Start);
+        let up = wait_for(&rig, "the generation", |s| {
+            matches!(s.generation, RunningGeneration::Confirmed { .. })
+        });
+        assert_eq!(up.launch, Some(launch(1)));
+        assert_eq!(
+            up.generation,
+            RunningGeneration::Confirmed {
+                launch: launch(1),
+                generation: G1.into()
+            }
+        );
+        assert_eq!(up.generation.of(up.launch), Some(G1));
+        // Taken once: the channel is given up and never looked at again.
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(rig.flags.notice_ends.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.flags.notice_polls_after_end.load(Ordering::SeqCst), 0);
+        let later = rig.supervisor.snapshot();
+        assert_eq!(later.generation, up.generation);
+        assert_eq!(later.state, ServerState::Running);
+        // A stop takes it away with the child.
+        rig.supervisor.send(Command::Stop);
+        let stopped = wait_for(&rig, "stopped", |s| s.state == ServerState::Stopped);
+        assert_eq!(stopped.generation, RunningGeneration::None);
+        assert_eq!(stopped.generation.of(Some(launch(1))), None);
+    }
+
+    #[test]
+    fn an_invalid_absent_or_late_notice_leaves_the_start_unverified_and_running() {
+        for (name, poll) in [
+            ("invalid", NoticePoll::Invalid),
+            ("absent", NoticePoll::Absent),
+            ("never", NoticePoll::Waiting),
+        ] {
+            let rig = numbered(vec![Ok(Script::listening(8765).noticing(0, poll))]);
+            rig.supervisor.send(Command::Start);
+            wait_for(&rig, "running", |s| s.state == ServerState::Running);
+            // Past the start's budget (300 ms here): given up, whatever it was.
+            wait_for(&rig, "the notice given up", |_| {
+                rig.flags.notice_ends.load(Ordering::SeqCst) == 1
+            });
+            thread::sleep(Duration::from_millis(50));
+            let shot = rig.supervisor.snapshot();
+            assert_eq!(shot.state, ServerState::Running, "{name}");
+            assert_eq!(
+                shot.generation,
+                RunningGeneration::Unverified(launch(1)),
+                "{name}"
+            );
+            assert_eq!(shot.generation.of(shot.launch), None, "{name}");
+            assert_eq!(
+                rig.flags.notice_polls_after_end.load(Ordering::SeqCst),
+                0,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_notice_that_never_comes_neither_delays_running_nor_a_stop() {
+        // Awaited for 5 s here: Running is reached while it is still awaited (not given up yet).
+        let patient = || Timings {
+            start_timeout: Duration::from_secs(5),
+            ..fast()
+        };
+        let waiting = || vec![Ok(Script::listening(8765).noticing(0, NoticePoll::Waiting))];
+        let rig = rig_timed(
+            waiting(),
+            Box::new(Numbered(Arc::default())),
+            RestartPolicy::standard(),
+            patient(),
+        );
+        rig.supervisor.send(Command::Start);
+        let up = wait_for(&rig, "running", |s| s.state == ServerState::Running);
+        assert_eq!(up.generation, RunningGeneration::Unverified(launch(1)));
+        assert_eq!(
+            rig.flags.notice_ends.load(Ordering::SeqCst),
+            0,
+            "running before the notice was given up"
+        );
+        // Stopped while the notice is still awaited: nothing waits for it.
+        rig.supervisor.send(Command::Stop);
+        let stopped = wait_for(&rig, "stopped", |s| s.state == ServerState::Stopped);
+        assert_eq!(stopped.last_exit, Some(LastExit::Graceful));
+        assert_eq!(stopped.generation, RunningGeneration::None);
+        // And a quit while it is awaited ends the supervisor well before the notice's budget.
+        let rig = rig_timed(
+            waiting(),
+            Box::new(Numbered(Arc::default())),
+            RestartPolicy::standard(),
+            patient(),
+        );
+        rig.supervisor.send(Command::Start);
+        wait_for(&rig, "running", |s| s.state == ServerState::Running);
+        let began = Instant::now();
+        assert_eq!(
+            rig.supervisor
+                .finish_by(Instant::now() + Duration::from_secs(5)),
+            Finish::Clean
+        );
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_restart_or_a_crash_never_carries_a_generation_to_the_next_start() {
+        // Restart: the second child says its own, later; until then the new start is unverified.
+        let rig = numbered(vec![
+            Ok(Script::listening(8765).noticing(0, NoticePoll::Generation(G1.into()))),
+            Ok(Script::listening(8765).noticing(250, NoticePoll::Generation(G2.into()))),
+        ]);
+        rig.supervisor.send(Command::Start);
+        wait_for(&rig, "the first generation", |s| {
+            s.generation.of(s.launch) == Some(G1)
+        });
+        rig.supervisor.send(Command::Restart);
+        let second = wait_for(&rig, "the second start", |s| s.launch == Some(launch(2)));
+        assert_eq!(second.generation, RunningGeneration::Unverified(launch(2)));
+        assert_eq!(second.generation.of(second.launch), None);
+        assert_eq!(second.generation.of(Some(launch(1))), None);
+        let confirmed = wait_for(&rig, "the second generation", |s| {
+            s.generation.of(s.launch).is_some()
+        });
+        assert_eq!(
+            confirmed.generation,
+            RunningGeneration::Confirmed {
+                launch: launch(2),
+                generation: G2.into()
+            }
+        );
+        // A crash: gone with the child, and the restart after it begins unverified again.
+        let rig = numbered(vec![
+            Ok(Script::crashing().noticing(0, NoticePoll::Generation(G1.into()))),
+            Ok(Script::listening(8765).noticing(10_000, NoticePoll::Generation(G2.into()))),
+        ]);
+        rig.supervisor.send(Command::Start);
+        wait_for(&rig, "the first generation", |s| {
+            s.generation.of(s.launch) == Some(G1)
+        });
+        let crashed = wait_for(&rig, "the crash", |s| {
+            matches!(s.state, ServerState::Error(_))
+        });
+        assert_eq!(crashed.generation, RunningGeneration::None);
+        assert_eq!(crashed.launch, None);
+        let again = wait_for(&rig, "the restart", |s| s.launch == Some(launch(2)));
+        assert_eq!(again.generation, RunningGeneration::Unverified(launch(2)));
+    }
+
+    #[test]
+    fn a_refused_start_or_a_child_withdrawn_at_the_commit_has_no_generation() {
+        let rig = numbered(vec![Ok(Script::refused(
+            "memocampus-mcp: vault refused: vault_publication_pending",
+        )
+        .noticing(0, NoticePoll::Generation(G1.into())))]);
+        rig.supervisor.send(Command::Start);
+        let end = wait_for(&rig, "the refusal", |s| {
+            matches!(s.state, ServerState::Error(_))
+        });
+        assert_eq!(end.generation, RunningGeneration::None);
+        // Withdrawn at the commit: never resumed, never looked at.
+        let rig = rig_with(
+            vec![Ok(Script::listening(8765)
+                .noticing(0, NoticePoll::Generation(G1.into()))
+                .paused())],
+            Box::new(Numbered(Arc::default())),
+            RestartPolicy::standard(),
+        );
+        rig.supervisor.send(Command::Start);
+        rig.pause.wait_entered();
+        rig.supervisor.send(Command::Stop);
+        rig.pause.release();
+        let end = wait_for(&rig, "stopped", |s| {
+            s.state == ServerState::Stopped && launches(&rig) == 1
+        });
+        assert_eq!(end.generation, RunningGeneration::None);
+        assert_eq!(resumes(&rig), 0);
     }
 }

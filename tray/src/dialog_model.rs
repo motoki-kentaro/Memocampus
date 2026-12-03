@@ -18,7 +18,11 @@
 //!   start, as its code, labelled as that;
 //! - `allow_hosts` are Host header names, never described as client addresses;
 //! - the state of a stopped or failed operations thread is said as such: the settings shown are
-//!   then the last ones read, not the file's current content.
+//!   then the last ones read, not the file's current content;
+//! - the running server's approval generation (Slice 2C-6B) is the one its own child said for the
+//!   very start whose applied settings are shown, and it is compared only with a Native Host status
+//!   that belongs to the selection now; anything less is "unverified". A match is an observation
+//!   of the last status read, never a statement that reads succeed or that a target is readable.
 
 use crate::admin::{AdminOutcome, AdminReport, AdminResult, Relation, StatusReport, TargetState};
 use crate::dialog_layout::RowKind;
@@ -394,6 +398,8 @@ pub fn unsaved_values(tab: Tab, id: &str, lang: Lang) -> Vec<String> {
             values[6] = t(lang, Key::ValueUnknown);
             values[7] = t(lang, Key::ValueUnknown);
             values[8] = t(lang, Key::ValueNone);
+            values[9] = t(lang, Key::GenerationNotRunning);
+            values[10] = t(lang, Key::GenerationNotRunning);
         }
         Tab::Connect => values[2] = id.to_owned(),
     }
@@ -499,6 +505,129 @@ pub fn admin_values(
         }),
         last,
     ]
+}
+
+/// The status report of `view` if it is the selection's now (the same instance, saved target,
+/// revision and selection epoch as `admin_values` asks), else `None`.
+fn current_report<'a>(
+    view: &'a AdminView,
+    id: &str,
+    target: &str,
+    revision: u64,
+    epoch: u64,
+) -> Option<&'a StatusReport> {
+    let current = view.instance_id.as_deref() == Some(id)
+        && view.target.as_deref() == Some(target)
+        && view.revision == Some(revision)
+        && view.selection_epoch == Some(epoch);
+    match &view.state {
+        ApprovalView::Known(report) if current => Some(report),
+        _ => None,
+    }
+}
+
+/// The comparison of the running server's approval generation with the instance's approval now
+/// (Slice 2C-6B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerationCheck {
+    /// No server process (stopped, in error, or not resumed yet).
+    NotRunning,
+    /// Not both known for the same start and the same selection: never a guess.
+    Unverified,
+    /// The current status says the instance has no approval.
+    NoApproval,
+    /// The generation the running server pinned is the instance's approval generation now.
+    Match,
+    /// Both are known and differ: the server keeps the generation it started with.
+    Mismatch,
+}
+
+/// The generation the running server said it pinned: only while it is reported running, its
+/// applied settings are confirmed for the start it reports (`AppliedSettings::Confirmed`: that
+/// start's record) and the generation was said by that very start's child.
+pub fn running_generation(instance: &InstanceSnapshot) -> Option<&str> {
+    let status = &instance.status;
+    match (&status.snapshot.state, &status.applied) {
+        (ServerState::Running, AppliedSettings::Confirmed(_)) => {
+            status.snapshot.generation.of(status.snapshot.launch)
+        }
+        _ => None,
+    }
+}
+
+/// `GenerationCheck` for the instance, against the status of `view` only if it is the selection's
+/// now (`current_report`).
+pub fn generation_check(
+    instance: &InstanceSnapshot,
+    view: &AdminView,
+    id: &str,
+    target: &str,
+    revision: u64,
+    epoch: u64,
+) -> GenerationCheck {
+    let snapshot = &instance.status.snapshot;
+    if snapshot.launch.is_none()
+        || matches!(snapshot.state, ServerState::Stopped | ServerState::Error(_))
+    {
+        return GenerationCheck::NotRunning;
+    }
+    let Some(report) = current_report(view, id, target, revision, epoch) else {
+        return GenerationCheck::Unverified;
+    };
+    if report.approval == Relation::None {
+        return GenerationCheck::NoApproval;
+    }
+    match (running_generation(instance), report.generation.as_deref()) {
+        (Some(running), Some(current)) if running == current => GenerationCheck::Match,
+        (Some(_), Some(_)) => GenerationCheck::Mismatch,
+        _ => GenerationCheck::Unverified,
+    }
+}
+
+/// The Access page's two generation rows (Slice 2C-6B): the running server's approval generation
+/// and its comparison with the selection's current status. When the running server was started
+/// for another target than the saved one, the comparison says so: the status (and its relation)
+/// is about the saved target, the running server's generation about what it was started with.
+pub fn generation_values(
+    instance: &InstanceSnapshot,
+    view: &AdminView,
+    id: &str,
+    target: &str,
+    revision: u64,
+    epoch: u64,
+    lang: Lang,
+) -> [String; 2] {
+    let check = generation_check(instance, view, id, target, revision, epoch);
+    let running = match (check, running_generation(instance)) {
+        (GenerationCheck::NotRunning, _) => t(lang, Key::GenerationNotRunning),
+        (_, Some(generation)) => generation.to_owned(),
+        (_, None) => t(lang, Key::GenerationUnverified),
+    };
+    let mut text = t(
+        lang,
+        match check {
+            GenerationCheck::NotRunning => Key::GenerationNotRunning,
+            GenerationCheck::Unverified => Key::GenerationUnverified,
+            GenerationCheck::NoApproval => Key::GenerationNoApproval,
+            GenerationCheck::Match => Key::GenerationMatch,
+            GenerationCheck::Mismatch => Key::GenerationMismatch,
+        },
+    );
+    if let (
+        GenerationCheck::Match | GenerationCheck::Mismatch | GenerationCheck::NoApproval,
+        Applied::Running(applied),
+    ) = (check, applied(instance))
+    {
+        if !same_target(&applied.vault_path, target) {
+            text.push_str("; ");
+            text.push_str(&fill(
+                lang,
+                Key::GenerationAppliedTarget,
+                &[("target", &applied.vault_path)],
+            ));
+        }
+    }
+    [running, text]
 }
 
 pub fn admin_result_text(outcome: &AdminOutcome, lang: Lang) -> String {
@@ -790,7 +919,7 @@ pub const GENERAL: [Row; 10] = [
     row(RowKind::Single, Key::FieldAttention),
 ];
 
-pub const ACCESS: [Row; 12] = [
+pub const ACCESS: [Row; 14] = [
     HEADER_DRAFT,
     row(RowKind::Actions, Key::FieldPublication),
     row(RowKind::Note(4), Key::AdminHelp),
@@ -807,6 +936,8 @@ pub const ACCESS: [Row; 12] = [
     row(RowKind::Single, Key::FieldTargetState),
     row(RowKind::Single, Key::FieldApprovalGeneration),
     row(RowKind::Single, Key::FieldLastAdmin),
+    row(RowKind::Single, Key::FieldRunningGeneration),
+    row(RowKind::Single, Key::FieldGenerationCheck),
 ];
 
 pub const CONNECT: [Row; 5] = [
@@ -1030,6 +1161,17 @@ pub fn values(tab: Tab, instance: &InstanceSnapshot, lang: Lang) -> Vec<String> 
                 VaultStatus::Refused(code) => fill(lang, Key::RefusalCode, &[("code", code)]),
                 VaultStatus::Unknown => t(lang, Key::ValueNone),
             };
+            // With no status of the selection (`admin_values` and `generation_values` put the
+            // current one in): never a comparison.
+            let [running, check] = generation_values(
+                instance,
+                &AdminView::default(),
+                &instance.status.id,
+                &saved.vault_path,
+                0,
+                0,
+                lang,
+            );
             vec![
                 hosts_text(lang, &saved.allow_hosts),
                 side(&|i| hosts_text(lang, &i.allow_hosts)),
@@ -1041,6 +1183,8 @@ pub fn values(tab: Tab, instance: &InstanceSnapshot, lang: Lang) -> Vec<String> 
                 t(lang, Key::ValueUnknown),
                 t(lang, Key::ValueUnknown),
                 t(lang, Key::ValueNone),
+                running,
+                check,
             ]
         }
         Tab::Connect => {
@@ -1097,7 +1241,7 @@ mod tests {
     use super::*;
     use crate::dialog_layout::{self, page_height};
     use crate::manager::{applied_settings, Hold, Previous};
-    use crate::state::{ErrorKind, LaunchId, Snapshot};
+    use crate::state::{ErrorKind, LaunchId, RunningGeneration, Snapshot};
 
     const A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
     const B: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
@@ -1281,6 +1425,288 @@ mod tests {
         view.attempt.as_mut().unwrap().request = later;
         let last = &admin_values(&view, A, target, 7, 3, Lang::En)[3];
         assert!(!last.contains(&t(Lang::En, Key::AdminResultNotStarted)));
+    }
+
+    // --- Slice 2C-6B: the running server's generation against the current status.
+
+    const G_OLD: &str = "a3bb189e-8bf9-4888-9912-ace4e6543002";
+
+    /// The selection's view (A, its saved target, revision 7, epoch 3) with this status.
+    fn view_with(state: ApprovalView, target: &str) -> AdminView {
+        AdminView {
+            instance_id: Some(A.into()),
+            target: Some(target.into()),
+            revision: Some(7),
+            selection_epoch: Some(3),
+            state,
+            ..AdminView::default()
+        }
+    }
+
+    fn known(approval: Relation, generation: Option<&str>) -> ApprovalView {
+        ApprovalView::Known(StatusReport {
+            approval,
+            generation: generation.map(str::to_owned),
+            mode: None,
+            target: TargetState::Present,
+        })
+    }
+
+    /// A running server of the recorded start (`LAUNCH`) whose child said `generation` (for the
+    /// start `said_for`), started with `applied`.
+    fn running_with(
+        saved: &Instance,
+        applied: &Instance,
+        said: Option<(&str, LaunchId)>,
+    ) -> InstanceSnapshot {
+        let mut shot = one(
+            status(saved.clone(), ServerState::Running, Some(8765)),
+            Some(applied.clone()),
+        );
+        shot.instances[0].status.snapshot.generation = match said {
+            Some((generation, launch)) => RunningGeneration::Confirmed {
+                launch,
+                generation: generation.into(),
+            },
+            None => RunningGeneration::Unverified(LAUNCH),
+        };
+        shot.instances.remove(0)
+    }
+
+    #[test]
+    fn the_generation_check_compares_only_a_confirmed_generation_with_the_current_status() {
+        let alpha = instance(A, "Alpha", 8765);
+        let target = alpha.vault_path.clone();
+        let check = |instance: &InstanceSnapshot, view: &AdminView| {
+            generation_check(instance, view, A, &target, 7, 3)
+        };
+        let confirmed = running_with(&alpha, &alpha, Some((B, LAUNCH)));
+        assert_eq!(running_generation(&confirmed), Some(B));
+        for relation in [
+            Relation::ThisTarget,
+            Relation::OtherTarget,
+            Relation::TargetUnverified,
+        ] {
+            assert_eq!(
+                check(&confirmed, &view_with(known(relation, Some(B)), &target)),
+                GenerationCheck::Match,
+                "{relation:?}"
+            );
+            assert_eq!(
+                check(
+                    &confirmed,
+                    &view_with(known(relation, Some(G_OLD)), &target)
+                ),
+                GenerationCheck::Mismatch,
+                "{relation:?}"
+            );
+            // A status with an approval and no generation proves nothing.
+            assert_eq!(
+                check(&confirmed, &view_with(known(relation, None), &target)),
+                GenerationCheck::Unverified,
+                "{relation:?}"
+            );
+        }
+        assert_eq!(
+            check(&confirmed, &view_with(known(Relation::None, None), &target)),
+            GenerationCheck::NoApproval
+        );
+        // No status of the selection now: unchecked, checking, failed, unknown.
+        for state in [
+            ApprovalView::Unchecked,
+            ApprovalView::Checking,
+            ApprovalView::Failed("x".into()),
+            ApprovalView::Unknown,
+        ] {
+            assert_eq!(
+                check(&confirmed, &view_with(state.clone(), &target)),
+                GenerationCheck::Unverified,
+                "{state:?}"
+            );
+        }
+        // A status of another instance, target, revision or selection epoch is never compared.
+        let good = view_with(known(Relation::ThisTarget, Some(B)), &target);
+        for (id, path, revision, epoch) in [
+            (
+                "7d444840-9dc0-41e1-9bdd-0e7f0b5b7d3a",
+                target.as_str(),
+                7,
+                3,
+            ),
+            (A, r"C:\Vaults\Other.sqlite3", 7, 3),
+            (A, target.as_str(), 8, 3),
+            (A, target.as_str(), 7, 4),
+        ] {
+            assert_eq!(
+                generation_check(&confirmed, &good, id, path, revision, epoch),
+                GenerationCheck::Unverified,
+                "{id} {path} {revision} {epoch}"
+            );
+        }
+        // The running generation unverified (no notice, an invalid one, one not yet come).
+        let unverified = running_with(&alpha, &alpha, None);
+        assert_eq!(running_generation(&unverified), None);
+        assert_eq!(check(&unverified, &good), GenerationCheck::Unverified);
+        // ... but a status that says there is no approval is said as such.
+        assert_eq!(
+            check(
+                &unverified,
+                &view_with(known(Relation::None, None), &target)
+            ),
+            GenerationCheck::NoApproval
+        );
+    }
+
+    #[test]
+    fn a_generation_of_another_start_or_of_a_server_not_known_running_is_never_compared() {
+        let alpha = instance(A, "Alpha", 8765);
+        let target = alpha.vault_path.clone();
+        let good = view_with(known(Relation::ThisTarget, Some(B)), &target);
+        // Said by an earlier start's child (a late notice, a restart): never this start's.
+        let earlier = LaunchId {
+            incarnation: 1,
+            number: 0,
+        };
+        let stale = running_with(&alpha, &alpha, Some((B, earlier)));
+        assert_eq!(running_generation(&stale), None);
+        assert_eq!(
+            generation_check(&stale, &good, A, &target, 7, 3),
+            GenerationCheck::Unverified
+        );
+        // Another incarnation's start with the same number: not this one either.
+        let other = LaunchId {
+            incarnation: 2,
+            number: 1,
+        };
+        let stale = running_with(&alpha, &alpha, Some((B, other)));
+        assert_eq!(running_generation(&stale), None);
+        // The report names a start the record is not of (applied unconfirmed): nothing compared.
+        let mut unconfirmed = running_with(&alpha, &alpha, Some((B, LAUNCH)));
+        unconfirmed.status.applied = AppliedSettings::Unconfirmed;
+        assert_eq!(running_generation(&unconfirmed), None);
+        assert_eq!(
+            generation_check(&unconfirmed, &good, A, &target, 7, 3),
+            GenerationCheck::Unverified
+        );
+        // Starting or stopping: a child exists, nothing is compared; stopped or failed: not running.
+        for (state, expected) in [
+            (ServerState::Starting, GenerationCheck::Unverified),
+            (ServerState::Stopping, GenerationCheck::Unverified),
+            (ServerState::Stopped, GenerationCheck::NotRunning),
+            (
+                ServerState::Error(ErrorKind::CrashLoop),
+                GenerationCheck::NotRunning,
+            ),
+        ] {
+            let mut shot = running_with(&alpha, &alpha, Some((B, LAUNCH)));
+            shot.status.snapshot.state = state.clone();
+            assert_eq!(running_generation(&shot), None, "{state:?}");
+            assert_eq!(
+                generation_check(&shot, &good, A, &target, 7, 3),
+                expected,
+                "{state:?}"
+            );
+        }
+        // No child at all.
+        let mut gone = running_with(&alpha, &alpha, Some((B, LAUNCH)));
+        gone.status.snapshot.launch = None;
+        gone.status.snapshot.generation = RunningGeneration::None;
+        assert_eq!(
+            generation_check(&gone, &good, A, &target, 7, 3),
+            GenerationCheck::NotRunning
+        );
+    }
+
+    #[test]
+    fn the_generation_rows_say_each_state_in_both_languages_and_name_another_applied_target() {
+        let alpha = instance(A, "Alpha", 8765);
+        let target = alpha.vault_path.clone();
+        let confirmed = running_with(&alpha, &alpha, Some((B, LAUNCH)));
+        let rows = |instance: &InstanceSnapshot, view: &AdminView, lang| {
+            generation_values(instance, view, A, &target, 7, 3, lang)
+        };
+        for lang in [Lang::Ja, Lang::En] {
+            let matched = rows(
+                &confirmed,
+                &view_with(known(Relation::ThisTarget, Some(B)), &target),
+                lang,
+            );
+            assert_eq!(matched, [B.to_owned(), t(lang, Key::GenerationMatch)]);
+            let mismatch = rows(
+                &confirmed,
+                &view_with(known(Relation::ThisTarget, Some(G_OLD)), &target),
+                lang,
+            );
+            assert_eq!(mismatch, [B.to_owned(), t(lang, Key::GenerationMismatch)]);
+            let none = rows(
+                &confirmed,
+                &view_with(known(Relation::None, None), &target),
+                lang,
+            );
+            assert_eq!(none[1], t(lang, Key::GenerationNoApproval));
+            let unverified = rows(
+                &running_with(&alpha, &alpha, None),
+                &view_with(known(Relation::ThisTarget, Some(B)), &target),
+                lang,
+            );
+            assert_eq!(
+                unverified,
+                [
+                    t(lang, Key::GenerationUnverified),
+                    t(lang, Key::GenerationUnverified)
+                ]
+            );
+            let mut stopped = confirmed.clone();
+            stopped.status.snapshot.state = ServerState::Stopped;
+            assert_eq!(
+                rows(&stopped, &AdminView::default(), lang),
+                [
+                    t(lang, Key::GenerationNotRunning),
+                    t(lang, Key::GenerationNotRunning)
+                ]
+            );
+            // The page's own values (no current status): never a comparison.
+            let access = values(Tab::Access, &confirmed, lang);
+            assert_eq!(access.len(), value_count(rows_of_access()));
+            assert_eq!(access[9], B);
+            assert_eq!(access[10], t(lang, Key::GenerationUnverified));
+        }
+        // Started for another target than the saved one: the comparison says so; the status (and
+        // its relation) is the saved target's.
+        let mut started = alpha.clone();
+        started.vault_path = r"C:\Vaults\Old.sqlite3".into();
+        let moved = running_with(&alpha, &started, Some((B, LAUNCH)));
+        for lang in [Lang::Ja, Lang::En] {
+            let shown = rows(
+                &moved,
+                &view_with(known(Relation::OtherTarget, Some(B)), &target),
+                lang,
+            );
+            assert_eq!(shown[0], B);
+            assert!(
+                shown[1].starts_with(&t(lang, Key::GenerationMatch)),
+                "{}",
+                shown[1]
+            );
+            assert!(shown[1].contains(&fill(
+                lang,
+                Key::GenerationAppliedTarget,
+                &[("target", r"C:\Vaults\Old.sqlite3")],
+            )));
+        }
+        // The same target written differently is the same target.
+        let mut same = alpha.clone();
+        same.vault_path = target.to_uppercase();
+        let shown = rows(
+            &running_with(&alpha, &same, Some((B, LAUNCH))),
+            &view_with(known(Relation::ThisTarget, Some(B)), &target),
+            Lang::En,
+        );
+        assert_eq!(shown[1], t(Lang::En, Key::GenerationMatch));
+    }
+
+    fn rows_of_access() -> &'static [Row] {
+        rows(Tab::Access)
     }
 
     /// One instance whose last committed start was given `applied` (`None`: no record), and whose

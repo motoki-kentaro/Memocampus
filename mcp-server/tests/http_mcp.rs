@@ -2312,6 +2312,36 @@ mod management {
         }
     }
 
+    /// Slice 2C-6B: a notice that cannot be given (no pipe of the server's at that value) is
+    /// logged and changes nothing else: the server starts and serves under its approval as before.
+    #[test]
+    fn a_notice_that_cannot_be_given_changes_nothing_else() {
+        let env = Env::new();
+        env.seed();
+        let (read, _, mut write) = pipe(false);
+        let server = Server::spawn(env.command(&[
+            "--transport",
+            "streamable-http",
+            "--listen",
+            "127.0.0.1:0",
+            "--management-pipe-handle",
+            &read.to_string(),
+            "--generation-notice-handle",
+            "99996",
+        ]));
+        assert_eq!(reads(server.port, &env.token()), 200);
+        let events = events_of(&env, server.child.id());
+        let failed = events
+            .iter()
+            .find(|e| e["event"] == "generation_notice_failed")
+            .unwrap();
+        assert_eq!(failed["error"], "notice_not_a_pipe");
+        assert!(!env.log().contains("99996"), "the value is not logged");
+        write.write_all(b"S").unwrap();
+        let (status, _) = server.finish();
+        assert!(status.success());
+    }
+
     #[test]
     fn a_managed_server_has_no_stop_tool_and_no_stop_endpoint() {
         let env = Env::new();
@@ -2540,6 +2570,74 @@ mod management {
         });
     }
 
+    /// Issue #105, Slice 2C-6B: the real server tells the tray's supervisor, on the pipe made for
+    /// it, the generation it pinned at its start; a re-approval afterwards (a newer generation in
+    /// the approvals) never changes what it said or holds; only a new start says the new one.
+    #[test]
+    fn the_real_server_tells_the_supervisor_the_generation_it_pinned_and_keeps_it() {
+        let env = Env::new();
+        env.seed();
+        let id = InstanceId::parse(INSTANCE).unwrap();
+        let first = mcp_publication::admit(&env.app, &id, &env.vault)
+            .unwrap()
+            .generation;
+        let port = free_port();
+        let supervisor = supervise(&env, instance_on(&env, port));
+        supervisor.send(Order::Start);
+        let up = wait_for(&supervisor, "the generation", |s| {
+            s.state == ServerState::Running && s.generation.of(s.launch).is_some()
+        });
+        assert_eq!(up.generation.of(up.launch), Some(first.as_str()));
+        let pid = up.pid.unwrap();
+        let events = events_of(&env, pid);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "generation_notice_sent"),
+            "{events:?}"
+        );
+        // Neither the generation nor the handle is logged.
+        assert!(!env.log().contains(first.as_str()));
+        // A re-approval of the same vault: the approvals now say B; the running server said A,
+        // holds A (its reads are refused as superseded) and is still reported with A.
+        let second = approve_for(&env.app, INSTANCE, &env.vault);
+        assert_ne!(second, first.as_str());
+        std::thread::sleep(Duration::from_millis(300));
+        let later = supervisor.snapshot();
+        assert_eq!(later.pid, Some(pid));
+        assert_eq!(later.generation.of(later.launch), Some(first.as_str()));
+        let reply = post_raw(port, &env.token());
+        assert!(
+            reply.contains("mcp_approval_superseded"),
+            "the running server holds A: {reply}"
+        );
+        // Only a new start reads under B, and says B.
+        supervisor.send(Order::Restart);
+        let again = wait_for(&supervisor, "the new generation", |s| {
+            s.state == ServerState::Running
+                && s.pid.is_some_and(|new| new != pid)
+                && s.generation.of(s.launch).is_some()
+        });
+        assert_eq!(again.generation.of(again.launch), Some(second.as_str()));
+        assert_eq!(reads(port, &env.token()), 200);
+        supervisor.shutdown();
+    }
+
+    /// One tool call's raw reply body.
+    fn post_raw(port: u16, token: &str) -> String {
+        raw(
+            port,
+            "POST",
+            "/mcp",
+            &[
+                ("Authorization", &format!("Bearer {token}")),
+                ("MCP-Protocol-Version", LEGACY),
+            ],
+            &call_body(1, "memocampus_get_domain_stats", &json!({"limit": 1})).to_string(),
+        )
+        .body
+    }
+
     #[test]
     fn an_unapproved_or_missing_vault_is_an_error_not_a_running_server() {
         for (state, code) in [
@@ -2560,6 +2658,10 @@ mod management {
             );
             assert_eq!(end.vault, VaultStatus::Refused(code.into()));
             assert_eq!(end.pid, None);
+            // Slice 2C-6B: a refused start says no generation.
+            assert_eq!(end.generation.of(end.launch), None);
+            assert_eq!(end.launch, None);
+            assert!(!env.log().contains("generation_notice_sent"));
         }
         // No approvals file at all: nothing is created for it.
         let env = Env::new();

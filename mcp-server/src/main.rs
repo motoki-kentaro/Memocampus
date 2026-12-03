@@ -24,6 +24,10 @@
 //! generation (every read is refused: `mcp_approval_superseded`): there is no point after which an
 //! old approval's process serves data under a new one.
 //!
+//! Slice 2C-6B: a server started by the tray with `--generation-notice-handle` tells it, once, the
+//! generation it pinned in (1), after (3) and before (4) (`notice`). Only for a display: the notice
+//! is taken from the admission, never from a new reading, and nothing here depends on it.
+//!
 //! In stdio mode stdout carries the MCP protocol only, and the only other output is one line on
 //! stderr when the server cannot start: a fixed code, never a URL, title or other content of the
 //! vault. In HTTP mode stderr also names the address and the token file (never the token) and the
@@ -33,6 +37,7 @@ mod dates;
 mod diag;
 mod http;
 mod mgmt;
+mod notice;
 mod observed;
 mod server;
 mod token;
@@ -122,6 +127,9 @@ struct Options {
     allow_hosts: Vec<http::AllowedHost>,
     /// `--management-pipe-handle`, HTTP only: the inherited read end of a supervisor's pipe.
     management: Option<usize>,
+    /// `--generation-notice-handle`, HTTP only: the inherited write end of a supervisor's notice
+    /// pipe (Slice 2C-6B).
+    notice: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +149,8 @@ enum ArgError {
     AllowHostWithoutHttp,
     Management,
     ManagementWithoutHttp,
+    Notice,
+    NoticeWithoutHttp,
 }
 
 impl ArgError {
@@ -161,6 +171,8 @@ impl ArgError {
             Self::AllowHostWithoutHttp => "allow_host_without_http",
             Self::Management => "management",
             Self::ManagementWithoutHttp => "management_without_http",
+            Self::Notice => "notice",
+            Self::NoticeWithoutHttp => "notice_without_http",
         }
     }
 
@@ -192,6 +204,13 @@ impl ArgError {
             Self::Management => "--management-pipe-handle must be one decimal handle value",
             Self::ManagementWithoutHttp => {
                 "--management-pipe-handle needs --transport streamable-http"
+            }
+            // Never echoes the value.
+            Self::Notice => {
+                "--generation-notice-handle must be one decimal handle value, not the management one"
+            }
+            Self::NoticeWithoutHttp => {
+                "--generation-notice-handle needs --transport streamable-http"
             }
         }
     }
@@ -233,6 +252,7 @@ fn label(value: OsString, max: usize) -> Option<String> {
 /// Anything else refuses the start: a setting that is not understood is never guessed at.
 fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options, ArgError> {
     let (mut vault, mut transport, mut listen, mut management) = (None, None, None, None);
+    let mut notice_handle: Option<OsString> = None;
     let (mut instance, mut title, mut description): (
         Option<OsString>,
         Option<OsString>,
@@ -261,6 +281,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options, ArgError
             Some("--transport") => &mut transport,
             Some("--listen") => &mut listen,
             Some(mgmt::FLAG) => &mut management,
+            Some(notice::FLAG) => &mut notice_handle,
             _ => return Err(ArgError::Usage),
         };
         let value = args.next().ok_or(ArgError::Usage)?;
@@ -318,6 +339,17 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options, ArgError
                 .ok_or(ArgError::Management)?,
         ),
     };
+    let notice = match notice_handle {
+        None => None,
+        Some(_) if !http => return Err(ArgError::NoticeWithoutHttp),
+        Some(value) => Some(
+            value
+                .to_str()
+                .and_then(mgmt::parse_handle)
+                .filter(|value| Some(*value) != management)
+                .ok_or(ArgError::Notice)?,
+        ),
+    };
     Ok(Options {
         instance,
         vault,
@@ -325,6 +357,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options, ArgError
         transport,
         allow_hosts,
         management,
+        notice,
     })
 }
 
@@ -365,6 +398,7 @@ fn run() -> (ExitCode, Option<&'static str>) {
         transport,
         allow_hosts,
         management,
+        notice,
     } = match options(args) {
         Ok(options) => options,
         Err(error) => {
@@ -415,9 +449,10 @@ fn run() -> (ExitCode, Option<&'static str>) {
     match transport {
         Transport::Stdio => run_stdio(handler),
         Transport::Http(listen) => {
-            // (3): the token, under the very approval the store is bound to.
-            let token = match issue_token(&app_dir, &instance, &vault, &admitted) {
-                Ok(token) => token,
+            // (3): the token, under the very approval the store is bound to, and the notice of
+            // that approval's generation (Slice 2C-6B).
+            let (token, said) = match admit_http(&app_dir, &instance, &vault, &admitted) {
+                Ok(admitted) => admitted,
                 Err(StartError::Gate(error)) => return refused("token_gate", error.code()),
                 Err(StartError::Token(error)) => {
                     let message = format!("cannot start: {}", error.code());
@@ -431,6 +466,7 @@ fn run() -> (ExitCode, Option<&'static str>) {
                 listen,
                 allow_hosts,
                 management,
+                notice: notice.map(|handle| (handle, said)),
             };
             run_http(handler, token, &app_dir, &instance, options)
         }
@@ -489,10 +525,36 @@ fn issue_token(
     issued.map_err(StartError::Token)
 }
 
+// Test seam (Slice 2C-6B): runs after the token, before the notice is made.
+#[cfg(test)]
+thread_local! {
+    static BEFORE_NOTICE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// (3), then the notice the supervisor is told (Slice 2C-6B): of the generation `admitted` names,
+/// the one the store was bound to in (1) and that (3) confirmed. Never read again from the
+/// approvals: a re-approval after the start is a newer generation this process never serves.
+fn admit_http(
+    app_dir: &Path,
+    instance: &InstanceId,
+    vault: &Path,
+    admitted: &Admitted,
+) -> Result<((token::Token, bool), Vec<u8>), StartError> {
+    let token = issue_token(app_dir, instance, vault, admitted)?;
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_NOTICE.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+    Ok((token, notice::encode(&admitted.generation)))
+}
+
 struct HttpOptions {
     listen: SocketAddr,
     allow_hosts: Vec<http::AllowedHost>,
     management: Option<usize>,
+    /// The notice handle and what to say on it.
+    notice: Option<(usize, Vec<u8>)>,
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, ExitCode> {
@@ -545,6 +607,7 @@ fn run_http(
         listen,
         allow_hosts,
         management,
+        notice,
     }: HttpOptions,
 ) -> (ExitCode, Option<&'static str>) {
     // Before anything is bound: a channel that is not what it claims to be refuses the start.
@@ -560,6 +623,18 @@ fn run_http(
     };
     if stop_from_supervisor.is_some() {
         diag::event("management_ipc_ready", true, json!({}));
+    }
+    // Slice 2C-6B: once, before the port is bound. A notice that cannot be given changes nothing
+    // here: the supervisor reports the generation unverified (never the value, never the handle).
+    if let Some((handle, said)) = notice {
+        match notice::send(handle, &said) {
+            Ok(()) => diag::event("generation_notice_sent", true, json!({})),
+            Err(error) => diag::event(
+                "generation_notice_failed",
+                false,
+                json!({"error": error.code()}),
+            ),
+        }
     }
     let token_file = instance.token_path(app_dir);
     diag::event("http_token_ready", true, json!({"created": created}));
@@ -649,6 +724,8 @@ mod tests {
         // makes up a generation (F-03), and never reads the token of earlier versions.
         let main = include_str!("main.rs");
         let main = &main[..main.find("mod tests {").unwrap()]; // not this test's own text
+        let notice = include_str!("notice.rs");
+        let notice = &notice[..notice.find("mod tests {").unwrap()];
         for (name, source) in [
             ("main.rs", main),
             ("server.rs", include_str!("server.rs")),
@@ -658,6 +735,7 @@ mod tests {
             ("observed.rs", include_str!("observed.rs")),
             ("dates.rs", include_str!("dates.rs")),
             ("mgmt.rs", include_str!("mgmt.rs")),
+            ("notice.rs", notice),
         ] {
             let code: String = source
                 .lines()
@@ -699,6 +777,7 @@ mod tests {
                 transport: Transport::Stdio,
                 allow_hosts: Vec::new(),
                 management: None,
+                notice: None,
             }
         );
         // Both transports need both: nothing is followed, nothing is made up.
@@ -1251,5 +1330,129 @@ mod tests {
             mcp_publication::admit_pinned(&app.app(), &instance(), &x, &admitted.generation),
             Err(GateError::NotApproved)
         );
+    }
+
+    // --- Slice 2C-6B: the generation notice.
+
+    /// The notice names the generation the process pinned at its start (A), even when the approval
+    /// was renewed (B) before the notice was made: never a new reading of the approvals.
+    #[test]
+    fn the_notice_names_the_pinned_generation_not_a_newer_approval() {
+        let app = App::new();
+        let x = app.vault("x.sqlite3");
+        let first = app.approval(&x);
+        app.put(std::slice::from_ref(&first));
+        let admitted = mcp_publication::admit(&app.app(), &instance(), &x).unwrap();
+        assert_eq!(admitted.generation.as_str(), first.generation);
+        let second = app.approval(&x);
+        assert_ne!(second.generation, first.generation);
+        BEFORE_NOTICE.with(|hook| {
+            let (dir, second) = (app.app(), second.clone());
+            *hook.borrow_mut() = Some(Box::new(move || {
+                // A re-approval of the same vault (a new generation B) lands after the token.
+                let hold = mcp_publication::WriteHold::acquire(&dir).unwrap();
+                fs::write(
+                    dir.join(mcp_publication::FILE_NAME),
+                    mcp_publication::encode(&[second]).unwrap(),
+                )
+                .unwrap();
+                drop(hold);
+            }));
+        });
+        let (_, said) = admit_http(&app.app(), &instance(), &x, &admitted).unwrap();
+        // B is the approval in the file now; the process still holds A, and says A.
+        let now = mcp_publication::admit(&app.app(), &instance(), &x).unwrap();
+        assert_eq!(now.generation.as_str(), second.generation);
+        let expected = format!(
+            "MCGEN/1 {}
+",
+            first.generation
+        );
+        assert_eq!(said, expected.as_bytes());
+        assert!(!String::from_utf8_lossy(&said).contains(&second.generation));
+        // And A is what the store refuses B's reads by.
+        assert_eq!(
+            mcp_publication::admit_pinned(&app.app(), &instance(), &x, &admitted.generation),
+            Err(GateError::Superseded)
+        );
+    }
+
+    /// A start refused at the token step says no notice: there is none to send.
+    #[test]
+    fn a_start_refused_before_the_token_makes_no_notice() {
+        let app = App::new();
+        let x = app.vault("x.sqlite3");
+        app.put(&[app.approval(&x)]);
+        let admitted = mcp_publication::admit(&app.app(), &instance(), &x).unwrap();
+        app.put(&[]);
+        assert!(matches!(
+            admit_http(&app.app(), &instance(), &x, &admitted),
+            Err(StartError::Gate(_))
+        ));
+    }
+
+    #[test]
+    fn the_notice_flag_is_http_only_canonical_and_not_the_management_handle() {
+        let sh = "streamable-http";
+        let ok = parse(&["--transport", sh, "--generation-notice-handle", "12"]).unwrap();
+        assert_eq!(ok.notice, Some(12));
+        assert_eq!(parse(&["--transport", sh]).unwrap().notice, None);
+        let both = parse(&[
+            "--transport",
+            sh,
+            "--management-pipe-handle",
+            "8",
+            "--generation-notice-handle",
+            "12",
+        ])
+        .unwrap();
+        assert_eq!((both.management, both.notice), (Some(8), Some(12)));
+        for (args, expected) in [
+            (
+                vec!["--generation-notice-handle", "12"],
+                ArgError::NoticeWithoutHttp,
+            ),
+            (
+                vec!["--transport", "stdio", "--generation-notice-handle", "12"],
+                ArgError::NoticeWithoutHttp,
+            ),
+            (
+                vec!["--transport", sh, "--generation-notice-handle", "0x8"],
+                ArgError::Notice,
+            ),
+            (
+                vec!["--transport", sh, "--generation-notice-handle", "0"],
+                ArgError::Notice,
+            ),
+            (
+                vec![
+                    "--transport",
+                    sh,
+                    "--management-pipe-handle",
+                    "8",
+                    "--generation-notice-handle",
+                    "8",
+                ],
+                ArgError::Notice,
+            ),
+            (
+                vec![
+                    "--transport",
+                    sh,
+                    "--generation-notice-handle",
+                    "8",
+                    "--generation-notice-handle",
+                    "9",
+                ],
+                ArgError::Usage,
+            ),
+            (
+                vec!["--transport", sh, "--generation-notice-handle"],
+                ArgError::Usage,
+            ),
+        ] {
+            assert_eq!(parse(&args).unwrap_err(), expected, "{args:?}");
+        }
+        assert!(!ArgError::Notice.message().contains("0x8"));
     }
 }

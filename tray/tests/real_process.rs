@@ -8,10 +8,11 @@
 
 use memocampus_tray::settings::{self, Instance, Settings};
 use memocampus_tray::state::{
-    ErrorKind, LastExit, RestartPolicy, ServerState, Snapshot, VaultStatus,
+    ErrorKind, LastExit, LaunchId, RestartPolicy, RunningGeneration, ServerState, Snapshot,
+    VaultStatus,
 };
 use memocampus_tray::supervisor::{
-    Command, Discard, LaunchSource, LaunchSpec, Prepared, Supervisor, Timings,
+    Command, Discard, Finish, LaunchSource, LaunchSpec, Prepared, Supervisor, Timings,
 };
 use memocampus_tray::winproc::WinLauncher;
 use std::fs;
@@ -341,7 +342,7 @@ fn a_start_withdrawn_at_the_commit_never_lets_the_real_server_run() {
                 ticket: 0,
             })
         }
-        fn commit(&mut self, _ticket: u64) -> Result<memocampus_tray::state::LaunchId, Discard> {
+        fn commit(&mut self, _ticket: u64) -> Result<LaunchId, Discard> {
             Err(Discard::Refused(ErrorKind::Held(
                 "instance_target_changed".into(),
             )))
@@ -778,5 +779,256 @@ fn the_quit_stops_hanging_servers_side_by_side_not_one_after_another() {
     }
     for (pid, _) in starts(&tray.info) {
         wait_until("the hung servers to be gone", || !alive(pid));
+    }
+}
+
+// ---- Issue #105, Slice 2C-6B: the generation notice over each child's own pipe ----
+
+/// A source that names every start it commits with a new number, as the instance manager does.
+struct Numbered(u64);
+
+impl LaunchSource for Numbered {
+    fn prepare(&mut self) -> Result<Prepared, Discard> {
+        Ok(Prepared {
+            spec: spec(),
+            ticket: 0,
+        })
+    }
+    fn commit(&mut self, _ticket: u64) -> Result<LaunchId, Discard> {
+        self.0 += 1;
+        Ok(LaunchId {
+            incarnation: 9,
+            number: self.0,
+        })
+    }
+}
+
+/// A supervisor of the stand-in in `mode` whose notice does `notice`, with numbered starts.
+fn notice_rig(mode: &str, notice: &str) -> Rig {
+    notice_rig_timed(mode, notice, timings())
+}
+
+/// As `notice_rig`, with these timings (the notice is awaited for `start_timeout`).
+fn notice_rig_timed(mode: &str, notice: &str, timings: Timings) -> Rig {
+    let dir = Temp::new(&format!("notice-{notice}"));
+    let info = dir.file("starts.txt");
+    let mut launcher = WinLauncher::new(stub());
+    launcher.extra_args = vec![
+        "--stub".into(),
+        mode.into(),
+        "--stub-notice".into(),
+        notice.into(),
+        "--stub-pid-file".into(),
+        info.clone().into(),
+    ];
+    let supervisor = Supervisor::spawn(
+        Box::new(launcher),
+        Box::new(Numbered(0)),
+        timings,
+        RestartPolicy::new(3, Duration::from_secs(60), vec![Duration::from_millis(20)]),
+        Box::new(|_| {}),
+    );
+    Rig {
+        supervisor,
+        info,
+        _dir: dir,
+    }
+}
+
+/// The generation the stand-in of `pid` says by default.
+fn generation_of(pid: u32) -> String {
+    format!("{pid:08x}-0000-4000-8000-000000000000")
+}
+
+fn launch(number: u64) -> LaunchId {
+    LaunchId {
+        incarnation: 9,
+        number,
+    }
+}
+
+/// A value `name=<n>` of a start line.
+fn field(line: &str, name: &str) -> String {
+    let at = line.find(&format!(" {name}=")).unwrap() + name.len() + 2;
+    let rest = &line[at..];
+    if rest.starts_with('[') {
+        return rest[..=rest.find(']').unwrap()].to_owned();
+    }
+    rest.split_whitespace().next().unwrap().to_owned()
+}
+
+#[test]
+fn a_childs_notice_is_confirmed_for_its_own_start_and_a_restart_never_carries_it() {
+    // The notice comes 700 ms after the child runs: awaited for 10 s here (as in the product), so
+    // a busy machine does not make the budget run out first.
+    let rig = notice_rig_timed(
+        "serve",
+        "late",
+        Timings {
+            start_timeout: Duration::from_secs(10),
+            ..timings()
+        },
+    );
+    rig.supervisor.send(Command::Start);
+    let first = wait_state(&rig, "the first generation", |s| {
+        matches!(s.generation, RunningGeneration::Confirmed { .. })
+    });
+    let pid = first.pid.unwrap();
+    assert_eq!(first.state, ServerState::Running);
+    assert_eq!(
+        first.generation,
+        RunningGeneration::Confirmed {
+            launch: launch(1),
+            generation: generation_of(pid)
+        }
+    );
+    // Restart: the new child says its own generation 700 ms after it runs. Every report about the
+    // new child until then is unverified for the new start; the old generation never shows again.
+    rig.supervisor.send(Command::Restart);
+    let mut seen_unverified = false;
+    let second = loop {
+        let shot = rig.supervisor.snapshot();
+        if let Some(new_pid) = shot.pid.filter(|p| *p != pid) {
+            match &shot.generation {
+                RunningGeneration::Unverified(of) => {
+                    assert_eq!(*of, launch(2));
+                    seen_unverified = true;
+                }
+                RunningGeneration::Confirmed {
+                    launch: of,
+                    generation,
+                } => {
+                    assert_eq!(*of, launch(2));
+                    assert_eq!(*generation, generation_of(new_pid));
+                    break shot;
+                }
+                RunningGeneration::None => panic!("a running child with no start: {shot:?}"),
+            }
+        } else if shot.pid == Some(pid) {
+            assert_eq!(
+                shot.generation.of(shot.launch),
+                Some(generation_of(pid).as_str())
+            );
+        } else {
+            assert_eq!(shot.generation, RunningGeneration::None, "{shot:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(seen_unverified, "the new start began unverified");
+    assert_eq!(second.launch, Some(launch(2)));
+    // A stop takes it away.
+    rig.supervisor.send(Command::Stop);
+    let stopped = wait_state(&rig, "stopped", |s| s.state == ServerState::Stopped);
+    assert_eq!(stopped.generation, RunningGeneration::None);
+    assert_eq!(stopped.last_exit, Some(LastExit::Graceful));
+}
+
+#[test]
+fn no_invalid_partial_excess_or_unended_notice_is_ever_confirmed_and_the_server_still_runs() {
+    let modes = [
+        "none",
+        "close",
+        "partial",
+        "partial-close",
+        "excess",
+        "twice",
+        "bad-version",
+        "bad-uuid",
+        "keep",
+    ];
+    std::thread::scope(|scope| {
+        for mode in modes {
+            scope.spawn(move || {
+                let rig = notice_rig("serve", mode);
+                rig.supervisor.send(Command::Start);
+                let up = wait_state(&rig, "running", |s| s.state == ServerState::Running);
+                // Past the start's budget (1.5 s here), the notice is given up.
+                std::thread::sleep(Duration::from_millis(2000));
+                let shot = rig.supervisor.snapshot();
+                assert_eq!(shot.state, ServerState::Running, "{mode}");
+                assert_eq!(shot.pid, up.pid, "{mode}");
+                assert_eq!(
+                    shot.generation,
+                    RunningGeneration::Unverified(launch(1)),
+                    "{mode}"
+                );
+                // Stopped with the notice never taken: gracefully, at once.
+                let began = Instant::now();
+                rig.supervisor.send(Command::Stop);
+                let stopped = wait_state(&rig, "stopped", |s| s.state == ServerState::Stopped);
+                assert_eq!(stopped.last_exit, Some(LastExit::Graceful), "{mode}");
+                assert!(began.elapsed() < Duration::from_millis(1400), "{mode}");
+                assert_eq!(stopped.generation, RunningGeneration::None, "{mode}");
+            });
+        }
+    });
+}
+
+#[test]
+fn a_stop_or_a_quit_while_the_notice_is_awaited_is_not_held_back_and_an_early_exit_leaves_none() {
+    // Stopped before the notice came (the "late" stand-in says it 700 ms after it runs).
+    let rig = notice_rig("serve", "late");
+    rig.supervisor.send(Command::Start);
+    let up = wait_state(&rig, "running", |s| s.state == ServerState::Running);
+    assert_eq!(up.generation, RunningGeneration::Unverified(launch(1)));
+    rig.supervisor.send(Command::Stop);
+    let stopped = wait_state(&rig, "stopped", |s| s.state == ServerState::Stopped);
+    assert_eq!(stopped.last_exit, Some(LastExit::Graceful));
+    assert_eq!(stopped.generation, RunningGeneration::None);
+    // A quit while it is awaited: the supervisor ends in its own bounded time.
+    let rig = notice_rig("serve", "none");
+    rig.supervisor.send(Command::Start);
+    let up = wait_state(&rig, "running", |s| s.state == ServerState::Running);
+    let pid = up.pid.unwrap();
+    let began = Instant::now();
+    assert_eq!(
+        rig.supervisor
+            .finish_by(Instant::now() + Duration::from_secs(10)),
+        Finish::Clean
+    );
+    assert!(began.elapsed() < Duration::from_millis(1400));
+    wait_until("it to be gone", || !alive(pid));
+    // Ended before saying anything: an error, and no generation.
+    let rig = notice_rig("serve", "exit");
+    rig.supervisor.send(Command::Start);
+    let end = wait_state(&rig, "the crash", |s| {
+        matches!(s.state, ServerState::Error(_))
+    });
+    assert_eq!(end.generation, RunningGeneration::None);
+    assert_eq!(end.launch, None);
+}
+
+/// Each child inherits exactly its own three pipe handles (management, stderr, notice), even when
+/// two are started at the same moment: never another child's notice end, never the tray's.
+#[test]
+fn each_child_holds_only_its_own_pipes_even_when_started_side_by_side() {
+    let rigs: Vec<Rig> = (0..3).map(|_| notice_rig("serve", "ok")).collect();
+    for rig in &rigs {
+        rig.supervisor.send(Command::Start);
+    }
+    for rig in &rigs {
+        let up = wait_state(rig, "the generation", |s| {
+            matches!(s.generation, RunningGeneration::Confirmed { .. })
+        });
+        let (_, line) = starts(&rig.info).remove(0);
+        let mut pipes: Vec<usize> = field(&line, "pipes")
+            .trim_matches(|c| c == '[' || c == ']')
+            .split(',')
+            .map(|n| n.trim().parse().unwrap())
+            .collect();
+        pipes.sort();
+        let mut own: Vec<usize> = ["notice", "management", "stderr"]
+            .iter()
+            .map(|name| field(&line, name).parse().unwrap())
+            .collect();
+        own.sort();
+        assert_eq!(pipes, own, "{line}");
+        assert_eq!(
+            up.generation.of(up.launch),
+            Some(generation_of(up.pid.unwrap()).as_str())
+        );
+    }
+    for rig in rigs {
+        rig.supervisor.shutdown();
     }
 }

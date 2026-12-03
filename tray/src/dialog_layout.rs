@@ -36,9 +36,11 @@ pub const LABEL_WIDTH: i32 = 150;
 /// The state column of the list of instances.
 pub const STATE_COLUMN: i32 = 96;
 /// Slice 2C-4: taller than Slice 2C-3's (780 x 520, 640 x 460) for the line of the draft's state
-/// above the buttons and the target's Browse button; wider for the editable values.
+/// above the buttons and the target's Browse button; wider for the editable values. Slice 2C-6B:
+/// the minimum is 40 px taller (630 before) for the Access page's two generation rows, so that page
+/// still shows every row at the minimum size at every DPI.
 pub const INITIAL_CLIENT: (i32, i32) = (820, 700);
-pub const MIN_CLIENT: (i32, i32) = (680, 630);
+pub const MIN_CLIENT: (i32, i32) = (680, 670);
 
 /// The DPI to lay out for: `raw` when a monitor could report it, else `BASE_DPI`.
 pub fn sane_dpi(raw: u32) -> u32 {
@@ -451,7 +453,7 @@ mod tests {
             assert_eq!(sane_dpi(dpi), dpi);
         }
         assert_eq!(initial_client(192), (1640, 1400));
-        assert_eq!(min_client(144), (1020, 945));
+        assert_eq!(min_client(144), (1020, 1005));
         assert_eq!(min_client(0), MIN_CLIENT);
     }
 

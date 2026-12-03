@@ -1451,6 +1451,18 @@ impl Gui {
                         shown[6] = admin[1].clone();
                         shown[7] = admin[2].clone();
                         shown[8] = admin[3].clone();
+                        // Slice 2C-6B: against the same current status only.
+                        let [running, check] = model::generation_values(
+                            listed,
+                            &snapshot.admin,
+                            &id,
+                            &listed.status.saved.vault_path,
+                            snapshot.revision,
+                            self.selection_epoch,
+                            self.lang,
+                        );
+                        shown[9] = running;
+                        shown[10] = check;
                     }
                     let action = &self.pages[at][1];
                     let confirming = self.confirm.is_some();

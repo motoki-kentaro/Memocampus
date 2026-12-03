@@ -28,6 +28,7 @@ pub mod i18n;
 pub mod instance;
 pub mod manager;
 pub mod mode;
+pub mod notice;
 pub mod quit;
 pub mod render;
 pub mod settings;
@@ -62,7 +63,7 @@ mod boundary {
             .join("\n")
     }
 
-    const SOURCES: [(&str, &str); 28] = [
+    const SOURCES: [(&str, &str); 29] = [
         ("admin.rs", include_str!("admin.rs")),
         ("adminproc.rs", include_str!("adminproc.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
@@ -79,6 +80,7 @@ mod boundary {
         ("main.rs", include_str!("main.rs")),
         ("manager.rs", include_str!("manager.rs")),
         ("mode.rs", include_str!("mode.rs")),
+        ("notice.rs", include_str!("notice.rs")),
         ("quit.rs", include_str!("quit.rs")),
         ("render.rs", include_str!("render.rs")),
         ("settings.rs", include_str!("settings.rs")),
