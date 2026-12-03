@@ -238,12 +238,58 @@ impl Tracker {
     pub fn lost_a_child(&self) -> bool {
         self.lost.load(Ordering::SeqCst)
     }
+
+    pub(crate) fn child_exit_confirmed(&self) -> bool {
+        !self.owns.load(Ordering::SeqCst) && !self.lost_a_child()
+    }
 }
 
 /// A command with the stop count it was sent under.
 struct Message {
     command: Command,
     stamp: u64,
+    stopped: Option<Sender<bool>>,
+}
+
+fn send_command(
+    commands: &Sender<Message>,
+    intent: &Intent,
+    command: Command,
+    stopped: Option<Sender<bool>>,
+) {
+    let mut intent = lock_intent(intent);
+    let stamp = match command {
+        Command::Start | Command::Restart => intent.stops,
+        Command::Stop | Command::Halt => {
+            intent.stops += 1;
+            intent.stops
+        }
+        Command::Quit => {
+            intent.quit = true;
+            intent.stops += 1;
+            intent.stops
+        }
+    };
+    let _ = commands.send(Message {
+        command,
+        stamp,
+        stopped,
+    });
+}
+
+/// A stop addressed to one supervisor incarnation. Its reply follows that supervisor's stop
+/// and any in-flight launch, and reflects process-handle ownership rather than the snapshot.
+pub(crate) struct StopReceipt {
+    commands: Sender<Message>,
+    intent: Arc<Intent>,
+}
+
+impl StopReceipt {
+    pub(crate) fn request(self) -> Receiver<bool> {
+        let (stopped, done) = mpsc::channel();
+        send_command(&self.commands, &self.intent, Command::Stop, Some(stopped));
+        done
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -354,21 +400,14 @@ impl Supervisor {
     /// Queues a command. A stop (Stop, Halt, Quit) takes effect on every start asked before it at
     /// once, even while those are still queued or already being carried out (see `Intent`).
     pub fn send(&self, command: Command) {
-        let mut intent = lock_intent(&self.intent);
-        let stamp = match command {
-            Command::Start | Command::Restart => intent.stops,
-            Command::Stop | Command::Halt => {
-                intent.stops += 1;
-                intent.stops
-            }
-            Command::Quit => {
-                intent.quit = true;
-                intent.stops += 1;
-                intent.stops
-            }
-        };
-        // Queued under the lock: the stamps in the queue are in the order of the queue.
-        let _ = self.commands.send(Message { command, stamp });
+        send_command(&self.commands, &self.intent, command, None);
+    }
+
+    pub(crate) fn stop_receipt(&self) -> StopReceipt {
+        StopReceipt {
+            commands: self.commands.clone(),
+            intent: Arc::clone(&self.intent),
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -502,7 +541,11 @@ impl Core {
     /// dropped or reordered. A start (Start, Restart) that is older than a stop sent after it, or
     /// that comes after the quit, is not carried out: the stop or the quit is the newer intent.
     fn handle(&mut self, message: Message) {
-        let Message { command, stamp } = message;
+        let Message {
+            command,
+            stamp,
+            stopped,
+        } = message;
         match command {
             Command::Start => {
                 if self.outdated(stamp) || self.live.is_some() {
@@ -520,6 +563,9 @@ impl Core {
                 } else if matches!(self.snap.state, ServerState::Error(_)) {
                     // The user acknowledged the error (a pending restart is cancelled with it).
                     self.set_state(ServerState::Stopped);
+                }
+                if let Some(reply) = stopped {
+                    let _ = reply.send(self.tracker.child_exit_confirmed());
                 }
             }
             Command::Halt => {

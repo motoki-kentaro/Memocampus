@@ -101,13 +101,14 @@
 //! through a shell.
 
 use crate::admin::{
-    AdminOp, AdminOutcome, AdminReport, AdminResult, AdminTracker, CancelToken,
+    AdminOp, AdminOutcome, AdminReport, AdminRequest, AdminResult, AdminTracker, CancelToken,
     ControllerEnd as AdminControllerEnd, Delivery, NotStarted, Unknown,
 };
 use crate::adminproc::{exe_beside, ProcessAdmin};
 use crate::autostart::WinRegistry;
-use crate::controller::SaveRequest;
-use crate::controller::{Controller, ControllerState, Opener};
+use crate::controller::{
+    Controller, ControllerState, DeleteOutcome, DeleteReport, DeleteRequest, Opener, SaveRequest,
+};
 use crate::dialog::{
     self, AdminAction, AdminSelection, EVENT_ADMIN, EVENT_CLOSE, EVENT_CREATED,
     EVENT_CREATE_FAILED, EVENT_DESTROYED, EVENT_SAVE, EVENT_SELECTION, WM_DIALOG_EVENT,
@@ -117,7 +118,7 @@ use crate::dialog_model::{
 };
 use crate::fault::{self, Fault};
 use crate::i18n::{t, Key, Lang};
-use crate::manager::{finish_all, Incarnation, InstanceManager, Spawner, Status};
+use crate::manager::{finish_all, Incarnation, InstanceManager, Spawner, Status, SUPERVISORS_WAIT};
 use crate::quit::{
     await_quit, close_operations, ended_receiver, serve, ControllerEnd, ControllerExit, Op,
     QuitReport, ReportReceipt,
@@ -265,7 +266,6 @@ const SESSION_END_WAIT: Duration = Duration::from_millis(2500);
 /// How long a normal quit waits for all supervisors together: longer than one supervisor's own
 /// bound (a graceful stop, then at most the forced end: 8 s + 3 s), and the same whatever the number
 /// of instances, since they stop side by side.
-const SUPERVISORS_WAIT: Duration = Duration::from_secs(15);
 /// The exit code of a quit that did not finish cleanly (a supervisor or the operations thread did
 /// not end normally), in the tray and in the headless host alike. 0 stays "everything ended in
 /// order".
@@ -414,6 +414,7 @@ pub enum Scenario {
     /// The Access tab's guards (review round 2): an unfit confirmation, page turns while locked, a
     /// late event of an older generation, an instance that left the saved settings.
     GuiAdminGuards,
+    GuiDelete,
     /// A grant changes the isolated marker, then the stand-in host loses its answer.
     GuiAdminUnknown,
     /// The operations thread ends in order while the dialog is shown (review round 1, S2C3-04).
@@ -455,6 +456,7 @@ impl Scenario {
             "gui-admin-save-conflict" => Some(Self::GuiAdminSaveConflict),
             "gui-admin-confirm-end" => Some(Self::GuiAdminConfirmEnd),
             "gui-admin-guards" => Some(Self::GuiAdminGuards),
+            "gui-delete" => Some(Self::GuiDelete),
             "gui-admin-unknown" => Some(Self::GuiAdminUnknown),
             "controller-end" => Some(Self::ControllerEnd),
             "controller-panic" => Some(Self::ControllerPanic),
@@ -704,6 +706,9 @@ struct Ui {
     admin_recheck: bool,
     admin_last: HashMap<String, AdminSlot>,
     admin_dispatch_ack: u64,
+    delete_flight: Option<AdminRequest>,
+    delete_last: Option<DeleteReport>,
+    deleted_ids: HashSet<String>,
     /// The session's end was handled (once only, R2-F3).
     session_ended: bool,
     quit_report: Option<QuitReport>,
@@ -1314,10 +1319,14 @@ impl Ui {
         let applied = step.apply && !self.quitting;
         let report = state.save.clone();
         let admin_report = state.admin.clone();
+        let delete_report = state.deletion.clone();
         *self.probes.controller.lock().expect("controller") = Some(state.clone());
         self.controller = Some(state);
         if let Some(report) = report {
             self.settle_save(&report, applied);
+        }
+        if let Some(report) = delete_report {
+            self.settle_delete(report);
         }
         if let Some(report) = admin_report.as_ref() {
             self.settle_admin(report);
@@ -1437,6 +1446,15 @@ impl Ui {
         // was disconnected, so it is let go. The quit is handed `controller_ended` as it is; were
         // the receiver kept, a reading after the quit took that would log an end "lost".
         self.controller_done = None;
+        if let Some(request) = self.delete_flight.clone() {
+            if !self.quitting {
+                self.manager.load_failed(crate::controller::SAVE_UNKNOWN);
+            }
+            self.delete_last = Some(DeleteReport {
+                request,
+                outcome: DeleteOutcome::Unknown,
+            });
+        }
         if let Some(ended) = self.admin_tracker.controller_ended() {
             let saved_target = self
                 .admin_flight
@@ -1813,9 +1831,19 @@ impl Ui {
             AdminAction::Status => AdminOp::Status,
             AdminAction::Approve => AdminOp::Approve,
             AdminAction::Withdraw => AdminOp::Withdraw,
+            AdminAction::Delete => AdminOp::Forget,
         };
         if op == AdminOp::Approve && !dialog::admin_grant_target_matches(generation, &ask) {
             self.log("admin_not_sent reason=draft_target_changed");
+            self.refresh();
+            return;
+        }
+        if op == AdminOp::Forget
+            && (self.delete_flight.is_some()
+                || self.manager.deletions_unavailable()
+                || !dialog::delete_target_matches(generation, &ask))
+        {
+            self.log("delete_not_sent reason=stale_or_busy");
             self.refresh();
             return;
         }
@@ -1871,12 +1899,32 @@ impl Ui {
             }
             return;
         }
-        let sent = self.ops.as_ref().is_some_and(|ops| {
-            ops.send(Op::Admin(request.clone(), selection.revision))
-                .is_ok()
-        });
+        let operation = if op == AdminOp::Forget {
+            let Some(target) = self.manager.deletion_target(&selection.instance_id) else {
+                self.admin_tracker.reject_unsent(&request);
+                self.log("delete_not_sent reason=target_unavailable");
+                return;
+            };
+            Op::Delete(DeleteRequest {
+                forget: request.clone(),
+                revision: selection.revision,
+                saved_target: selection.saved_target.clone(),
+                target,
+                cancel: self.admin_cancel.clone(),
+            })
+        } else {
+            Op::Admin(request.clone(), selection.revision)
+        };
+        let sent = self
+            .ops
+            .as_ref()
+            .is_some_and(|ops| ops.send(operation).is_ok());
         if sent {
             self.admin_tracker.mark_sent(&request);
+            if op == AdminOp::Forget {
+                self.delete_flight = Some(request.clone());
+                self.delete_last = None;
+            }
             if op.changes_state() && fault::enabled() {
                 *self
                     .probes
@@ -1911,6 +1959,21 @@ impl Ui {
             }
             self.log("admin_not_sent reason=controller_queue_closed");
         }
+    }
+
+    fn settle_delete(&mut self, report: DeleteReport) {
+        if self.delete_flight.as_ref() != Some(&report.request) {
+            return;
+        }
+        self.delete_flight = None;
+        if report.outcome.settings_removed() {
+            self.deleted_ids.insert(report.request.instance_id.clone());
+        }
+        self.log(&format!(
+            "delete_done id={} instance={} outcome={:?}",
+            report.request.id, report.request.instance_id, report.outcome,
+        ));
+        self.delete_last = Some(report);
     }
 
     fn settle_admin(&mut self, report: &AdminReport) {
@@ -2280,6 +2343,7 @@ impl Ui {
     /// the menu is drawn from in the same refresh, review round 1), the settings file's state, and
     /// whether the operations thread still reads it. No secret is in it (`dialog_model`).
     fn dialog_snapshot(&self, statuses: Vec<Status>, generation: u64) -> DialogSnapshot {
+        let statuses = self.visible_statuses(statuses);
         let mut snapshot = dialog_model::snapshot(
             statuses,
             self.settings_note(),
@@ -2288,6 +2352,13 @@ impl Ui {
         );
         snapshot.edit = self.edit_source(generation);
         snapshot.revision = self.controller.as_ref().map_or(0, |state| state.revision);
+        snapshot.deletions_available = !self.manager.deletions_unavailable();
+        snapshot.deleting = self.delete_flight.is_some() && self.controller_ended.is_none();
+        snapshot.deletion = self
+            .delete_last
+            .as_ref()
+            .filter(|report| report.request.origin == generation)
+            .cloned();
         let shown = self
             .admin_selection
             .as_ref()
@@ -2317,6 +2388,14 @@ impl Ui {
             dispatch_ack: self.admin_dispatch_ack,
         };
         snapshot
+    }
+
+    fn visible_statuses(&self, mut statuses: Vec<Status>) -> Vec<Status> {
+        statuses.retain(|status| {
+            status.hold != Some(crate::manager::Hold::Removed)
+                || !self.deleted_ids.contains(&status.id)
+        });
+        statuses
     }
 
     /// What the dialog of `generation` may edit and save (Slice 2C-4): the operations thread's
@@ -2462,7 +2541,7 @@ impl Ui {
         self.store_dialog_probe();
         // One reading of the instances (one critical section of the manager's board) for the
         // menu, the probes and the settings dialog alike (review round 1, S2C3-03).
-        let statuses = self.manager.statuses();
+        let statuses = self.visible_statuses(self.manager.statuses());
         let view = view(&self.inputs(statuses.clone()), self.lang);
         *self.probes.statuses.lock().expect("statuses") = statuses.clone();
         self.rebuild_if_needed(&view);
@@ -3849,6 +3928,9 @@ pub fn run(config: UiConfig) -> i32 {
         admin_recheck: false,
         admin_last: HashMap::new(),
         admin_dispatch_ack: 0,
+        delete_flight: None,
+        delete_last: None,
+        deleted_ids: HashSet::new(),
         session_ended: false,
         quit_report: None,
         picker_deadline: None,
@@ -3905,6 +3987,7 @@ pub fn run(config: UiConfig) -> i32 {
                 gui_selftest::run_admin_confirm_end(wake, log, app_dir, probes)
             }
             Scenario::GuiAdminGuards => gui_selftest::run_admin_guards(wake, log, app_dir, probes),
+            Scenario::GuiDelete => gui_selftest::run_delete(wake, log, app_dir, probes),
             Scenario::GuiAdminUnknown => {
                 gui_selftest::run_admin(wake, log, app_dir, probes, false, true)
             }

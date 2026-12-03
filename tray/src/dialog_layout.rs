@@ -274,14 +274,14 @@ pub fn page(display: Rect, dpi: u32, line_px: i32, rows: &[RowKind]) -> Vec<RowR
         let beside = Rect::new(inner_x, y + (edit_h - line) / 2, label_w, line);
         let (label, values, button, height) = match *kind {
             RowKind::Actions => {
-                let part = ((inner_w - 2 * gap) / 3).max(0);
+                let part = ((inner_w - 3 * gap) / 4).max(0);
                 (
                     Rect::new(inner_x, y, part, button_h),
                     [
                         Some(Rect::new(inner_x + part + gap, y, part, button_h)),
                         Some(Rect::new(inner_x + 2 * (part + gap), y, part, button_h)),
                     ],
-                    None,
+                    Some(Rect::new(inner_x + 3 * (part + gap), y, part, button_h)),
                     button_h,
                 )
             }

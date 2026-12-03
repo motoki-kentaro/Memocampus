@@ -181,6 +181,7 @@ fn tray(mode: &str, registry: &Isolated, extra: &[&str], app: Option<&Path>) -> 
                 | "gui-admin-save-conflict"
                 | "gui-admin-confirm-end"
                 | "gui-admin-guards"
+                | "gui-delete"
                 | "controller-end"
                 | "controller-panic"
                 | "edit"
@@ -1194,6 +1195,46 @@ fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
     assert_eq!(fs::read(settings::path(&app)).unwrap(), original);
     assert!(!app.join(format!("stub-approved-{A}")).exists());
     assert!(!app.join(format!("stub-approved-{B}")).exists());
+
+    // Use the existing isolated Access-tab process test for deletion as well.
+    drop(run);
+    let mut deletion = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "gui-delete"],
+        Some(&app),
+    );
+    require_icon(&deletion);
+    let status = exit_within(&mut deletion, 90);
+    let log = deletion.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    for name in [
+        "delete_unsaved_instance_rejected",
+        "delete_dirty_draft_rejected_for_saved_instance",
+        "delete_unfit_confirmation_refuses_direct_command",
+        "delete_external_edit_refuses_stale_confirmation",
+        "delete_failed_save_keeps_intent_and_exposes_retry",
+        "delete_retry_converges_and_selects_the_remaining_instance",
+        "delete_unknown_save_keeps_orphan_and_never_shows_success",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={name} ok")),
+            "{name}: {log}"
+        );
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    assert!(settings::load(&app).unwrap().instances.is_empty());
+    let disk = fs::read_to_string(app.join("tray-deletions.json")).unwrap();
+    assert!(!disk.contains(A) && disk.contains(B), "{disk}");
+    let admin = fs::read_to_string(deletion._dir.0.join("admin.jsonl")).unwrap();
+    let forget_count = |id| {
+        admin
+            .lines()
+            .filter(|line| line.contains(id) && line.contains("\"op\":\"forget\""))
+            .count()
+    };
+    assert_eq!(forget_count(A), 2, "{admin}");
+    assert_eq!(forget_count(B), 1, "{admin}");
 }
 
 /// Review round 2 (R2-01, R2-04, R2-05, R2-06, and the Access actions while a save's result is not

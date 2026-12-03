@@ -76,16 +76,20 @@
 //! nothing applied. The commit boundary and the lock order are unchanged: the id is issued inside
 //! the commit's existing critical section.
 
+use crate::admin::CancelToken;
 use crate::deletions::{self, Pending, RecordOutcome, Update};
 use crate::settings::{is_instance_id, same_target, Instance, SaveOutcome, Settings};
 use crate::state::{DeletionBlock, ErrorKind, LaunchId, ServerState, Snapshot};
 use crate::supervisor::{
-    Command, Discard, Finish, LaunchSource, LaunchSpec, Prepared, SpecSource, Supervisor, Tracker,
+    Command, Discard, Finish, LaunchSource, LaunchSpec, Prepared, SpecSource, StopReceipt,
+    Supervisor, Timings, Tracker,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+pub const SUPERVISORS_WAIT: Duration = Duration::from_secs(15);
 
 /// Which supervisor of an instance a report comes from.
 pub type Incarnation = u64;
@@ -174,6 +178,8 @@ struct Board {
     deletions: Pending,
     /// In flight, or a failed add still blocked for this Tray run.
     recording: Pending,
+    /// Completed deletions still block same-session ID reuse.
+    deleted: Pending,
     slots: HashMap<Incarnation, Slot>,
 }
 
@@ -181,7 +187,10 @@ impl Board {
     fn deletion_block(&self, id: &str) -> Option<DeletionBlock> {
         if self.deletions_unavailable {
             Some(DeletionBlock::Unavailable)
-        } else if self.deletions.contains(id) || self.recording.contains(id) {
+        } else if self.deletions.contains(id)
+            || self.recording.contains(id)
+            || self.deleted.contains(id)
+        {
             Some(DeletionBlock::Pending)
         } else {
             None
@@ -280,6 +289,113 @@ impl DeletionGate {
             RecordOutcome::Recorded if board.quitting => RecordOutcome::Quitting,
             RecordOutcome::Recorded if board.deletions_unavailable => RecordOutcome::Unavailable,
             outcome => outcome,
+        }
+    }
+
+    /// Only the serialized Controller calls this after the confirmed settings save.
+    pub(crate) fn clear_completed(&self, id: &str) -> RecordOutcome {
+        let required = {
+            let board = lock(&self.board);
+            if board.quitting {
+                return RecordOutcome::Quitting;
+            }
+            if board.deletions_unavailable || !board.deletions.contains(id) {
+                return RecordOutcome::Unavailable;
+            }
+            board.deletions.clone()
+        };
+        let update = deletions::clear(&self.app_dir, id, &required);
+        let mut board = lock(&self.board);
+        if let Some(observed) = update.observed {
+            board.deletions.extend(observed);
+        }
+        match update.outcome {
+            RecordOutcome::Recorded => {
+                board.deleted.insert(id.to_owned());
+                board.deletions.remove(id);
+            }
+            RecordOutcome::Unknown | RecordOutcome::Unavailable => {
+                board.deletions_unavailable = true;
+            }
+            _ => {}
+        }
+        update.outcome
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletionStopError {
+    Unconfirmed,
+    TimedOut,
+    Cancelled,
+}
+
+/// The exact saved instance and its process owners when the UI accepted confirmation.
+pub(crate) struct DeletionTarget {
+    pub gate: DeletionGate,
+    id: String,
+    incarnation: Incarnation,
+    stop: Option<StopReceipt>,
+    predecessors: Vec<Arc<Tracker>>,
+}
+
+impl DeletionTarget {
+    pub(crate) fn matches(&self, id: &str, saved_target: &str) -> bool {
+        let board = lock(&self.gate.board);
+        id == self.id
+            && !board.quitting
+            && board.unusable.is_none()
+            && board.slots.get(&self.incarnation).is_some_and(|slot| {
+                !slot.retired && slot.instance.id == id && slot.instance.vault_path == saved_target
+            })
+    }
+
+    pub(crate) fn stop_and_confirm(
+        &mut self,
+        cancel: &CancelToken,
+    ) -> Result<(), DeletionStopError> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let deadline = Instant::now() + SUPERVISORS_WAIT;
+        let poll = Timings::standard().poll;
+        if cancel.is_cancelled() {
+            return Err(DeletionStopError::Cancelled);
+        }
+        let reply = self
+            .stop
+            .take()
+            .ok_or(DeletionStopError::Unconfirmed)?
+            .request();
+        let mut current_stopped = false;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(DeletionStopError::Cancelled);
+            }
+            if self
+                .predecessors
+                .iter()
+                .any(|tracker| tracker.lost_a_child())
+            {
+                return Err(DeletionStopError::Unconfirmed);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(DeletionStopError::TimedOut);
+            }
+            let wait = poll.min(remaining);
+            if current_stopped {
+                if self.predecessors.iter().all(|tracker| tracker.settled()) {
+                    return Ok(());
+                }
+                std::thread::sleep(wait);
+            } else {
+                match reply.recv_timeout(wait) {
+                    Ok(true) => current_stopped = true,
+                    Ok(false) | Err(RecvTimeoutError::Disconnected) => {
+                        return Err(DeletionStopError::Unconfirmed);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
         }
     }
 }
@@ -538,6 +654,20 @@ impl InstanceManager {
 
     pub fn deletions_unavailable(&self) -> bool {
         lock(&self.board).deletions_unavailable
+    }
+
+    pub(crate) fn deletion_target(&self, id: &str) -> Option<DeletionTarget> {
+        let entry = self.entry(id)?;
+        if self.quitting || entry.removed || self.deletions_unavailable() {
+            return None;
+        }
+        Some(DeletionTarget {
+            gate: self.deletion_gate(),
+            id: id.into(),
+            incarnation: entry.incarnation,
+            stop: Some(entry.supervisor.as_ref()?.stop_receipt()),
+            predecessors: self.predecessors(id),
+        })
     }
 
     /// The only way the manager changes the board: one critical section, nothing waited for in it.

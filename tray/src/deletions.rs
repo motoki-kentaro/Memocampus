@@ -155,14 +155,9 @@ pub(crate) fn add(app_dir: &Path, id: &str, required: &Pending) -> Update {
     })
 }
 
-/// For 2C-6D after the server has stopped, the host has confirmed forget and settings removal
-/// has succeeded. This only updates disk; it does not release the live Board's gate.
-#[allow(dead_code)]
-pub(crate) fn clear(app_dir: &Path, id: &str) -> RecordOutcome {
-    update(app_dir, id, &Pending::new(), |pending, id| {
-        pending.remove(id)
-    })
-    .outcome
+/// After exit, forget and settings removal are confirmed. Preserve every other required intent.
+pub(crate) fn clear(app_dir: &Path, id: &str, required: &Pending) -> Update {
+    update(app_dir, id, required, |pending, id| pending.remove(id))
 }
 
 fn update(

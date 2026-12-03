@@ -16,7 +16,7 @@ use crate::admin::{AdminOutcome, AdminReport, AdminResult, ApprovalEffect, Vault
 use crate::dialog::{self, ids};
 use crate::dialog_layout::{self as layout};
 use crate::fault::{self, Fault};
-use crate::i18n::{t, Key, Lang};
+use crate::i18n::{fill, t, Key, Lang};
 use crate::manager::Hold;
 use crate::settings;
 use crate::state::ServerState;
@@ -1615,6 +1615,209 @@ pub(super) fn run_admin_guards(
         "admin_guards_unusable_direct_commands_refused",
         requests("", "") == all_before && note() == help,
     );
+    wake.send(Msg::Quit);
+    ok
+}
+
+pub(super) fn run_delete(
+    wake: Wake,
+    log: Option<PathBuf>,
+    app_dir: PathBuf,
+    probes: Arc<Probes>,
+) -> bool {
+    use crate::controller::DeleteOutcome;
+    use crate::settings::SaveOutcome;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_HOME};
+
+    let mut step = stepper(log);
+    let lang = Lang::detect();
+    let settings = || settings::load(&app_dir).unwrap();
+    let before = settings();
+    let [a, b] = before.instances.as_slice() else {
+        wake.send(Msg::Quit);
+        return step("delete_fixture", false);
+    };
+    let outcomes = || {
+        probes
+            .controller
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|state| state.deletion.clone())
+    };
+    let command = |id| {
+        let window = dialog::current();
+        if window.is_null() {
+            return false;
+        }
+        // SAFETY: this is our own dialog. Wait for the handler before changing a fit fault
+        // or asserting that a forged command was refused.
+        unsafe { SendMessageW(window, WM_COMMAND, id, 0) };
+        true
+    };
+    let delete = || command(ids::page(1, 1, 4) as usize);
+    let execute = || command(ids::page(1, 1, 0) as usize);
+    let delete_button = || dialog::control(ids::page(1, 1, 4));
+    let note = || text_of(dialog::control(ids::page(1, 2, 0)));
+    let notice = || text_of(dialog::control(ids::NOTICE));
+    let intent = || {
+        crate::deletions::read(&app_dir)
+            .unwrap()
+            .unwrap_or_default()
+    };
+    let list = || dialog::control(ids::LIST);
+    let wait_delete = || wait_until(&|| enabled(delete_button()), 10);
+    let access = || {
+        post(dialog::control(ids::TAB), WM_KEYDOWN, VK_RIGHT, 0)
+            && wait_until(&|| page_of(dialog::control(ids::TAB)) == 1, 5)
+    };
+    let wait_running =
+        wait_until(
+            &|| {
+                probes.statuses.lock().unwrap().iter().any(|status| {
+                    status.id == a.id && status.snapshot.state == ServerState::Running
+                })
+            },
+            10,
+        );
+    wake.send(Msg::Act(Action::OpenSettingsDialog));
+    let opened = wait_until(
+        &|| {
+            probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_OPEN
+                && !dialog::current().is_null()
+        },
+        10,
+    ) && access()
+        && wait_delete();
+    if !step(
+        "delete_running_fixture_and_access_tab",
+        wait_running && opened,
+    ) {
+        wake.send(Msg::Quit);
+        return false;
+    }
+    let mut ok = true;
+    let help = t(lang, Key::AdminHelp);
+    let wait_help = || wait_until(&|| note() == help, 5);
+    ok &= step(
+        "delete_unsaved_instance_rejected",
+        command(ids::ADD as usize)
+            && wait_until(
+                &|| list_count(list()) == 3 && selected(list()) == Some(2),
+                5,
+            )
+            && access()
+            && !enabled(delete_button())
+            && delete()
+            && wait_help(),
+    );
+    ok &= step(
+        "delete_dirty_draft_rejected_for_saved_instance",
+        post(list(), WM_KEYDOWN, VK_HOME as usize, 0)
+            && wait_until(&|| selected(list()) == Some(0), 5)
+            && !enabled(delete_button())
+            && delete()
+            && wait_help()
+            && post(list(), WM_KEYDOWN, VK_END as usize, 0)
+            && wait_until(&|| selected(list()) == Some(2), 5)
+            && command(ids::DISCARD as usize)
+            && wait_until(&|| list_count(list()) == 2, 5)
+            && post(list(), WM_KEYDOWN, VK_HOME as usize, 0)
+            && wait_until(&|| selected(list()) == Some(0), 5)
+            && wait_delete(),
+    );
+
+    dialog::reserve_confirm_room(100_000);
+    ok &= step(
+        "delete_unfit_confirmation_refuses_direct_command",
+        delete()
+            && wait_until(
+                &|| {
+                    note().contains(&a.id)
+                        && note().contains(&a.name)
+                        && note().contains(&a.vault_path)
+                },
+                5,
+            )
+            && execute()
+            && wait_until(&|| notice() == t(lang, Key::AdminConfirmResize), 5)
+            && intent().is_empty()
+            && outcomes().is_none(),
+    );
+    dialog::reserve_confirm_room(0);
+    let ready = || wait_until(&|| enabled(dialog::control(ids::page(1, 1, 0))), 5);
+    let confirm = |id: &str| delete() && wait_until(&|| note().contains(id), 5) && ready();
+    let fitted = resize(1300, 870) && ready();
+    if !step("delete_confirmation_fits", fitted) {
+        wake.send(Msg::Quit);
+        return false;
+    }
+
+    // An external change after confirmation reaches the Controller's fresh basis check.
+    let mut external = before.clone();
+    external.instances[1].name = "Externally edited".into();
+    let outcome_is = |want| {
+        wait_until(
+            &|| outcomes().is_some_and(|report| report.outcome == want),
+            10,
+        )
+    };
+    ok &= step(
+        "delete_external_edit_refuses_stale_confirmation",
+        settings::save(&app_dir, &external).is_ok()
+            && execute()
+            && outcome_is(DeleteOutcome::SettingsChanged)
+            && intent().is_empty(),
+    );
+    let restored = settings::save(&app_dir, &before).is_ok();
+
+    // The first actual run reaches forget but cannot save. A new confirmation explicitly retries.
+    fault::arm(Fault::SettingsReplaceFail, 1);
+    ok &= step(
+        "delete_failed_save_keeps_intent_and_exposes_retry",
+        restored
+            && wait_delete()
+            && confirm(&a.id)
+            && execute()
+            && outcome_is(DeleteOutcome::Save(SaveOutcome::Failed))
+            && settings() == before
+            && intent().contains(&a.id)
+            && wait_until(&|| text_of(delete_button()) == t(lang, Key::DeleteRetry), 5),
+    );
+    ok &= step(
+        "delete_retry_converges_and_selects_the_remaining_instance",
+        wait_delete()
+            && confirm(&a.id)
+            && execute()
+            && execute()
+            && outcome_is(DeleteOutcome::Done)
+            && wait_until(
+                &|| list_count(list()) == 1 && cell(list(), 0, 0) == b.name,
+                5,
+            )
+            && intent().is_empty()
+            && settings().instances == vec![b.clone()]
+            && wait_until(
+                &|| notice() == fill(lang, Key::DeleteDone, &[("id", &a.id)]),
+                5,
+            ),
+    );
+
+    fault::arm(Fault::SaveUnknown, 1);
+    ok &= step(
+        "delete_unknown_save_keeps_orphan_and_never_shows_success",
+        wait_delete()
+            && confirm(&b.id)
+            && execute()
+            && outcome_is(DeleteOutcome::Save(SaveOutcome::Unknown))
+            && settings().instances.is_empty()
+            && intent().contains(&b.id)
+            && wait_until(
+                &|| notice() == fill(lang, Key::DeleteUnknown, &[("id", &b.id)]),
+                5,
+            ),
+    );
+    // No additional stage or retry on quit.
     wake.send(Msg::Quit);
     ok
 }

@@ -21,9 +21,14 @@
 //! its report (`ControllerState::admin`) changes neither the settings, nor their revision, nor any
 //! server: what to do about it is the UI's (a later slice).
 
-use crate::admin::{AdminOutcome, AdminReport, AdminRequest, AdminRunner, NotStarted};
+use crate::admin::{
+    AdminOp, AdminOutcome, AdminReport, AdminRequest, AdminResult, AdminRunner, CancelToken,
+    NotStarted,
+};
 use crate::autostart::{self, Autostart, RunRegistry};
+use crate::deletions::RecordOutcome;
 use crate::fault::{self, Fault};
+use crate::manager::{DeletionStopError, DeletionTarget};
 use crate::settings::{self, Disk, SaveOutcome, Settings};
 use crate::view::Action;
 use std::io;
@@ -48,6 +53,40 @@ pub const SAVE_UNKNOWN: &str = "settings_save_unknown";
 pub struct SaveReport {
     pub id: u64,
     pub outcome: SaveOutcome,
+}
+
+pub struct DeleteRequest {
+    pub(crate) forget: AdminRequest,
+    pub(crate) revision: u64,
+    pub(crate) saved_target: String,
+    pub(crate) target: DeletionTarget,
+    pub(crate) cancel: CancelToken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    SettingsChanged,
+    Cancelled,
+    Intent(RecordOutcome),
+    Stop(DeletionStopError),
+    Forget,
+    Save(SaveOutcome),
+    IntentClear(RecordOutcome),
+    Done,
+    /// The controller ended while the UI was waiting for the final report.
+    Unknown,
+}
+
+impl DeleteOutcome {
+    pub(crate) fn settings_removed(&self) -> bool {
+        matches!(self, Self::Done | Self::IntentClear(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteReport {
+    pub request: AdminRequest,
+    pub outcome: DeleteOutcome,
 }
 
 /// Opens a file or folder with its default application (Explorer, the user's editor).
@@ -102,6 +141,7 @@ pub struct ControllerState {
     pub save: Option<SaveReport>,
     /// The last MCP administration request, and what became of it (Slice 2C-5).
     pub admin: Option<AdminReport>,
+    pub deletion: Option<DeleteReport>,
 }
 
 pub struct Controller {
@@ -122,6 +162,7 @@ pub struct Controller {
     /// Runs administration requests; `None` where the Native Host cannot be found.
     admin_runner: Option<Box<dyn AdminRunner>>,
     admin: Option<AdminReport>,
+    deletion: Option<DeleteReport>,
 }
 
 impl Controller {
@@ -157,6 +198,7 @@ impl Controller {
             save: None,
             admin_runner: None,
             admin: None,
+            deletion: None,
         };
         controller.load();
         controller.autostart = autostart::status(controller.registry.as_ref(), &controller.exe);
@@ -191,6 +233,7 @@ impl Controller {
             present: self.present,
             save: self.save.clone(),
             admin: self.admin.clone(),
+            deletion: self.deletion.clone(),
         }
     }
 
@@ -224,7 +267,11 @@ impl Controller {
             !request.op.names_a_vault()
                 || request.vault_path.as_deref() == Some(saved.vault_path.as_str())
         });
-        if self.revision != revision || self.invalid.is_some() || !matches_target {
+        if request.op == AdminOp::Forget
+            || self.revision != revision
+            || self.invalid.is_some()
+            || !matches_target
+        {
             self.admin = Some(AdminReport {
                 request,
                 outcome: AdminOutcome::NotStarted(NotStarted::SettingsChanged),
@@ -232,6 +279,100 @@ impl Controller {
         } else {
             self.admin(request);
         }
+    }
+
+    /// Each accepted deletion occupies exactly one item in the operations queue. No report or
+    /// UI callback can resume part of it. Quit can cancel it between stages and in the host runner.
+    pub(crate) fn delete_instance(&mut self, mut request: DeleteRequest) {
+        self.admin = Some(AdminReport {
+            request: request.forget.clone(),
+            outcome: AdminOutcome::NotStarted(NotStarted::Unavailable),
+        });
+        let outcome = self.delete_steps(&mut request);
+        self.deletion = Some(DeleteReport {
+            request: request.forget,
+            outcome,
+        });
+    }
+
+    fn delete_steps(&mut self, request: &mut DeleteRequest) -> DeleteOutcome {
+        let id = &request.forget.instance_id;
+        if request.cancel.is_cancelled() {
+            return DeleteOutcome::Cancelled;
+        }
+        let Some(saved) = self.settings.clone() else {
+            return DeleteOutcome::SettingsChanged;
+        };
+        let basis = Disk::Present(saved.clone());
+        let still_current = || {
+            request.target.matches(id, &request.saved_target)
+                && settings::read(&self.app_dir) == Ok(basis.clone())
+        };
+        if request.forget.op != AdminOp::Forget
+            || request.forget.encode().is_err()
+            || self.revision != request.revision
+            || self.invalid.is_some()
+            || !self.present
+            || !saved
+                .instance(id)
+                .is_some_and(|instance| instance.vault_path == request.saved_target)
+            || !still_current()
+        {
+            return DeleteOutcome::SettingsChanged;
+        }
+        if request.cancel.is_cancelled() {
+            return DeleteOutcome::Cancelled;
+        }
+        let recorded = self.record_deletion_intent(&request.target.gate, id);
+        if recorded != RecordOutcome::Recorded {
+            return DeleteOutcome::Intent(recorded);
+        }
+        if let Err(reason) = request.target.stop_and_confirm(&request.cancel) {
+            return DeleteOutcome::Stop(reason);
+        }
+        // The stop can take time. Validate the same saved target and basis before the host runs.
+        if !request.target.matches(id, &request.saved_target)
+            || settings::read(&self.app_dir) != Ok(basis.clone())
+        {
+            return DeleteOutcome::SettingsChanged;
+        }
+        if request.cancel.is_cancelled() {
+            return DeleteOutcome::Cancelled;
+        }
+        self.admin(request.forget.clone());
+        if !self.admin.as_ref().is_some_and(|report| {
+            report.request == request.forget
+                && matches!(
+                    report.outcome,
+                    AdminOutcome::Answered(AdminResult::Forgotten { .. })
+                )
+        }) {
+            return DeleteOutcome::Forget;
+        }
+        if request.cancel.is_cancelled() {
+            return DeleteOutcome::Cancelled;
+        }
+        let mut next = saved;
+        next.instances.retain(|instance| instance.id != *id);
+        let outcome = self.write_save(&basis, &next);
+        self.apply_save_result(&next, &outcome);
+        if outcome != SaveOutcome::Saved {
+            return DeleteOutcome::Save(outcome);
+        }
+        if request.cancel.is_cancelled() {
+            return DeleteOutcome::IntentClear(RecordOutcome::Quitting);
+        }
+        if settings::read(&self.app_dir) != Ok(Disk::Present(next)) {
+            return DeleteOutcome::IntentClear(RecordOutcome::Unknown);
+        }
+        if request.cancel.is_cancelled() {
+            return DeleteOutcome::IntentClear(RecordOutcome::Quitting);
+        }
+        let clear = request.target.gate.clear_completed(id);
+        if clear != RecordOutcome::Recorded {
+            return DeleteOutcome::IntentClear(clear);
+        }
+        DeleteOutcome::Done
     }
 
     /// A save from the settings dialog (Slice 2C-4): `settings::save_over` decides and writes. Only
@@ -247,16 +388,21 @@ impl Controller {
     /// (nothing starts on the old settings); every save after it, queued already or asked for
     /// later, is refused here without touching the file, until a reload reads a valid file again.
     pub fn save(&mut self, request: SaveRequest) {
+        let outcome = self.write_save(&request.basis, &request.next);
+        self.take_outcome(request, outcome);
+    }
+
+    fn write_save(&self, basis: &Disk, next: &Settings) -> SaveOutcome {
         if fault::take(Fault::SaveSlow) {
             // Self-test: a slow save, until the self-test lets it go.
             fault::pause_while_held(Fault::SaveSlow, Duration::from_secs(20));
         }
-        let outcome = match &self.invalid {
+        match &self.invalid {
             // The file is not known to be what was last read (or is not usable): nothing is
             // written over it.
             Some(code) => SaveOutcome::Conflict(settings::Conflict::Unusable(code.clone())),
             None => {
-                let outcome = settings::save_over(&self.app_dir, &request.basis, &request.next);
+                let outcome = settings::save_over(&self.app_dir, basis, next);
                 if outcome == SaveOutcome::Saved && fault::take(Fault::SaveUnknown) {
                     // Self-test: written, and then not known to be (as after a rename that
                     // reported an error and a file that reads as neither).
@@ -265,16 +411,23 @@ impl Controller {
                     outcome
                 }
             }
-        };
-        self.take_outcome(request, outcome);
+        }
     }
 
     /// What a save's outcome does to this controller's state.
     fn take_outcome(&mut self, request: SaveRequest, outcome: SaveOutcome) {
+        self.apply_save_result(&request.next, &outcome);
+        self.save = Some(SaveReport {
+            id: request.id,
+            outcome,
+        });
+    }
+
+    fn apply_save_result(&mut self, next: &Settings, outcome: &SaveOutcome) {
         match outcome {
             SaveOutcome::Saved => {
                 self.revision += 1;
-                self.settings = Some(request.next);
+                self.settings = Some(next.clone());
                 self.present = true;
                 self.invalid = None;
             }
@@ -284,10 +437,6 @@ impl Controller {
             }
             _ => {}
         }
-        self.save = Some(SaveReport {
-            id: request.id,
-            outcome,
-        });
     }
 
     fn fail(&mut self, error: OpError) {
@@ -497,7 +646,7 @@ impl Controller {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::autostart::{Approval, RunRegistry};
     use std::fs;
@@ -599,6 +748,15 @@ mod tests {
 
     fn exe() -> PathBuf {
         PathBuf::from(r"C:\Program Files\Memocampus\memocampus-tray.exe")
+    }
+
+    pub(crate) fn controller_at(app_dir: &Path) -> Controller {
+        Controller::new(
+            app_dir.to_path_buf(),
+            exe(),
+            Box::new(Shared::default()),
+            Box::new(Opened::default()),
+        )
     }
 
     fn rig(name: &str) -> Rig {

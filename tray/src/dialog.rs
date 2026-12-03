@@ -122,6 +122,7 @@ pub enum AdminAction {
     Status,
     Approve,
     Withdraw,
+    Delete,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,6 +307,28 @@ pub fn admin_grant_target_matches(generation: u64, ask: &AdminAsk) -> bool {
                 .as_ref()
                 .is_some_and(|shot| shot.revision == ask.revision)
             && saved_grant_target(gui.draft.as_ref(), &ask.instance_id, &ask.saved_target)
+    })
+    .unwrap_or(false)
+}
+
+pub fn delete_target_matches(generation: u64, ask: &AdminAsk) -> bool {
+    if !is_alive(generation) || ask.generation != generation {
+        return false;
+    }
+    with_gui(|gui| {
+        gui.selected_listed().is_some_and(|listed| {
+            gui.page == ACCESS_PAGE
+                && gui.deletion_allowed(&listed.status.id)
+                && gui.snapshot.as_ref().is_some_and(|shot| {
+                    confirmation_matches(
+                        ask,
+                        &listed.status.id,
+                        &listed.status.saved.vault_path,
+                        shot.revision,
+                        gui.selection_epoch,
+                    )
+                })
+        })
     })
     .unwrap_or(false)
 }
@@ -1054,6 +1077,7 @@ unsafe extern "system" fn dialog_proc(
                 (id, BN_CLICKED) if (ids::page(1, 1, 0)..=ids::page(1, 1, 2)).contains(&id) => {
                     on_admin_button(dialog, (id - ids::page(1, 1, 0)) as usize)
                 }
+                (id, BN_CLICKED) if id == ids::page(1, 1, 4) => on_admin_button(dialog, 3),
                 (id, BN_CLICKED) if is_browse(id) => on_browse(dialog),
                 (_, EN_CHANGE | BN_CLICKED) if lparam != 0 => on_field_changed(lparam as HWND),
                 // Enter (`IDOK`: no button has that id) and anything else: nothing.
@@ -1346,7 +1370,8 @@ impl Gui {
     fn admin_busy(&self) -> bool {
         self.admin_requesting_change
             || self.snapshot.as_ref().is_some_and(|shot| {
-                !shot.admin.controller_ended && shot.admin.busy && shot.admin.changing
+                shot.deleting
+                    || (!shot.admin.controller_ended && shot.admin.busy && shot.admin.changing)
             })
     }
 
@@ -1369,6 +1394,22 @@ impl Gui {
             .as_ref()
             .and_then(|shot| shot.edit.basis.as_ref())
             .is_some_and(|basis| basis.settings().instance(id).is_some())
+    }
+
+    fn deletion_allowed(&self, id: &str) -> bool {
+        self.writable == Writable::Yes
+            && self.saving.is_none()
+            && self.snapshot.as_ref().is_some_and(|shot| {
+                shot.deletions_available
+                    && !shot.deleting
+                    && !shot.admin.controller_ended
+                    && shot.controller == model::ControllerHealth::Live
+            })
+            && self
+                .draft
+                .as_ref()
+                .is_some_and(|draft| !draft.dirty() && !draft.is_new(id))
+            && self.saved_in_basis(id)
     }
 
     fn admin_view(&self) -> Option<&model::AdminView> {
@@ -1396,11 +1437,31 @@ impl Gui {
                 self.admin_view().map(|view| &view.state),
             ),
             AdminAction::Withdraw => fill(self.lang, Key::AdminConfirmRevoke, &[("name", name)]),
+            AdminAction::Delete => fill(
+                self.lang,
+                Key::DeleteConfirm,
+                &[
+                    ("name", name),
+                    ("id", &confirm.instance_id),
+                    ("target", &confirm.saved_target),
+                ],
+            ),
             AdminAction::Status => t(self.lang, Key::AdminHelp),
         }
     }
 
     fn notice_text(&self) -> String {
+        if let Some(notice) = self.snapshot.as_ref().and_then(|shot| {
+            if shot.deleting
+                || (self.message.is_none() && self.saving.is_none() && self.confirm.is_none())
+            {
+                model::deletion_notice(shot, self.lang)
+            } else {
+                None
+            }
+        }) {
+            return notice;
+        }
         model::notice_text(
             self.lang,
             self.saving.is_some(),
@@ -1495,6 +1556,20 @@ impl Gui {
                         ),
                     ));
                     wanted.push((action.values[1], t(self.lang, Key::AdminRevoke)));
+                    let retry = listed.as_ref().is_some_and(|listed| {
+                        listed.status.deletion_block == Some(crate::state::DeletionBlock::Pending)
+                    });
+                    wanted.push((
+                        action.button,
+                        t(
+                            self.lang,
+                            if retry {
+                                Key::DeleteRetry
+                            } else {
+                                Key::DeleteInstance
+                            },
+                        ),
+                    ));
                     wanted.push((self.pages[at][2].label, self.admin_confirmation_text()));
                 }
                 let mut values = shown.into_iter();
@@ -1573,7 +1648,7 @@ impl Gui {
                     if !hwnd.is_null() {
                         let confirming_hidden = at == 1
                             && row_at == 1
-                            && hwnd == row.values[1]
+                            && (hwnd == row.values[1] || hwnd == row.button)
                             && self.confirm.is_some();
                         wanted.push((hwnd, has && at == self.page && !confirming_hidden));
                     }
@@ -1610,7 +1685,7 @@ impl Gui {
             .map(|(hwnd, _)| (*hwnd, editable))
             .collect();
         for row in self.pages.iter().flatten() {
-            if !row.button.is_null() {
+            if row.holds_values && !row.button.is_null() {
                 wanted.push((row.button, editable));
             }
         }
@@ -1660,6 +1735,13 @@ impl Gui {
                 ordinary && (self.confirm.is_some() || target_matches),
             ));
             wanted.push((actions.values[1], ordinary && self.confirm.is_none()));
+            let deletion_allowed = self
+                .selected_listed()
+                .is_some_and(|listed| self.deletion_allowed(&listed.status.id));
+            wanted.push((
+                actions.button,
+                ordinary && self.confirm.is_none() && deletion_allowed,
+            ));
         }
         wanted
             .into_iter()
@@ -1917,6 +1999,8 @@ fn apply_snapshot(snapshot: Rc<DialogSnapshot>, version: u64) {
                 || snapshot.edit.writable != Writable::Yes
                 || snapshot.admin.controller_ended
                 || snapshot.revision != confirm.revision
+                || (confirm.action == AdminAction::Delete
+                    && !gui.deletion_allowed(&confirm.instance_id))
                 || snapshot.instances.iter().all(|item| {
                     item.status.id != confirm.instance_id
                         || item.status.saved.vault_path != confirm.saved_target
@@ -2211,9 +2295,16 @@ fn on_admin_button(dialog: HWND, button: usize) {
                 0 if !gui.confirm_ready() => {
                     gui.message = Some(t(gui.lang, Key::AdminConfirmResize));
                 }
-                0 if confirmation_matches(&confirm, &id, &target, revision, epoch)
+                0 if confirm.generation == generation
+                    && confirmation_matches(&confirm, &id, &target, revision, epoch)
                     && gui.saved_in_basis(&id) =>
                 {
+                    if confirm.action == AdminAction::Delete
+                        && (gui.page != ACCESS_PAGE || !gui.deletion_allowed(&id))
+                    {
+                        gui.confirm = None;
+                        return Decision::Nothing;
+                    }
                     if confirm.action == AdminAction::Approve {
                         let matches = saved_grant_target(gui.draft.as_ref(), &id, &target);
                         if !matches {
@@ -2248,6 +2339,7 @@ fn on_admin_button(dialog: HWND, button: usize) {
                 0 => AdminAction::Status,
                 1 => AdminAction::Approve,
                 2 => AdminAction::Withdraw,
+                3 if gui.page == ACCESS_PAGE && gui.deletion_allowed(&id) => AdminAction::Delete,
                 _ => return Decision::Nothing,
             };
             // R2-06: as `changed_enables` says: only an instance of the saved settings (not one
@@ -3414,7 +3506,14 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                     holds_values: false,
                     second_name: null,
                     edit: None,
-                    button: null,
+                    button: made(child(
+                        tab,
+                        button,
+                        &t(lang, Key::DeleteInstance),
+                        WS_TABSTOP | BS_PUSHBUTTON,
+                        0,
+                        id(4),
+                    ))?,
                 },
                 RowKind::Header => PageRow {
                     label: null,

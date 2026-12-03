@@ -326,6 +326,40 @@ catalog! {
     AdminGrant { ja: "公開を承認(&G)", en: "&Approve" }
     AdminRegrant { ja: "再承認(&G)", en: "Re&approve" }
     AdminRevoke { ja: "承認を失効(&R)", en: "&Revoke" }
+    DeleteInstance { ja: "削除(&D)", en: "&Delete" }
+    DeleteRetry { ja: "削除を再試行(&D)", en: "Retry &deletion" }
+    DeleteConfirm {
+        ja: "削除確認：{name}（ID {id}）\n保存済みVault：{target}\nServerが稼働中なら停止し、公開承認とMCP接続資格情報を削除してから、Tray設定からこのインスタンスを削除します。Vaultと保存データは保持します。途中で失敗すると削除は保留となります。開始後は取消できません。",
+        en: "Confirm deletion of {name} (ID {id})\nSaved vault: {target}\nThe tray stops the server if running, deletes its approval and MCP credentials, and removes the instance from Tray settings. The vault and saved data are kept. A failure leaves deletion pending. Once started, deletion cannot be cancelled.",
+    }
+    DeleteRunning { ja: "インスタンスを削除処理中…", en: "Deleting instance…" }
+    DeleteDone { ja: "インスタンス {id} の削除が完了しました。", en: "Instance {id} was deleted." }
+    DeleteClearUnconfirmed {
+        ja: "設定から {id} を削除しました。削除意図の解除は未確定です。",
+        en: "Removed {id} from settings. Clearing its deletion intent is unconfirmed.",
+    }
+    DeleteUnknown { ja: "{id} の削除結果は不明です。", en: "The deletion result for {id} is unknown." }
+    DeleteSettingsChanged {
+        ja: "{id} の削除を中断しました。保存設定を再確認してください。",
+        en: "Deletion of {id} stopped. Recheck the saved settings.",
+    }
+    DeleteInterrupted { ja: "{id} の削除処理を中断しました。", en: "Deletion of {id} was interrupted." }
+    DeleteIntentFailed {
+        ja: "{id} の削除意図を保存確認できず、削除を開始できませんでした。",
+        en: "Deletion of {id} could not start because its intent could not be confirmed.",
+    }
+    DeleteStopFailed {
+        ja: "{id} は削除保留中です。Server終了を確認できませんでした。",
+        en: "Deletion of {id} is pending. Server exit could not be confirmed.",
+    }
+    DeleteForgetFailed {
+        ja: "{id} は削除保留中です。公開承認と資格情報の削除は未確定です。",
+        en: "Deletion of {id} is pending. Approval and credential removal is unconfirmed.",
+    }
+    DeleteSaveFailed {
+        ja: "{id} は削除保留中です。Tray設定の削除を保存できませんでした。",
+        en: "Deletion of {id} is pending. The Tray settings change could not be saved.",
+    }
     AdminConfirm { ja: "実行する(&E)", en: "&Execute" }
     AdminBack { ja: "確認を戻る(&B)", en: "&Back" }
     AdminConfirmResize { ja: "確認文と操作が見えるよう、ダイアログを広げてください。", en: "Enlarge the dialog so the full confirmation and action are visible." }

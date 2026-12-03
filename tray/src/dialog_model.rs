@@ -68,6 +68,9 @@ pub struct DialogSnapshot {
     pub edit: EditSource,
     pub admin: AdminView,
     pub revision: u64,
+    pub deletions_available: bool,
+    pub deleting: bool,
+    pub deletion: Option<crate::controller::DeleteReport>,
 }
 
 /// The selected saved instance's publication state, supplied only by a correlated Native Host
@@ -269,7 +272,34 @@ pub fn snapshot(
         edit: EditSource::default(),
         admin: AdminView::default(),
         revision: 0,
+        deletions_available: true,
+        deleting: false,
+        deletion: None,
     }
+}
+
+pub fn deletion_notice(snapshot: &DialogSnapshot, lang: Lang) -> Option<String> {
+    use crate::controller::DeleteOutcome;
+    use crate::deletions::RecordOutcome;
+
+    if snapshot.deleting {
+        return Some(t(lang, Key::DeleteRunning));
+    }
+    let report = snapshot.deletion.as_ref()?;
+    let key = match &report.outcome {
+        DeleteOutcome::Done => Key::DeleteDone,
+        DeleteOutcome::IntentClear(_) => Key::DeleteClearUnconfirmed,
+        DeleteOutcome::Unknown
+        | DeleteOutcome::Intent(RecordOutcome::Unknown)
+        | DeleteOutcome::Save(crate::settings::SaveOutcome::Unknown) => Key::DeleteUnknown,
+        DeleteOutcome::SettingsChanged => Key::DeleteSettingsChanged,
+        DeleteOutcome::Cancelled => Key::DeleteInterrupted,
+        DeleteOutcome::Intent(_) => Key::DeleteIntentFailed,
+        DeleteOutcome::Stop(_) => Key::DeleteStopFailed,
+        DeleteOutcome::Forget => Key::DeleteForgetFailed,
+        DeleteOutcome::Save(_) => Key::DeleteSaveFailed,
+    };
+    Some(fill(lang, key, &[("id", &report.request.instance_id)]))
 }
 
 /// Whether a save may be asked for, from what the UI thread knows (in this order: the quit, the
@@ -1281,6 +1311,42 @@ mod tests {
         incarnation: 1,
         number: 1,
     };
+
+    #[test]
+    fn deletion_notices_in_both_languages_preserve_the_distinction_between_saved_and_complete() {
+        use crate::controller::{DeleteOutcome, DeleteReport};
+        use crate::deletions::RecordOutcome;
+
+        let mut shot = snapshot(
+            Vec::new(),
+            SettingsNote::InForce,
+            ControllerHealth::Live,
+            true,
+        );
+        shot.deletion = Some(DeleteReport {
+            request: crate::admin::AdminRequest {
+                id: 1,
+                origin: 1,
+                op: crate::admin::AdminOp::Forget,
+                instance_id: A.into(),
+                vault_path: None,
+            },
+            outcome: DeleteOutcome::IntentClear(RecordOutcome::Unknown),
+        });
+        for lang in [Lang::Ja, Lang::En] {
+            let rendered = |key| Some(fill(lang, key, &[("id", A)]));
+            shot.deletion.as_mut().unwrap().outcome =
+                DeleteOutcome::IntentClear(RecordOutcome::Unknown);
+            assert_eq!(
+                deletion_notice(&shot, lang),
+                rendered(Key::DeleteClearUnconfirmed)
+            );
+            shot.deletion.as_mut().unwrap().outcome = DeleteOutcome::Unknown;
+            assert_eq!(deletion_notice(&shot, lang), rendered(Key::DeleteUnknown));
+            shot.deletion.as_mut().unwrap().outcome = DeleteOutcome::Done;
+            assert_eq!(deletion_notice(&shot, lang), rendered(Key::DeleteDone));
+        }
+    }
 
     #[test]
     fn access_publication_states_are_only_from_the_correlated_status() {

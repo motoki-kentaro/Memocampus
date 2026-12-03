@@ -47,9 +47,15 @@ fn intents_round_trip_idempotently_and_only_the_requested_id_is_cleared() {
     );
     // No instance settings exist. Both IDs still survive a fresh read.
     assert_eq!(read(&dir.0), Ok(Some(pending(&[A, B]))));
-    assert_eq!(clear(&dir.0, A), RecordOutcome::Recorded);
+    assert_eq!(
+        clear(&dir.0, A, &pending(&[A, B])).outcome,
+        RecordOutcome::Recorded
+    );
     assert_eq!(read(&dir.0), Ok(Some(pending(&[B]))));
-    assert_eq!(clear(&dir.0, B), RecordOutcome::Recorded);
+    assert_eq!(
+        clear(&dir.0, B, &pending(&[B])).outcome,
+        RecordOutcome::Recorded
+    );
     assert_eq!(read(&dir.0), Ok(Some(empty)));
 }
 

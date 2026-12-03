@@ -2,6 +2,11 @@
 //! once, each instance on its own, the settings changes and the quit.
 
 use super::*;
+use crate::admin::{
+    AdminOp, AdminOutcome, AdminRequest, AdminResult, AdminRunner, ApprovalEffect, DirectoryEffect,
+    Effects, Unknown,
+};
+use crate::controller::{DeleteOutcome, DeleteRequest};
 use crate::settings::{Instance, Settings};
 use crate::state::{ErrorKind, LastExit, RestartPolicy, ServerState, Snapshot};
 use crate::supervisor::{LaunchError, LaunchSpec, Launched, Launcher, ManagedChild, Timings};
@@ -1386,6 +1391,382 @@ fn failed_and_unknown_intent_writes_keep_their_start_gates_and_allow_stop_and_qu
         rig.manager.begin_quit(),
         Instant::now() + Duration::from_secs(5)
     ));
+}
+
+struct ForgetStub<F>(F);
+
+impl<F: FnMut(&AdminRequest) -> AdminOutcome + Send> AdminRunner for ForgetStub<F> {
+    fn run(&mut self, request: &AdminRequest) -> AdminOutcome {
+        assert_eq!(request.op, AdminOp::Forget);
+        (self.0)(request)
+    }
+}
+
+fn forgotten(_: &AdminRequest) -> AdminOutcome {
+    AdminOutcome::Answered(AdminResult::Forgotten {
+        approval: ApprovalEffect::None,
+    })
+}
+
+fn delete_request(rig: &Rig, id: &str, revision: u64, number: u64) -> DeleteRequest {
+    DeleteRequest {
+        forget: AdminRequest {
+            id: number,
+            origin: 1,
+            op: AdminOp::Forget,
+            instance_id: id.into(),
+            vault_path: None,
+        },
+        revision,
+        saved_target: status_of(&rig.manager, id).saved.vault_path,
+        target: rig.manager.deletion_target(id).unwrap(),
+        cancel: CancelToken::default(),
+    }
+}
+
+fn deletion_fixture(dir: &Path, saved: &Settings) -> Rig {
+    crate::settings::save(dir, saved).unwrap();
+    let mut rig = rig_in(dir);
+    rig.manager.apply(saved);
+    rig
+}
+
+fn intents(dir: &Path) -> Pending {
+    deletions::read(dir).unwrap().unwrap_or_default()
+}
+
+#[test]
+fn deletion_orders_confirmed_steps_and_preserves_other_instances_sharing_the_vault() {
+    let dir = deletions::tests::Dir::new();
+    let vault = dir.0.join("synthetic.sqlite3");
+    std::fs::write(&vault, b"saved data").unwrap();
+    let mut saved = two();
+    saved.autostart = false;
+    for instance in &mut saved.instances {
+        instance.vault_path = vault.to_string_lossy().into_owned();
+    }
+    assert_eq!(
+        deletions::add(&dir.0, C, &Pending::new()).outcome,
+        RecordOutcome::Recorded
+    );
+    let mut rig = deletion_fixture(&dir.0, &saved);
+    rig.manager.start_all();
+    rig.until("both running", |manager| {
+        is(manager, A, ServerState::Running) && is(manager, B, ServerState::Running)
+    });
+    let app = dir.0.clone();
+    let tracker = |id| {
+        rig.manager
+            .entry(id)
+            .unwrap()
+            .supervisor
+            .as_ref()
+            .unwrap()
+            .tracker()
+    };
+    let (a, b) = (tracker(A), tracker(B));
+    let mut controller = crate::controller::tests::controller_at(&dir.0).with_admin(Box::new(
+        ForgetStub(move |request: &AdminRequest| {
+            assert_eq!(request.instance_id, A);
+            assert_eq!(intents(&app), [A.to_owned(), C.to_owned()].into());
+            assert!(
+                a.child_exit_confirmed(),
+                "the server still owns a child at forget"
+            );
+            assert!(
+                !b.child_exit_confirmed(),
+                "deletion stopped the other instance"
+            );
+            assert!(crate::settings::load(&app).unwrap().instance(A).is_some());
+            forgotten(request)
+        }),
+    ));
+    controller.delete_instance(delete_request(&rig, A, controller.state().revision, 1));
+    let state = controller.state();
+    assert_eq!(state.deletion.unwrap().outcome, DeleteOutcome::Done);
+    let mut expected = saved.clone();
+    expected.instances.remove(0);
+    assert_eq!(crate::settings::load(&dir.0).unwrap(), expected);
+    assert_eq!(intents(&dir.0), [C.to_owned()].into());
+    assert_eq!(std::fs::read(vault).unwrap(), b"saved data");
+    rig.manager.apply(&expected);
+    rig.manager.apply(&saved);
+    assert_eq!(
+        rig.manager.start(A),
+        Err(Refusal::DeletionBlocked(DeletionBlock::Pending))
+    );
+    // A completed clear must not make the next deletion's disk basis require A.
+    controller = controller.with_admin(Box::new(ForgetStub(forgotten)));
+    controller.delete_instance(delete_request(&rig, B, controller.state().revision, 2));
+    assert_eq!(
+        controller.state().deletion.unwrap().outcome,
+        DeleteOutcome::Done
+    );
+    assert_eq!(intents(&dir.0), [C.to_owned()].into());
+}
+
+#[test]
+fn deletion_does_not_stop_or_forget_when_the_intent_write_is_unconfirmed() {
+    let dir = deletions::tests::Dir::new();
+    let mut rig = deletion_fixture(&dir.0, &two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |manager| is(manager, A, ServerState::Running));
+    let mut controller =
+        crate::controller::tests::controller_at(&dir.0).with_admin(Box::new(ForgetStub(forgotten)));
+    let request = delete_request(&rig, A, controller.state().revision, 1);
+    std::fs::write(dir.0.join("tray-deletions.json"), b"{").unwrap();
+    controller.delete_instance(request);
+    let tracker = rig
+        .manager
+        .entry(A)
+        .unwrap()
+        .supervisor
+        .as_ref()
+        .unwrap()
+        .tracker();
+    assert!(
+        !tracker.child_exit_confirmed(),
+        "an unconfirmed intent allowed the stop"
+    );
+    let state = controller.state();
+    assert_eq!(
+        state.deletion.unwrap().outcome,
+        DeleteOutcome::Intent(RecordOutcome::Unavailable)
+    );
+    assert!(matches!(
+        state.admin.unwrap().outcome,
+        AdminOutcome::NotStarted(_)
+    ));
+    assert_eq!(crate::settings::load(&dir.0).unwrap(), two());
+}
+
+#[test]
+fn deletion_cannot_forget_while_current_or_previous_child_exit_is_unconfirmed() {
+    for previous in [false, true] {
+        let dir = deletions::tests::Dir::new();
+        let mut rig = deletion_fixture(&dir.0, &two());
+        rig.mode(A, Mode::Unkillable);
+        rig.manager.start(A).unwrap();
+        rig.until("A running", |manager| is(manager, A, ServerState::Running));
+        if previous {
+            rig.manager
+                .apply(&settings(vec![two().instances[1].clone()]));
+            rig.manager.apply(&two());
+        }
+        let mut controller = crate::controller::tests::controller_at(&dir.0)
+            .with_admin(Box::new(ForgetStub(forgotten)));
+        controller.delete_instance(delete_request(&rig, A, controller.state().revision, 1));
+        let state = controller.state();
+        assert!(
+            matches!(state.admin.unwrap().outcome, AdminOutcome::NotStarted(_)),
+            "an unconfirmed child allowed forget (previous={previous})"
+        );
+        assert_eq!(
+            state.deletion.unwrap().outcome,
+            DeleteOutcome::Stop(DeletionStopError::Unconfirmed)
+        );
+        assert_eq!(crate::settings::load(&dir.0).unwrap(), two());
+        assert!(intents(&dir.0).contains(A));
+    }
+}
+
+#[test]
+fn deletion_waits_for_a_prepared_child_and_then_rejects_its_resume() {
+    let dir = deletions::tests::Dir::new();
+    let rig = deletion_fixture(&dir.0, &two());
+    rig.mode(A, Mode::Paused);
+    rig.manager.start(A).unwrap();
+    rig.wait_entered(A);
+    let mut controller =
+        crate::controller::tests::controller_at(&dir.0).with_admin(Box::new(ForgetStub(forgotten)));
+    let request = delete_request(&rig, A, controller.state().revision, 1);
+    thread::scope(|scope| {
+        let release = rig.release.clone();
+        let path = &dir.0;
+        let waiter = scope.spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !intents(path).contains(A) {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            release.send(()).unwrap();
+        });
+        controller.delete_instance(request);
+        waiter.join().unwrap();
+    });
+    assert_eq!(rig.resumed_of(A), 0);
+    assert_eq!(
+        controller.state().deletion.unwrap().outcome,
+        DeleteOutcome::Done
+    );
+}
+
+#[test]
+fn deletion_retains_settings_and_intent_after_partial_or_unknown_forget_until_explicit_retry() {
+    for response in [
+        AdminOutcome::Answered(AdminResult::Partial {
+            code: "partial".into(),
+            effects: Effects {
+                approval: ApprovalEffect::Removed,
+                credentials: None,
+                instance_dir: Some(DirectoryEffect::Unknown),
+            },
+        }),
+        AdminOutcome::Unknown(Unknown::Mismatch),
+    ] {
+        let dir = deletions::tests::Dir::new();
+        let rig = deletion_fixture(&dir.0, &two());
+        let mut controller = crate::controller::tests::controller_at(&dir.0).with_admin(Box::new(
+            ForgetStub(move |_: &AdminRequest| response.clone()),
+        ));
+        controller.delete_instance(delete_request(&rig, A, controller.state().revision, 1));
+        assert!(
+            crate::settings::load(&dir.0).unwrap().instance(A).is_some(),
+            "unconfirmed forget allowed settings removal"
+        );
+        assert_eq!(
+            controller.state().deletion.unwrap().outcome,
+            DeleteOutcome::Forget
+        );
+        assert!(intents(&dir.0).contains(A));
+        // Simulate a new Tray with the intent and an already-stopped server. It starts no
+        // deletion on its own and preserves A until the explicit retried request succeeds.
+        drop(rig);
+        let mut restarted = rig_in(&dir.0);
+        restarted.manager.apply(&two());
+        assert_eq!(restarted.manager.autostart(), vec![B]);
+        assert!(intents(&dir.0).contains(A));
+        controller = crate::controller::tests::controller_at(&dir.0)
+            .with_admin(Box::new(ForgetStub(forgotten)));
+        controller.delete_instance(delete_request(
+            &restarted,
+            A,
+            controller.state().revision,
+            2,
+        ));
+        assert_eq!(
+            controller.state().deletion.unwrap().outcome,
+            DeleteOutcome::Done
+        );
+    }
+}
+
+#[test]
+fn deletion_does_not_clear_intent_on_save_conflict_even_when_id_is_already_absent() {
+    let dir = deletions::tests::Dir::new();
+    let rig = deletion_fixture(&dir.0, &two());
+    let app = dir.0.clone();
+    let mut controller = crate::controller::tests::controller_at(&dir.0).with_admin(Box::new(
+        ForgetStub(move |request: &AdminRequest| {
+            // An external editor happened to make the same change, before our save.
+            crate::settings::save(&app, &settings(vec![two().instances[1].clone()])).unwrap();
+            forgotten(request)
+        }),
+    ));
+    controller.delete_instance(delete_request(&rig, A, controller.state().revision, 1));
+    assert!(
+        intents(&dir.0).contains(A),
+        "a conflicting settings save allowed clearing the intent"
+    );
+    assert_eq!(
+        controller.state().deletion.unwrap().outcome,
+        DeleteOutcome::Save(SaveOutcome::Conflict(crate::settings::Conflict::Changed))
+    );
+    let mut restarted = rig_in(&dir.0);
+    restarted
+        .manager
+        .apply(&crate::settings::load(&dir.0).unwrap());
+    assert!(
+        intents(&dir.0).contains(A),
+        "startup cleared an orphan intent"
+    );
+    restarted.manager.apply(&two());
+    assert_eq!(
+        restarted.manager.start(A),
+        Err(Refusal::DeletionBlocked(DeletionBlock::Pending))
+    );
+}
+
+#[test]
+fn deletion_reports_saved_settings_without_claiming_success_if_the_intent_clear_fails() {
+    let dir = deletions::tests::Dir::new();
+    assert_eq!(
+        deletions::add(&dir.0, C, &Pending::new()).outcome,
+        RecordOutcome::Recorded
+    );
+    let rig = deletion_fixture(&dir.0, &two());
+    let app = dir.0.clone();
+    let held = Arc::new(Mutex::new(None));
+    let holder = held.clone();
+    let mut controller = crate::controller::tests::controller_at(&dir.0).with_admin(Box::new(
+        ForgetStub(move |request: &AdminRequest| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(app.join("tray-deletions.lock"))
+                .unwrap();
+            file.try_lock().unwrap();
+            *holder.lock().unwrap() = Some(file);
+            forgotten(request)
+        }),
+    ));
+    controller.delete_instance(delete_request(&rig, A, controller.state().revision, 1));
+    let report = controller.state().deletion.unwrap();
+    assert_eq!(
+        report.outcome,
+        DeleteOutcome::IntentClear(RecordOutcome::Busy)
+    );
+    assert!(report.outcome.settings_removed());
+    assert!(crate::settings::load(&dir.0).unwrap().instance(A).is_none());
+    assert_eq!(intents(&dir.0), [A.to_owned(), C.to_owned()].into());
+}
+
+#[test]
+fn quit_after_forget_keeps_the_intent_and_refuses_to_start_the_save_stage() {
+    let dir = deletions::tests::Dir::new();
+    let rig = deletion_fixture(&dir.0, &two());
+    let mut controller = crate::controller::tests::controller_at(&dir.0);
+    let request = delete_request(&rig, A, controller.state().revision, 1);
+    let cancel = request.cancel.clone();
+    controller = controller.with_admin(Box::new(ForgetStub(move |request: &AdminRequest| {
+        cancel.cancel();
+        forgotten(request)
+    })));
+    controller.delete_instance(request);
+    let state = controller.state();
+    assert_eq!(state.deletion.unwrap().outcome, DeleteOutcome::Cancelled);
+    assert!(matches!(
+        state.admin.unwrap().outcome,
+        AdminOutcome::Answered(AdminResult::Forgotten { .. })
+    ));
+    assert_eq!(crate::settings::load(&dir.0).unwrap(), two());
+    assert!(intents(&dir.0).contains(A));
+}
+
+#[test]
+fn deletion_rechecks_the_confirmed_revision_and_exact_saved_target() {
+    let dir = deletions::tests::Dir::new();
+    let rig = deletion_fixture(&dir.0, &two());
+    let mut controller =
+        crate::controller::tests::controller_at(&dir.0).with_admin(Box::new(ForgetStub(forgotten)));
+    let revision = controller.state().revision;
+    let old = delete_request(&rig, A, revision - 1, 1);
+    let mut moved = delete_request(&rig, A, revision, 2);
+    moved.saved_target = r"C:\Other\elsewhere.sqlite3".into();
+    for request in [old, moved] {
+        controller.delete_instance(request);
+        let state = controller.state();
+        assert_eq!(
+            state.deletion.unwrap().outcome,
+            DeleteOutcome::SettingsChanged
+        );
+        assert!(matches!(
+            state.admin.unwrap().outcome,
+            AdminOutcome::NotStarted(_)
+        ));
+        assert_eq!(crate::settings::load(&dir.0).unwrap(), two());
+        assert_eq!(deletions::read(&dir.0), Ok(None));
+    }
 }
 
 #[test]
