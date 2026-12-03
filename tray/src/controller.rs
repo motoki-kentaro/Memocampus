@@ -125,6 +125,17 @@ pub struct Controller {
 }
 
 impl Controller {
+    /// For the operations thread in 2C-6D. Only `Recorded` permits the next deletion step.
+    /// A failed or busy write keeps the target blocked for this run and may be retried.
+    /// An unknown or unavailable store blocks all starts until a new Tray reads the file.
+    pub fn record_deletion_intent(
+        &mut self,
+        gate: &crate::manager::DeletionGate,
+        id: &str,
+    ) -> crate::deletions::RecordOutcome {
+        gate.record(&self.app_dir, id)
+    }
+
     pub fn new(
         app_dir: PathBuf,
         exe: PathBuf,

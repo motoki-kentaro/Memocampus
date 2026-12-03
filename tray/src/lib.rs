@@ -20,6 +20,7 @@ pub mod admin;
 pub mod autostart;
 pub mod classify;
 pub mod controller;
+pub mod deletions;
 pub mod dialog_layout;
 pub mod dialog_model;
 pub mod draft;
@@ -63,13 +64,14 @@ mod boundary {
             .join("\n")
     }
 
-    const SOURCES: [(&str, &str); 29] = [
+    const SOURCES: [(&str, &str); 30] = [
         ("admin.rs", include_str!("admin.rs")),
         ("adminproc.rs", include_str!("adminproc.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("classify.rs", include_str!("classify.rs")),
         ("cmdline.rs", include_str!("cmdline.rs")),
         ("controller.rs", include_str!("controller.rs")),
+        ("deletions.rs", include_str!("deletions.rs")),
         ("dialog.rs", include_str!("dialog.rs")),
         ("dialog_layout.rs", include_str!("dialog_layout.rs")),
         ("dialog_model.rs", include_str!("dialog_model.rs")),

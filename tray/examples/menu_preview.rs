@@ -74,6 +74,7 @@ mod preview {
             saved,
             snapshot,
             hold,
+            deletion_block: None,
             applied,
             restart_needed: false,
             hosts_changed: false,
@@ -136,6 +137,7 @@ mod preview {
         Some(Inputs {
             instances,
             settings_note: SettingsNote::InForce,
+            deletions_unavailable: false,
             autostart_setting: true,
             autostart: Autostart::Registered(Approval::Enabled),
             last_error: None,

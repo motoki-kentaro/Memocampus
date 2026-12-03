@@ -23,7 +23,7 @@ use crate::controller::OpError;
 use crate::i18n::{fill, t, Key, Lang};
 use crate::manager::{AppliedSettings, Hold, Previous, Status};
 use crate::settings;
-use crate::state::{ErrorKind, ServerState, VaultStatus};
+use crate::state::{DeletionBlock, ErrorKind, ServerState, VaultStatus};
 pub use crate::uiflow::DialogShown;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +105,7 @@ pub enum SettingsNote {
 pub struct Inputs {
     pub instances: Vec<Status>,
     pub settings_note: SettingsNote,
+    pub deletions_unavailable: bool,
     pub autostart_setting: bool,
     pub autostart: Autostart,
     /// The last operation of the operations thread that failed (a fixed code), until the next
@@ -196,7 +197,15 @@ fn error_key(kind: &ErrorKind) -> Key {
         ErrorKind::Crashed { .. } => Key::ErrorCrashed,
         ErrorKind::CrashLoop => Key::ErrorCrashLoop,
         ErrorKind::Held(_) => Key::ErrorHeld,
+        ErrorKind::DeletionBlocked(reason) => deletion_key(*reason),
         ErrorKind::PreviousNotEnded => Key::ErrorPreviousNotEnded,
+    }
+}
+
+fn deletion_key(reason: DeletionBlock) -> Key {
+    match reason {
+        DeletionBlock::Pending => Key::DeletionPending,
+        DeletionBlock::Unavailable => Key::DeletionUnavailable,
     }
 }
 
@@ -328,6 +337,9 @@ pub fn counts(instances: &[Status]) -> (usize, usize, usize) {
 
 /// An instance's settings or hold, in a line (the menu's note, and the settings dialog's).
 pub fn instance_note(lang: Lang, status: &Status) -> String {
+    if let Some(reason) = status.deletion_block {
+        return t(lang, deletion_key(reason));
+    }
     match (status.hold, status.previous) {
         (Some(Hold::TargetChanged), _) => t(lang, Key::NoteTargetChanged),
         (Some(Hold::Removed), _) => t(lang, Key::NoteRemoved),
@@ -429,7 +441,11 @@ fn instance_view(status: &Status, inputs: &Inputs, lang: Lang, usable: bool) -> 
             (endpoint, label)
         }
     };
-    let startable = live && usable && status.hold.is_none() && status.previous == Previous::Ended;
+    let startable = live
+        && usable
+        && status.deletion_block.is_none()
+        && status.hold.is_none()
+        && status.previous == Previous::Ended;
     InstanceView {
         id: status.id.clone(),
         label: fill(
@@ -482,7 +498,8 @@ fn instance_view(status: &Status, inputs: &Inputs, lang: Lang, usable: bool) -> 
 
 pub fn view(inputs: &Inputs, lang: Lang) -> View {
     let live = inputs.live();
-    let usable = !matches!(inputs.settings_note, SettingsNote::Invalid { .. });
+    let settings_usable = !matches!(inputs.settings_note, SettingsNote::Invalid { .. });
+    let usable = settings_usable && !inputs.deletions_unavailable;
     let instances: Vec<InstanceView> = inputs
         .instances
         .iter()
@@ -498,15 +515,24 @@ pub fn view(inputs: &Inputs, lang: Lang) -> View {
             &[("error", &t(lang, op_error_key(error)))],
         )
     };
-    let settings_note = match (&inputs.last_error, &inputs.settings_note) {
+    let mut settings_note = match (&inputs.last_error, &inputs.settings_note) {
         (Some(error), _) => failed(*error),
         // A failed copy never hides the state of the file or a failed operation.
         (None, SettingsNote::InForce) if inputs.copy_failed => failed(OpError::CopyFailed),
         (None, note) => settings_file_line(lang, note),
     };
+    if inputs.deletions_unavailable {
+        settings_note = format!("{settings_note} / {}", t(lang, Key::DeletionUnavailable));
+    }
     let tooltip = limited(if inputs.quitting {
         t(lang, Key::TooltipQuitting)
-    } else if !usable {
+    } else if inputs.deletions_unavailable {
+        fill(
+            lang,
+            Key::Tooltip,
+            &[("state", &t(lang, Key::DeletionUnavailable))],
+        )
+    } else if !settings_usable {
         fill(
             lang,
             Key::Tooltip,

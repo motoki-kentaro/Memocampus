@@ -292,6 +292,11 @@ struct Rig {
 }
 
 fn rig() -> Rig {
+    let dir = crate::deletions::tests::Dir::new();
+    rig_in(&dir.0)
+}
+
+fn rig_in(app_dir: &Path) -> Rig {
     let (tx, reports) = mpsc::channel();
     let modes: Modes = Arc::default();
     let launches: Launches = Arc::default();
@@ -301,20 +306,23 @@ fn rig() -> Rig {
     let trackers = Arc::default();
     let backoff = Arc::new(Mutex::new(Duration::from_millis(10)));
     let meeting: Arc<Meeting> = Arc::default();
-    let manager = InstanceManager::new(Box::new(TestSpawner {
-        modes: Arc::clone(&modes),
-        launches: Arc::clone(&launches),
-        resumed: Arc::clone(&resumed),
-        pause: Arc::new(PauseGate {
-            entered: Mutex::new(entered_tx),
-            release: Mutex::new(release_rx),
+    let manager = InstanceManager::new(
+        Box::new(TestSpawner {
+            modes: Arc::clone(&modes),
+            launches: Arc::clone(&launches),
+            resumed: Arc::clone(&resumed),
+            pause: Arc::new(PauseGate {
+                entered: Mutex::new(entered_tx),
+                release: Mutex::new(release_rx),
+            }),
+            reports: tx,
+            timings: fast(),
+            backoff: Arc::clone(&backoff),
+            meeting: Arc::clone(&meeting),
+            trackers: Arc::clone(&trackers),
         }),
-        reports: tx,
-        timings: fast(),
-        backoff: Arc::clone(&backoff),
-        meeting: Arc::clone(&meeting),
-        trackers: Arc::clone(&trackers),
-    }));
+        app_dir,
+    );
     Rig {
         manager,
         reports,
@@ -1168,7 +1176,13 @@ fn a_start_past_the_last_number_is_refused_never_given_a_used_id() {
     };
     let ticket = source.prepare().unwrap().ticket;
     assert_eq!(
-        source.commit(ticket),
+        source.commit(ticket, &mut || {
+            assert!(matches!(
+                board.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            Ok(())
+        }),
         Ok(LaunchId {
             incarnation: 7,
             number: u64::MAX
@@ -1176,12 +1190,202 @@ fn a_start_past_the_last_number_is_refused_never_given_a_used_id() {
     );
     let ticket = source.prepare().unwrap().ticket;
     assert_eq!(
-        source.commit(ticket),
+        source.commit(ticket, &mut || Ok(())),
         Err(Discard::Refused(ErrorKind::LaunchFailed))
     );
     let board = lock(&board);
     assert_eq!(board.slots[&7].launches, u64::MAX);
     assert_eq!(board.slots[&7].applied.as_ref().unwrap().0.number, u64::MAX);
+}
+
+#[test]
+fn persisted_intents_gate_manager_actions_and_survive_settings_changes() {
+    let dir = deletions::tests::Dir::new();
+    assert_eq!(
+        deletions::add(&dir.0, A, &Pending::new()).outcome,
+        RecordOutcome::Recorded
+    );
+    assert_eq!(
+        deletions::add(&dir.0, C, &Pending::new()).outcome,
+        RecordOutcome::Recorded
+    );
+    let mut rig = rig_in(&dir.0);
+    let pending = Err(Refusal::DeletionBlocked(DeletionBlock::Pending));
+    rig.manager.apply(&two());
+    let first = status_of(&rig.manager, A).incarnation;
+    assert_eq!(rig.manager.start(A), pending);
+    assert_eq!(rig.manager.restart(A), pending);
+    assert_eq!(
+        rig.manager
+            .start_all_targets()
+            .iter()
+            .map(|entry| entry.saved.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![B]
+    );
+    assert_eq!(rig.manager.autostart(), vec![B]);
+    rig.until("B running", |m| is(m, B, ServerState::Running));
+    rig.manager.stop(B).unwrap();
+    rig.until("B stopped", |m| is(m, B, ServerState::Stopped));
+    assert_eq!(rig.manager.start_all(), vec![B]);
+
+    let mut changed = moved(two(), 0, r"D:\Elsewhere\a.sqlite3");
+    changed.instances[0].name = "Renamed".into();
+    changed.instances[0].listen_port = 8768;
+    rig.manager.apply(&changed);
+    assert_eq!(status_of(&rig.manager, A).hold, Some(Hold::TargetChanged));
+    assert_eq!(rig.manager.start(A), pending);
+    rig.manager.load_failed("settings_invalid_json");
+    assert_eq!(rig.manager.start(A), pending);
+    rig.manager
+        .apply(&settings(vec![two().instances[1].clone()]));
+    assert_eq!(status_of(&rig.manager, A).hold, Some(Hold::Removed));
+    rig.manager.apply(&two());
+    assert_ne!(status_of(&rig.manager, A).incarnation, first);
+    assert_eq!(status_of(&rig.manager, A).hold, None);
+    assert_eq!(rig.manager.start(A), pending);
+
+    let mut with_orphan = two();
+    with_orphan
+        .instances
+        .push(instance(C, "Former orphan", 8767));
+    rig.manager.apply(&with_orphan);
+    assert_eq!(rig.manager.start(C), pending);
+    assert!(rig.launches_of(A).is_empty() && rig.launches_of(C).is_empty());
+    assert!(finish_all(
+        rig.manager.begin_quit(),
+        Instant::now() + Duration::from_secs(5)
+    ));
+}
+
+#[test]
+fn a_deletion_intent_blocks_a_running_servers_restart_and_its_next_crash_recovery() {
+    let dir = deletions::tests::Dir::new();
+    let mut rig = rig_in(&dir.0);
+    *rig.backoff.lock().unwrap() = Duration::from_millis(400);
+    rig.mode(A, Mode::Crash);
+    rig.manager.apply(&two());
+    rig.manager.start(A).unwrap();
+    // The start is committed, so recording must leave the current process alone.
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    let gate = rig.manager.deletion_gate();
+    assert_eq!(gate.record(&dir.0, A), RecordOutcome::Recorded);
+    assert!(is(&rig.manager, A, ServerState::Running));
+    assert_eq!(
+        rig.manager.restart(A),
+        Err(Refusal::DeletionBlocked(DeletionBlock::Pending))
+    );
+    rig.until("crash recovery refused by Board prepare", |m| {
+        is(
+            m,
+            A,
+            ServerState::Error(ErrorKind::DeletionBlocked(DeletionBlock::Pending)),
+        )
+    });
+    assert_eq!(rig.launches_of(A).len(), 1);
+    assert_eq!(rig.resumed_of(A), 1);
+    rig.manager.stop(A).unwrap();
+    rig.until("A error acknowledged", |m| is(m, A, ServerState::Stopped));
+    assert!(finish_all(
+        rig.manager.begin_quit(),
+        Instant::now() + Duration::from_secs(5)
+    ));
+}
+
+#[test]
+fn intent_reservation_rejects_prepared_commit_while_persistence_is_in_flight() {
+    let dir = deletions::tests::Dir::new();
+    let mut rig = rig_in(&dir.0);
+    rig.manager.apply(&two());
+    rig.mode(A, Mode::Paused);
+    rig.manager.start(A).unwrap();
+    rig.wait_entered(A);
+    let gate = rig.manager.deletion_gate();
+    let outcome = gate.record_with(A, |required| {
+        assert_eq!(deletions::read(&dir.0), Ok(None));
+        assert_eq!(
+            rig.manager.start(A),
+            Err(Refusal::DeletionBlocked(DeletionBlock::Pending))
+        );
+        // The child already exists suspended. Its actual commit is attempted before the write.
+        rig.release();
+        rig.until("prepared launch refused at deletion commit check", |m| {
+            let status = status_of(m, A);
+            status.snapshot.state
+                == ServerState::Error(ErrorKind::DeletionBlocked(DeletionBlock::Pending))
+                || status.snapshot.state == ServerState::Running
+        });
+        assert_eq!(
+            rig.resumed_of(A),
+            0,
+            "a prepared child resumed during persistence"
+        );
+        let status = status_of(&rig.manager, A);
+        assert_eq!(
+            status.snapshot.state,
+            ServerState::Error(ErrorKind::DeletionBlocked(DeletionBlock::Pending))
+        );
+        assert_eq!(status.snapshot.launch, None);
+        assert_eq!(
+            status.snapshot.generation,
+            crate::state::RunningGeneration::None
+        );
+        deletions::add(&dir.0, A, required)
+    });
+    assert_eq!(outcome, RecordOutcome::Recorded);
+    assert!(deletions::read(&dir.0).unwrap().unwrap().contains(A));
+}
+
+#[test]
+fn failed_and_unknown_intent_writes_keep_their_start_gates_and_allow_stop_and_quit() {
+    let dir = deletions::tests::Dir::new();
+    let mut rig = rig_in(&dir.0);
+    rig.manager.apply(&two());
+    rig.manager.start(B).unwrap();
+    rig.until("B running", |m| is(m, B, ServerState::Running));
+    let gate = rig.manager.deletion_gate();
+    assert_eq!(
+        gate.record_with(A, |_| Update {
+            outcome: RecordOutcome::Failed,
+            observed: Some(Pending::new()),
+        }),
+        RecordOutcome::Failed
+    );
+    assert_eq!(
+        rig.manager.start(A),
+        Err(Refusal::DeletionBlocked(DeletionBlock::Pending))
+    );
+    assert!(!rig.manager.deletions_unavailable());
+    assert!(is(&rig.manager, B, ServerState::Running));
+    assert_eq!(
+        gate.record_with(A, |_| Update {
+            outcome: RecordOutcome::Unknown,
+            observed: None,
+        }),
+        RecordOutcome::Unknown
+    );
+    assert!(rig.manager.deletions_unavailable());
+    assert_eq!(gate.record(&dir.0, A), RecordOutcome::Unavailable);
+    rig.manager.apply(&two());
+    for id in [A, B] {
+        assert_eq!(
+            rig.manager.start(id),
+            Err(Refusal::DeletionBlocked(DeletionBlock::Unavailable))
+        );
+        assert_eq!(
+            rig.manager.restart(id),
+            Err(Refusal::DeletionBlocked(DeletionBlock::Unavailable))
+        );
+    }
+    assert!(rig.manager.start_all().is_empty());
+    assert!(rig.manager.autostart().is_empty());
+    assert!(is(&rig.manager, B, ServerState::Running));
+    rig.manager.stop(B).unwrap();
+    rig.until("B stopped", |m| is(m, B, ServerState::Stopped));
+    assert!(finish_all(
+        rig.manager.begin_quit(),
+        Instant::now() + Duration::from_secs(5)
+    ));
 }
 
 #[test]

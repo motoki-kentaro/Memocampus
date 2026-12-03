@@ -105,8 +105,8 @@ pub struct Prepared {
 ///    the instance is held). Nothing is created when it refuses.
 /// 2. `commit`, after the process was created suspended and before it runs: whether that start
 ///    still stands. This is the **commit boundary**: a change the source accepted before `commit`
-///    makes it refuse, and the child is ended without ever having run; a change accepted after it
-///    finds the child running and is followed by a command (a stop) that ends it.
+///    makes it refuse, and the child is ended without ever having run. A change accepted after
+///    commit finds a resumed child and can issue a stop if the operation calls for one.
 ///
 /// A source must decide each step in one critical section of its own state, so that no change is
 /// seen half made.
@@ -118,7 +118,12 @@ pub struct Prepared {
 /// record no snapshot ever carries.)
 pub trait LaunchSource: Send {
     fn prepare(&mut self) -> Result<Prepared, Discard>;
-    fn commit(&mut self, ticket: u64) -> Result<LaunchId, Discard>;
+    /// On approval, call `resume` once inside the source's commit critical section.
+    fn commit(
+        &mut self,
+        ticket: u64,
+        resume: &mut dyn FnMut() -> Result<(), Discard>,
+    ) -> Result<LaunchId, Discard>;
 }
 
 /// A plain function is a source whose answer never goes stale: it refuses in `prepare` or never.
@@ -131,7 +136,12 @@ where
             .map(|spec| Prepared { spec, ticket: 0 })
             .map_err(Discard::Refused)
     }
-    fn commit(&mut self, _ticket: u64) -> Result<LaunchId, Discard> {
+    fn commit(
+        &mut self,
+        _ticket: u64,
+        resume: &mut dyn FnMut() -> Result<(), Discard>,
+    ) -> Result<LaunchId, Discard> {
+        resume()?;
         Ok(LaunchId::UNRECORDED)
     }
 }
@@ -580,8 +590,7 @@ impl Core {
     /// 4. the commit boundary, under the intent lock (and, inside it, the source's): outdated now,
     ///    or refused by the source's commit → the child is ended without having run; otherwise it
     ///    is resumed before the lock is let go and is this supervisor's live child. A stop sent
-    ///    after this point is queued behind a running child and ends it; a change of the source
-    ///    after it is followed by the manager's stop, which does the same.
+    ///    after this point is queued behind a running child and ends it.
     fn start(&mut self, stamp: u64) {
         if self.outdated(stamp) {
             return;
@@ -607,10 +616,9 @@ impl Core {
         let verdict = if guard.outdated(stamp) {
             Err(Discard::Superseded)
         } else {
-            self.source.commit(prepared.ticket).and_then(|launch| {
+            self.source.commit(prepared.ticket, &mut || {
                 child
                     .resume()
-                    .map(|()| launch)
                     .map_err(|_| Discard::Refused(ErrorKind::LaunchFailed))
             })
         };
@@ -1644,7 +1652,11 @@ mod tests {
                     ticket: 1,
                 })
             }
-            fn commit(&mut self, _ticket: u64) -> Result<LaunchId, Discard> {
+            fn commit(
+                &mut self,
+                _ticket: u64,
+                _resume: &mut dyn FnMut() -> Result<(), Discard>,
+            ) -> Result<LaunchId, Discard> {
                 Err(Discard::Refused(ErrorKind::Held(
                     "instance_target_changed".into(),
                 )))
@@ -1954,11 +1966,16 @@ mod tests {
                     ticket: 0,
                 })
             }
-            fn commit(&mut self, _ticket: u64) -> Result<LaunchId, Discard> {
+            fn commit(
+                &mut self,
+                _ticket: u64,
+                resume: &mut dyn FnMut() -> Result<(), Discard>,
+            ) -> Result<LaunchId, Discard> {
                 if let Some(entered) = self.0.lock().unwrap().take() {
                     let _ = entered.send(());
                     let _ = self.1.lock().unwrap().recv_timeout(Duration::from_secs(5));
                 }
+                resume()?;
                 Ok(LaunchId::UNRECORDED)
             }
         }
@@ -2011,7 +2028,12 @@ mod tests {
                 ticket: 0,
             })
         }
-        fn commit(&mut self, _ticket: u64) -> Result<LaunchId, Discard> {
+        fn commit(
+            &mut self,
+            _ticket: u64,
+            resume: &mut dyn FnMut() -> Result<(), Discard>,
+        ) -> Result<LaunchId, Discard> {
+            resume()?;
             let number = self.0.fetch_add(1, Ordering::SeqCst) as u64 + 1;
             Ok(LaunchId {
                 incarnation: 7,

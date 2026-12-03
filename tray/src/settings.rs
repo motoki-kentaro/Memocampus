@@ -501,7 +501,7 @@ pub fn save(app_dir: &Path, settings: &Settings) -> Result<(), SettingsError> {
         Err(SettingsError::Io) => return Err(SettingsError::Io),
         Err(_) => return Err(SettingsError::WouldOverwrite),
     }
-    let temp = write_temp(app_dir, &bytes).map_err(|_| SettingsError::Io)?;
+    let temp = write_temp(app_dir, "tray-settings", &bytes).map_err(|_| SettingsError::Io)?;
     put_in_place(temp, app_dir, Place::Replace).map_err(|_| SettingsError::Io)
 }
 
@@ -509,12 +509,20 @@ pub fn save(app_dir: &Path, settings: &Settings) -> Result<(), SettingsError> {
 /// a save ever removes (review round 1, S2C4-02). A name that was taken already belongs to someone
 /// else and is never touched. (A program of the same user that replaces our file under our name
 /// after we made it is not defended against: what is removed is the name we created.)
-struct TempFile(PathBuf);
+pub(crate) struct TempFile(PathBuf);
 
 impl TempFile {
     /// Removes it (it was not put in place).
-    fn discard(self) {
+    pub(crate) fn discard(self) {
         let _ = fs::remove_file(&self.0);
+    }
+
+    pub(crate) fn place(self, target: &Path, replace_existing: bool) -> io::Result<()> {
+        let result = rename(&self.0, target, replace_existing);
+        if result.is_err() {
+            self.discard();
+        }
+        result
     }
 }
 
@@ -525,7 +533,7 @@ static TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// Candidate names of a temporary file beside the settings file (same directory, so the rename is
 /// one volume's): the process, the time and a number of this process; `TEMP_NAMES` at most.
-fn temp_names(app_dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+fn temp_names<'a>(app_dir: &'a Path, stem: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
@@ -533,16 +541,16 @@ fn temp_names(app_dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     (0..TEMP_NAMES).map(move |_| {
         let number = TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         app_dir.join(format!(
-            "tray-settings.{}.{nanos}.{number}.tmp",
+            "{stem}.{}.{nanos}.{number}.tmp",
             std::process::id()
         ))
     })
 }
 
 /// Writes `bytes` to a new temporary file beside the settings file, flushed to the disk.
-fn write_temp(app_dir: &Path, bytes: &[u8]) -> io::Result<TempFile> {
+pub(crate) fn write_temp(app_dir: &Path, stem: &str, bytes: &[u8]) -> io::Result<TempFile> {
     fs::create_dir_all(app_dir)?;
-    write_temp_in(temp_names(app_dir), bytes, |file, bytes| {
+    write_temp_in(temp_names(app_dir, stem), bytes, |file, bytes| {
         file.write_all(bytes)?;
         file.sync_all()
     })
@@ -597,15 +605,12 @@ enum Place {
 /// existing one only for `Place::Replace`). On an error it is removed; the old file is whole (the
 /// rename is atomic). On success nothing is removed (the temporary name is gone).
 fn put_in_place(temp: TempFile, app_dir: &Path, place: Place) -> io::Result<()> {
-    let result = if crate::fault::take(crate::fault::Fault::SettingsReplaceFail) {
+    if crate::fault::take(crate::fault::Fault::SettingsReplaceFail) {
+        temp.discard();
         Err(io::Error::other("self-test: the replace fails"))
     } else {
-        rename(&temp.0, &path(app_dir), place == Place::Replace)
-    };
-    if result.is_err() {
-        temp.discard();
+        temp.place(&path(app_dir), place == Place::Replace)
     }
-    result
 }
 
 #[cfg(test)]
@@ -681,7 +686,7 @@ fn save_over_using(
         Err(refusal) => return SaveOutcome::Refused(refusal),
     };
     let temp = fs::create_dir_all(app_dir)
-        .and_then(|()| write_temp_in(temp_names(app_dir), &bytes, write));
+        .and_then(|()| write_temp_in(temp_names(app_dir, "tray-settings"), &bytes, write));
     let Ok(temp) = temp else {
         // Nothing was replaced: whatever is there is as it was.
         return SaveOutcome::Failed;

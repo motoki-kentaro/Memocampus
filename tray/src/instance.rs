@@ -1,10 +1,8 @@
 //! One tray per application directory (Issue #67).
 //!
-//! A named mutex `Local\Memocampus.Tray.<hash of the application directory>`. `Local\` is the
-//! Windows session namespace: two sessions of one user (fast user switching, a remote session) each
-//! get a tray, and the second one's server then meets the first one's port and reports
-//! `port_in_use` instead of taking it. Different application directories (the isolated ones the
-//! tests use) never collide. The mutex is only an existence marker: it is never waited on or
+//! A named mutex `Global\Memocampus.Tray.<hash of the application directory>`. The namespace
+//! spans Windows sessions so two trays using the same AppDir spelling cannot use independent
+//! in-memory deletion gates. The mutex is only an existence marker: it is never waited on or
 //! owned for locking, so nothing can block behind it, and it disappears with its last handle,
 //! including when the tray is killed.
 
@@ -29,7 +27,7 @@ fn normalized(app_dir: &Path) -> String {
 
 pub fn mutex_name(app_dir: &Path) -> String {
     format!(
-        "Local\\Memocampus.Tray.{:016x}",
+        "Global\\Memocampus.Tray.{:016x}",
         fnv1a(normalized(app_dir).as_bytes())
     )
 }
@@ -78,10 +76,10 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn the_name_is_in_the_session_namespace_and_fixed_for_a_directory() {
+    fn the_name_spans_sessions_and_is_fixed_for_a_directory() {
         let name = mutex_name(Path::new("C:\\Users\\a\\AppData\\Local\\Memocampus"));
-        assert!(name.starts_with("Local\\Memocampus.Tray."));
-        assert_eq!(name.len(), "Local\\Memocampus.Tray.".len() + 16);
+        assert!(name.starts_with("Global\\Memocampus.Tray."));
+        assert_eq!(name.len(), "Global\\Memocampus.Tray.".len() + 16);
         assert_eq!(
             name,
             mutex_name(Path::new("C:\\Users\\a\\AppData\\Local\\Memocampus"))

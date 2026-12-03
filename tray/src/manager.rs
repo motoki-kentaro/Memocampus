@@ -45,7 +45,7 @@
 //! Concurrency (Slice 2B, review round 1). Everything a start depends on is on one **board**, behind
 //! one lock: for every supervisor (by incarnation) its instance's saved settings, its hold, whether
 //! it is retired, the supervisors of the same instance it must wait for, and what it last started
-//! with; and, for all, whether the settings file is usable and whether the tray is quitting.
+//! with; and, for all, settings usability, deletion intents by instance ID and quitting.
 //!
 //! - The manager changes the board only in single critical sections (`write_board`): a reload is
 //!   decided first and written at once, so a supervisor never sees a target without its hold, nor
@@ -54,10 +54,12 @@
 //!   process, and after creating it suspended and before letting it run (the commit). A change that
 //!   withdraws the right to start (a hold, a removal, an unusable file, the quit) bumps the slot's
 //!   epoch, so a start prepared before it is never committed after it: its child is ended without
-//!   having run. A start committed before it is running when the manager then sends its stop.
+//!   having run. Deletion reservations are checked under the Board lock at both steps and persist
+//!   for this Tray run. The commit and the child's resume share that lock.
 //! - Lock order: the board lock is the only lock the manager and the sources take, and nothing is
 //!   waited for under it (no process is created or stopped, no supervisor is spawned or joined,
-//!   no command is sent while it is held). A supervisor's snapshot lock is never taken under it.
+//!   no command is sent while it is held). The supervisor takes its command lock before the
+//!   Board lock at commit. A supervisor's snapshot lock is never taken under the Board lock.
 //! - A removed instance's supervisor is retired for good: its slot stays retired (a new
 //!   incarnation gets a new slot), it is asked to quit (irreversible), and an instance named again
 //!   gets a new supervisor that starts nothing until every earlier supervisor of that id has ended
@@ -74,12 +76,14 @@
 //! nothing applied. The commit boundary and the lock order are unchanged: the id is issued inside
 //! the commit's existing critical section.
 
-use crate::settings::{same_target, Instance, SaveOutcome, Settings};
-use crate::state::{ErrorKind, LaunchId, ServerState, Snapshot};
+use crate::deletions::{self, Pending, RecordOutcome, Update};
+use crate::settings::{is_instance_id, same_target, Instance, SaveOutcome, Settings};
+use crate::state::{DeletionBlock, ErrorKind, LaunchId, ServerState, Snapshot};
 use crate::supervisor::{
     Command, Discard, Finish, LaunchSource, LaunchSpec, Prepared, SpecSource, Supervisor, Tracker,
 };
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -109,6 +113,7 @@ impl Hold {
 pub enum Refusal {
     UnknownInstance,
     Held(Hold),
+    DeletionBlocked(DeletionBlock),
     SettingsUnusable,
     Quitting,
     /// A restart of a server that does not run (it would be a start in disguise).
@@ -164,10 +169,32 @@ struct Board {
     /// The code of a settings file that cannot be used.
     unusable: Option<String>,
     quitting: bool,
+    deletions_unavailable: bool,
+    /// Confirmed on disk. The lifetime of these IDs is independent of the slots.
+    deletions: Pending,
+    /// In flight, or a failed add still blocked for this Tray run.
+    recording: Pending,
     slots: HashMap<Incarnation, Slot>,
 }
 
 impl Board {
+    fn deletion_block(&self, id: &str) -> Option<DeletionBlock> {
+        if self.deletions_unavailable {
+            Some(DeletionBlock::Unavailable)
+        } else if self.deletions.contains(id) || self.recording.contains(id) {
+            Some(DeletionBlock::Pending)
+        } else {
+            None
+        }
+    }
+
+    fn check_deletion(&self, slot: &Slot) -> Result<(), Discard> {
+        match self.deletion_block(&slot.instance.id) {
+            Some(reason) => Err(Discard::Refused(ErrorKind::DeletionBlocked(reason))),
+            None => Ok(()),
+        }
+    }
+
     /// Whether the supervisor `incarnation` may start now, and from which slot.
     fn verdict(&self, incarnation: Incarnation) -> Result<&Slot, Discard> {
         let removed = || Discard::Refused(ErrorKind::Held(Hold::Removed.code().into()));
@@ -203,6 +230,60 @@ fn lock(board: &SharedBoard) -> MutexGuard<'_, Board> {
     board.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Shared with the operations thread for 2C-6D. Record before any deletion side effects.
+pub struct DeletionGate {
+    board: SharedBoard,
+    app_dir: PathBuf,
+}
+
+impl DeletionGate {
+    pub(crate) fn record(&self, app_dir: &Path, id: &str) -> RecordOutcome {
+        if app_dir != self.app_dir {
+            return RecordOutcome::Unavailable;
+        }
+        self.record_with(id, |required| deletions::add(app_dir, id, required))
+    }
+
+    fn record_with(&self, id: &str, persist: impl FnOnce(&Pending) -> Update) -> RecordOutcome {
+        if !is_instance_id(id) {
+            return RecordOutcome::InvalidId;
+        }
+        let required = {
+            let mut board = lock(&self.board);
+            if board.quitting {
+                return RecordOutcome::Quitting;
+            }
+            if board.deletions_unavailable {
+                return RecordOutcome::Unavailable;
+            }
+            board.recording.insert(id.into());
+            board.deletions.clone()
+        };
+        // The target is gated before any disk I/O. No Board lock is held during persistence.
+        let update = persist(&required);
+        let mut board = lock(&self.board);
+        if let Some(observed) = update.observed {
+            board.deletions.extend(observed);
+        }
+        match update.outcome {
+            RecordOutcome::Recorded => {
+                board.recording.remove(id);
+            }
+            RecordOutcome::Unavailable | RecordOutcome::Unknown => {
+                board.deletions_unavailable = true;
+            }
+            _ => {}
+        }
+        // A confirmed failure or contention leaves the target blocked and allows a retry.
+        // Unknown/unavailable latches the global gate until a new Tray reads disk at startup.
+        match update.outcome {
+            RecordOutcome::Recorded if board.quitting => RecordOutcome::Quitting,
+            RecordOutcome::Recorded if board.deletions_unavailable => RecordOutcome::Unavailable,
+            outcome => outcome,
+        }
+    }
+}
+
 /// The source of one supervisor: its slot on the board.
 struct BoardSource {
     board: SharedBoard,
@@ -215,6 +296,7 @@ impl LaunchSource for BoardSource {
     fn prepare(&mut self) -> Result<Prepared, Discard> {
         let board = lock(&self.board);
         let slot = board.verdict(self.incarnation)?;
+        board.check_deletion(slot)?;
         self.prepared = Some((slot.epoch, slot.instance.clone()));
         Ok(Prepared {
             spec: LaunchSpec {
@@ -227,10 +309,16 @@ impl LaunchSource for BoardSource {
     /// The commit boundary (unchanged), and the start's id: issued here, under the same lock, and
     /// recorded with what the start was given. A number is never used twice within an incarnation:
     /// past the last one the start is refused, never wrapped.
-    fn commit(&mut self, ticket: u64) -> Result<LaunchId, Discard> {
+    fn commit(
+        &mut self,
+        ticket: u64,
+        resume: &mut dyn FnMut() -> Result<(), Discard>,
+    ) -> Result<LaunchId, Discard> {
         let mut board = lock(&self.board);
         let prepared = self.prepared.take();
-        let epoch = board.verdict(self.incarnation)?.epoch;
+        let slot = board.verdict(self.incarnation)?;
+        board.check_deletion(slot)?;
+        let epoch = slot.epoch;
         let Some((_, instance)) = prepared.filter(|(at, _)| *at == ticket && epoch == ticket)
         else {
             return Err(Discard::Superseded);
@@ -247,6 +335,8 @@ impl LaunchSource for BoardSource {
             number,
         };
         slot.applied = Some((launch, instance));
+        // Linearize the actual resume against an intent reservation, under the Board lock.
+        resume()?;
         Ok(launch)
     }
 }
@@ -277,6 +367,7 @@ pub struct Status {
     pub saved: Instance,
     pub snapshot: Snapshot,
     pub hold: Option<Hold>,
+    pub deletion_block: Option<DeletionBlock>,
     /// What its running server was started with, as far as it is known (Slice 2C-3, review round
     /// 1): decided under the board's lock, from the start the supervisor's report names.
     pub applied: AppliedSettings,
@@ -405,6 +496,7 @@ pub struct InstanceManager {
     next_incarnation: Incarnation,
     retiring: Vec<Retiring>,
     board: SharedBoard,
+    app_dir: PathBuf,
     /// A valid settings file has been applied at least once.
     loaded: bool,
     quitting: bool,
@@ -416,19 +508,36 @@ pub struct InstanceManager {
 }
 
 impl InstanceManager {
-    pub fn new(spawner: Box<dyn Spawner>) -> Self {
+    pub fn new(spawner: Box<dyn Spawner>, app_dir: &Path) -> Self {
+        let mut board = Board::default();
+        match deletions::read(app_dir) {
+            Ok(pending) => board.deletions = pending.unwrap_or_default(),
+            Err(_) => board.deletions_unavailable = true,
+        }
         Self {
             spawner,
             entries: Vec::new(),
             next_incarnation: 1,
             retiring: Vec::new(),
-            board: Arc::default(),
+            board: Arc::new(Mutex::new(board)),
+            app_dir: app_dir.to_path_buf(),
             loaded: false,
             quitting: false,
             layout: 0,
             #[cfg(test)]
             hook: None,
         }
+    }
+
+    pub fn deletion_gate(&self) -> DeletionGate {
+        DeletionGate {
+            board: Arc::clone(&self.board),
+            app_dir: self.app_dir.clone(),
+        }
+    }
+
+    pub fn deletions_unavailable(&self) -> bool {
+        lock(&self.board).deletions_unavailable
     }
 
     /// The only way the manager changes the board: one critical section, nothing waited for in it.
@@ -765,21 +874,22 @@ impl InstanceManager {
         if entry.removed {
             return Err(Refusal::Held(Hold::Removed));
         }
+        let board = lock(&self.board);
+        if let Some(reason) = board.deletion_block(id) {
+            return Err(Refusal::DeletionBlocked(reason));
+        }
         if let Some(hold) = entry.hold {
             return Err(Refusal::Held(hold));
         }
+        if board.unusable.is_some() {
+            return Err(Refusal::SettingsUnusable);
+        }
+        if board
+            .slots
+            .get(&entry.incarnation)
+            .is_some_and(Slot::waits_for_previous)
         {
-            let board = lock(&self.board);
-            if board.unusable.is_some() {
-                return Err(Refusal::SettingsUnusable);
-            }
-            if board
-                .slots
-                .get(&entry.incarnation)
-                .is_some_and(Slot::waits_for_previous)
-            {
-                return Err(Refusal::PreviousNotEnded);
-            }
+            return Err(Refusal::PreviousNotEnded);
         }
         entry
             .supervisor
@@ -823,14 +933,15 @@ impl InstanceManager {
 
     /// The instances Start All would start: stopped or in error, not held, settings usable.
     fn start_all_targets(&self) -> Vec<&Entry> {
-        if self.quitting || self.settings_error().is_some() {
+        let board = lock(&self.board);
+        if board.quitting || board.unusable.is_some() {
             return Vec::new();
         }
-        let board = lock(&self.board);
         self.entries
             .iter()
             .filter(|entry| {
                 !entry.removed
+                    && board.deletion_block(&entry.saved.id).is_none()
                     && entry.hold.is_none()
                     && entry.supervisor.is_some()
                     && !board
@@ -876,13 +987,10 @@ impl InstanceManager {
     /// At the tray's start, once: the instances whose `server_autostart` is on. Each start is its
     /// own; one that fails says so in its own state and keeps no other from starting.
     pub fn autostart(&self) -> Vec<String> {
-        if self.quitting || self.settings_error().is_some() {
-            return Vec::new();
-        }
         let mut started = Vec::new();
         for entry in &self.entries {
-            if entry.saved.server_autostart && entry.hold.is_none() && !entry.removed {
-                if let Some(supervisor) = &entry.supervisor {
+            if entry.saved.server_autostart {
+                if let Ok(supervisor) = self.startable(&entry.saved.id) {
                     supervisor.send(Command::Start);
                     started.push(entry.saved.id.clone());
                 }
@@ -935,6 +1043,7 @@ impl InstanceManager {
                     saved: entry.saved.clone(),
                     snapshot: entry.snapshot.clone(),
                     hold: entry.hold,
+                    deletion_block: board.deletion_block(&entry.saved.id),
                     applied,
                     restart_needed,
                     hosts_changed,

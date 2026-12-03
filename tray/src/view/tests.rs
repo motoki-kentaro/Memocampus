@@ -39,6 +39,7 @@ fn status(id: &str, name: &str, port: u16, state: ServerState) -> Status {
         saved: instance(id, name, port),
         snapshot,
         hold: None,
+        deletion_block: None,
         applied,
         restart_needed: false,
         hosts_changed: false,
@@ -51,6 +52,7 @@ fn inputs(instances: Vec<Status>) -> Inputs {
     Inputs {
         instances,
         settings_note: SettingsNote::InForce,
+        deletions_unavailable: false,
         autostart_setting: true,
         autostart: Autostart::Registered(Approval::Enabled),
         last_error: None,
@@ -58,6 +60,43 @@ fn inputs(instances: Vec<Status>) -> Inputs {
         quitting: false,
         dialog: DialogShown::None,
         app_dir: PathBuf::from(r"C:\Users\x\AppData\Local\Memocampus"),
+    }
+}
+
+#[test]
+fn deletion_status_is_localized_separately_from_liveness_and_stop_remains_available() {
+    let mut data = inputs(vec![
+        status(A, "Personal", 8765, ServerState::Running),
+        status(B, "Work", 8766, ServerState::Stopped),
+    ]);
+    for lang in [Lang::Ja, Lang::En] {
+        data.instances[0].deletion_block = Some(DeletionBlock::Pending);
+        data.instances[1].deletion_block = None;
+        data.deletions_unavailable = false;
+        let current = view(&data, lang);
+        assert_eq!(current.instances[0].note, t(lang, Key::DeletionPending));
+        assert_eq!(current.icon, IconKind::Running);
+        assert!(!current.instances[0].restart && current.instances[0].stop);
+        assert!(current.start_all && current.instances[1].start);
+        data.deletions_unavailable = true;
+        for status in &mut data.instances {
+            status.deletion_block = Some(DeletionBlock::Unavailable);
+        }
+        let current = view(&data, lang);
+        assert!(current
+            .settings_note
+            .contains(&t(lang, Key::DeletionUnavailable)));
+        assert_eq!(
+            current.instances[0].status,
+            fill(
+                lang,
+                Key::StatusLine,
+                &[("state", &t(lang, Key::StateRunning))]
+            )
+        );
+        assert_eq!(current.instances[0].note, t(lang, Key::DeletionUnavailable));
+        assert!(!current.start_all && !current.instances[1].start);
+        assert!(!current.instances[0].restart && current.stop_all && current.quit);
     }
 }
 

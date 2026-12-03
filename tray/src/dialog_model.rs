@@ -1268,6 +1268,7 @@ mod tests {
                 ..Snapshot::initial()
             },
             hold: None,
+            deletion_block: None,
             applied: AppliedSettings::NotRunning,
             restart_needed: false,
             hosts_changed: false,

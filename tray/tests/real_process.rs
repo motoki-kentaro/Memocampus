@@ -342,7 +342,11 @@ fn a_start_withdrawn_at_the_commit_never_lets_the_real_server_run() {
                 ticket: 0,
             })
         }
-        fn commit(&mut self, _ticket: u64) -> Result<LaunchId, Discard> {
+        fn commit(
+            &mut self,
+            _ticket: u64,
+            _resume: &mut dyn FnMut() -> Result<(), Discard>,
+        ) -> Result<LaunchId, Discard> {
             Err(Discard::Refused(ErrorKind::Held(
                 "instance_target_changed".into(),
             )))
@@ -450,6 +454,72 @@ fn tray_mode(mode: &str, extra: &[&str], app: Option<&Path>) -> TrayProcess {
         app: app_dir,
         _dir: dir,
     }
+}
+
+#[test]
+fn persisted_deletion_intent_is_applied_before_first_autostart_after_tray_restart() {
+    let dir = Temp::new("deletion-autostart");
+    let app = &dir.0;
+    write_settings(
+        app,
+        vec![
+            instance(A, "Pending", &dir.file("a.sqlite3"), 8765),
+            instance(B, "Other", &dir.file("b.sqlite3"), 8766),
+        ],
+    );
+    let intent = format!(r#"{{"version":1,"pending":[{{"instance_id":"{A}"}}]}}"#);
+    let intent_path = dir.file("tray-deletions.json");
+    fs::write(&intent_path, &intent).unwrap();
+    let mut first = tray(&[], Some(app));
+    wait_until("unaffected instance to run", || {
+        fs::read_to_string(&first.log)
+            .unwrap_or_default()
+            .contains(&format!("state=Running instance={B}"))
+    });
+    let first_starts = starts_by_instance(&first.info);
+    first.child.0.kill().unwrap();
+    first.child.0.wait().unwrap();
+    for (pid, _, _) in first_starts {
+        wait_until("Job Object to end the child", || !alive(pid));
+    }
+    let mut restarted = tray(&["--run-seconds", "2"], Some(app));
+    assert_eq!(restarted.child.0.wait().unwrap().code(), Some(0));
+    let launched = starts_by_instance(&restarted.info);
+    assert_eq!(
+        launched
+            .iter()
+            .map(|(_, id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        vec![B],
+        "startup allowed the persisted deletion target or blocked the unaffected instance",
+    );
+    assert_eq!(fs::read_to_string(intent_path).unwrap(), intent);
+}
+
+#[test]
+fn invalid_deletion_intent_file_blocks_all_first_autostart_and_allows_quit() {
+    let dir = Temp::new("deletion-unavailable");
+    let app = &dir.0;
+    write_settings(
+        app,
+        vec![
+            instance(A, "First", &dir.file("a.sqlite3"), 8765),
+            instance(B, "Second", &dir.file("b.sqlite3"), 8766),
+        ],
+    );
+    let intent_path = dir.file("tray-deletions.json");
+    fs::write(&intent_path, b"{").unwrap();
+    let mut run = tray(&["--run-seconds", "1"], Some(app));
+    assert_eq!(run.child.0.wait().unwrap().code(), Some(0));
+    assert!(
+        starts(&run.info).is_empty(),
+        "unavailable deletion file allowed an automatic start"
+    );
+    let log = fs::read_to_string(&run.log).unwrap();
+    assert!(log.contains("deletion_intents_unavailable"), "{log}");
+    assert!(log.contains("autostart instances=0"), "{log}");
+    assert!(log.contains("exit=done final=Stopped"), "{log}");
+    assert_eq!(fs::read(intent_path).unwrap(), b"{");
 }
 
 #[test]
@@ -794,7 +864,12 @@ impl LaunchSource for Numbered {
             ticket: 0,
         })
     }
-    fn commit(&mut self, _ticket: u64) -> Result<LaunchId, Discard> {
+    fn commit(
+        &mut self,
+        _ticket: u64,
+        resume: &mut dyn FnMut() -> Result<(), Discard>,
+    ) -> Result<LaunchId, Discard> {
+        resume()?;
         self.0 += 1;
         Ok(LaunchId {
             incarnation: 9,

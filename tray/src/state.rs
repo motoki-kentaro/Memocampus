@@ -7,6 +7,21 @@
 use crate::classify::Diag;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletionBlock {
+    Pending,
+    Unavailable,
+}
+
+impl DeletionBlock {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Pending => "deletion_pending",
+            Self::Unavailable => "deletion_intents_unavailable",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKind {
     /// `tray-settings.json` is not usable; the server was not started on guessed values.
@@ -35,6 +50,7 @@ pub enum ErrorKind {
     /// The instance may not be started until its change is settled (Issue #105, Slice 2B): its
     /// target changed in the settings, or it was removed from them. A fixed code.
     Held(String),
+    DeletionBlocked(DeletionBlock),
     /// The instance was removed and named again while the supervisor of its earlier form was still
     /// stopping its server (or could not confirm that its server ended): nothing is started until
     /// it has, so the two never run side by side (Issue #105, Slice 2B).
@@ -57,6 +73,7 @@ impl ErrorKind {
             Self::Crashed { .. } => "crashed".into(),
             Self::CrashLoop => "crash_loop".into(),
             Self::Held(code) => code.clone(),
+            Self::DeletionBlocked(reason) => reason.code().into(),
             Self::PreviousNotEnded => "instance_previous_not_ended".into(),
         }
     }

@@ -2401,6 +2401,7 @@ impl Ui {
         Inputs {
             instances,
             settings_note,
+            deletions_unavailable: self.manager.deletions_unavailable(),
             autostart_setting: controller
                 .map_or(Settings::default().autostart, |c| c.autostart_setting),
             autostart: controller.map_or(crate::autostart::Autostart::Unreadable, |c| c.autostart),
@@ -3651,10 +3652,24 @@ pub fn run(config: UiConfig) -> i32 {
             return 5;
         }
     };
+    // Load the deletion gate before any settings can spawn a supervisor.
+    let manager = InstanceManager::new(
+        Box::new(UiSpawner {
+            exe: config.mcp_exe.clone(),
+            extra_args: config.mcp_args.clone(),
+            wake: wake.clone(),
+            log: log.clone(),
+        }),
+        &config.app_dir,
+    );
+    if manager.deletions_unavailable() {
+        append_log(&log, "deletion_intents_unavailable");
+    }
     let first = view(
         &Inputs {
             instances: Vec::new(),
             settings_note: SettingsNote::InForce,
+            deletions_unavailable: manager.deletions_unavailable(),
             autostart_setting: Settings::default().autostart,
             autostart: crate::autostart::Autostart::Unreadable,
             last_error: None,
@@ -3665,8 +3680,8 @@ pub fn run(config: UiConfig) -> i32 {
         },
         lang,
     );
-    let icon = Icon::from_rgba(icon_rgba(IconKind::Stopped), ICON_SIZE, ICON_SIZE)
-        .expect("a 32 x 32 RGBA icon");
+    let icon =
+        Icon::from_rgba(icon_rgba(first.icon), ICON_SIZE, ICON_SIZE).expect("a 32 x 32 RGBA icon");
     let tray = match TrayIconBuilder::new()
         .with_menu(Box::new(menu.clone()))
         .with_icon(icon)
@@ -3703,14 +3718,6 @@ pub fn run(config: UiConfig) -> i32 {
         return 5;
     }
     SUBCLASSED.store(true, Ordering::SeqCst);
-
-    // One supervisor of Slice 1 per instance, made by the manager as the settings name them.
-    let manager = InstanceManager::new(Box::new(UiSpawner {
-        exe: config.mcp_exe.clone(),
-        extra_args: config.mcp_args.clone(),
-        wake: wake.clone(),
-        log: log.clone(),
-    }));
 
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("memocampus-tray.exe"));
     // Slice 2C-5: MCP administration runs the Native Host beside this executable (its full path;
@@ -3817,7 +3824,7 @@ pub fn run(config: UiConfig) -> i32 {
         rebuild_deferred: false,
         quit_gate: QuitGate::default(),
         drawing: Drawing::new(
-            Renderer::created_with(IconKind::Stopped, &first.tooltip),
+            Renderer::created_with(first.icon, &first.tooltip),
             RETRY_MAX,
         ),
         manager,

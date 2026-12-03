@@ -117,6 +117,14 @@ catalog! {
     CopyInstanceId { ja: "インスタンスIDをコピー", en: "Copy instance ID" }
     CopyTokenFile { ja: "トークンファイルの場所をコピー", en: "Copy token file location" }
     NoteInForce { ja: "設定: 反映済み", en: "Configuration: applied" }
+    DeletionPending {
+        ja: "削除処理保留中（新規起動不可）",
+        en: "Deletion pending (new starts blocked)"
+    }
+    DeletionUnavailable {
+        ja: "削除意図ファイル利用不能（新規起動不可）",
+        en: "Deletion intent file unavailable (new starts blocked)"
+    }
     NoteRestartNeeded {
         ja: "設定: 変更あり（再起動で反映）",
         en: "Configuration: changed (restart to apply)",

@@ -225,11 +225,17 @@ mod host {
         // The server executable: beside this one, as installed, unless a test says otherwise.
         let exe = args.mcp_exe.clone().unwrap_or_else(default_mcp_exe);
         let (reports, received) = mpsc::channel();
-        let mut manager = InstanceManager::new(Box::new(HeadlessSpawner {
-            exe,
-            extra_args: args.mcp_args.clone(),
-            reports,
-        }));
+        let mut manager = InstanceManager::new(
+            Box::new(HeadlessSpawner {
+                exe,
+                extra_args: args.mcp_args.clone(),
+                reports,
+            }),
+            &app_dir,
+        );
+        if manager.deletions_unavailable() {
+            write_line("deletion_intents_unavailable".into());
+        }
         match settings::load(&app_dir) {
             Ok(settings) => {
                 for change in manager.apply(&settings) {
