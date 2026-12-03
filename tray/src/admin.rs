@@ -298,6 +298,9 @@ pub enum NotStarted {
     LaunchFailed,
     /// The request could not be made (`RequestError`).
     Request(RequestError),
+    /// The saved settings had changed since the UI fixed the target.
+    SettingsChanged,
+    ControllerEnded,
 }
 
 /// Why what happened is not known.
@@ -324,6 +327,7 @@ pub enum Unknown {
     UnexpectedInvalid,
     /// The host's output or its end could not be read.
     Io,
+    ControllerEnded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -721,13 +725,22 @@ pub trait AdminRunner: Send {
 /// The UI's bookkeeping of its administration requests (for the settings dialog of a later slice):
 /// ids that are never reused, the one request in flight, and which report belongs to it.
 ///
-/// For Slice 2C-6 (not here): when the operations thread ends while a request is in flight (the
-/// quit, a panic), the UI must settle that pending request as `Unknown` (it may have run) through
-/// an API of this tracker, never drop it or report it as not done.
+/// The controller may end after accepting a request but before reporting it. The tracker retains
+/// that request for one late, correlated report, while refusing every new request.
 #[derive(Debug, Default)]
 pub struct AdminTracker {
     last_id: u64,
     pending: Option<AdminRequest>,
+    sent: bool,
+    controller_ended: bool,
+}
+
+/// The provisional result when the controller ends before reporting a pending request. A sent
+/// request may have changed durable state; this is never a proof that it did not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControllerEnd {
+    NotSent(AdminRequest),
+    Unknown(AdminRequest),
 }
 
 /// What a report is to the UI.
@@ -751,6 +764,8 @@ pub enum BeginError {
     /// Every id has been used (Round 1, S2C5-R1-06): none is reused, none wraps to 0, so no request
     /// is made any more in this run of the tray.
     Exhausted,
+    /// No further administration can be sent through this controller.
+    ControllerEnded,
 }
 
 impl AdminTracker {
@@ -764,6 +779,9 @@ impl AdminTracker {
         instance_id: String,
         vault_path: Option<String>,
     ) -> Result<AdminRequest, BeginError> {
+        if self.controller_ended {
+            return Err(BeginError::ControllerEnded);
+        }
         if self.pending.is_some() {
             return Err(BeginError::Busy);
         }
@@ -777,11 +795,49 @@ impl AdminTracker {
             vault_path,
         };
         self.pending = Some(request.clone());
+        self.sent = false;
         Ok(request)
     }
 
     pub fn pending(&self) -> Option<&AdminRequest> {
         self.pending.as_ref()
+    }
+
+    /// Called only after the operations queue accepted this exact request. A duplicate or a
+    /// different request cannot turn an unsent request into a possibly executed one.
+    pub fn mark_sent(&mut self, request: &AdminRequest) -> bool {
+        if self.controller_ended || self.pending.as_ref() != Some(request) || self.sent {
+            return false;
+        }
+        self.sent = true;
+        true
+    }
+
+    /// A locally invalid request was never queued. Free its flight without reusing its id.
+    pub fn reject_unsent(&mut self, request: &AdminRequest) -> bool {
+        if self.sent || self.pending.as_ref() != Some(request) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+
+    /// Settle the display when the controller ends. Keep a sent request for one late report, since
+    /// the controller can publish its answer just before its end notice is observed. Repeated end
+    /// notices do not replace a later answer or change the provisional result.
+    pub fn controller_ended(&mut self) -> Option<ControllerEnd> {
+        if std::mem::replace(&mut self.controller_ended, true) {
+            return None;
+        }
+        if self.sent {
+            self.pending.clone().map(ControllerEnd::Unknown)
+        } else {
+            self.pending.take().map(ControllerEnd::NotSent)
+        }
+    }
+
+    pub fn has_controller_ended(&self) -> bool {
+        self.controller_ended
     }
 
     /// The operations thread published `report`; `current_origin` is what the UI shows now.
@@ -790,6 +846,7 @@ impl AdminTracker {
             return Delivery::Stale;
         }
         self.pending = None;
+        self.sent = false;
         if current_origin == Some(report.request.origin) {
             Delivery::Current(report.clone())
         } else {

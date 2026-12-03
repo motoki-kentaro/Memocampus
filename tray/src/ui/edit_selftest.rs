@@ -226,7 +226,19 @@ pub(super) fn run(
     // Open, with its draft made from the file.
     let open = || {
         wake.send(Msg::Act(Action::OpenSettingsDialog));
-        wait_until(&dialog_open, 10) && wait_until(&|| dirty() == Some(false), 10)
+        wait_until(&dialog_open, 10)
+            && wait_until(&|| dirty() == Some(false), 10)
+            // Opening the product dialog now also starts its asynchronous publication status.
+            // Settle that read-only operation before arming a controller-operation fault for a
+            // later Save; otherwise the fault could hit the preceding status request instead.
+            && wait_until(
+                &|| {
+                    let status = text_of(dialog::control(ids::page(1, 6, 1)));
+                    status != t(lang, Key::AdminChecking)
+                        && status != t(lang, Key::AdminUnchecked)
+                },
+                10,
+            )
     };
     let statuses = || probes.statuses.lock().unwrap().clone();
     let status_of = |id: &str| statuses().into_iter().find(|s| s.id == id);

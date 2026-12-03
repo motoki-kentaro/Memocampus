@@ -552,6 +552,7 @@ fn the_tracker_makes_no_request_once_its_ids_are_used_up() {
     let mut tracker = AdminTracker {
         last_id: u64::MAX - 1,
         pending: None,
+        ..AdminTracker::default()
     };
     let last = tracker.begin(1, AdminOp::Withdraw, A.into(), None).unwrap();
     assert_eq!(last.id, u64::MAX);
@@ -577,6 +578,97 @@ fn the_tracker_makes_no_request_once_its_ids_are_used_up() {
         assert_eq!(tracker.pending(), None);
         assert_eq!(tracker.last_id, u64::MAX);
     }
+}
+
+/// Round 1, S2C5-R1-01 and -04: the start's commit, deterministically.
+#[test]
+fn controller_end_settles_unsent_and_keeps_one_late_sent_result() {
+    let mut unsent = AdminTracker::default();
+    let not_sent = unsent
+        .begin(4, AdminOp::Approve, A.into(), Some(r"C:\v.sqlite3".into()))
+        .unwrap();
+    assert_eq!(
+        unsent.controller_ended(),
+        Some(ControllerEnd::NotSent(not_sent.clone()))
+    );
+    assert_eq!(unsent.controller_ended(), None);
+    assert!(!unsent.mark_sent(&not_sent));
+    assert_eq!(
+        unsent.begin(4, AdminOp::Status, A.into(), Some(r"C:\v.sqlite3".into())),
+        Err(BeginError::ControllerEnded)
+    );
+
+    let mut sent = AdminTracker::default();
+    let request = sent.begin(5, AdminOp::Withdraw, A.into(), None).unwrap();
+    assert!(sent.mark_sent(&request));
+    assert!(!sent.mark_sent(&request));
+    assert_eq!(
+        sent.controller_ended(),
+        Some(ControllerEnd::Unknown(request.clone()))
+    );
+    assert_eq!(sent.pending(), Some(&request));
+    let report = AdminReport {
+        request: request.clone(),
+        outcome: AdminOutcome::Unknown(Unknown::Cancelled),
+    };
+    assert_eq!(
+        sent.deliver(&report, Some(5)),
+        Delivery::Current(report.clone())
+    );
+    assert_eq!(sent.deliver(&report, Some(5)), Delivery::Stale);
+    assert!(sent.has_controller_ended());
+    assert_eq!(
+        sent.begin(5, AdminOp::Withdraw, A.into(), None),
+        Err(BeginError::ControllerEnded)
+    );
+}
+
+#[test]
+fn late_result_after_controller_end_keeps_origin_correlation() {
+    let mut tracker = AdminTracker::default();
+    let request = tracker.begin(8, AdminOp::Forget, A.into(), None).unwrap();
+    let other = tracker.begin(8, AdminOp::Status, A.into(), Some(r"C:\v.sqlite3".into()));
+    assert_eq!(other, Err(BeginError::Busy));
+    assert!(tracker.mark_sent(&request));
+    assert_eq!(
+        tracker.controller_ended(),
+        Some(ControllerEnd::Unknown(request.clone()))
+    );
+    let report = AdminReport {
+        request,
+        outcome: AdminOutcome::Answered(AdminResult::Forgotten {
+            approval: ApprovalEffect::Removed,
+        }),
+    };
+    assert_eq!(
+        tracker.deliver(&report, None),
+        Delivery::OriginGone(report.clone())
+    );
+    assert_eq!(tracker.deliver(&report, Some(8)), Delivery::Stale);
+    assert_eq!(tracker.controller_ended(), None);
+}
+
+#[test]
+fn an_unsent_request_is_freed_without_reusing_its_id_or_accepting_a_late_report() {
+    let mut tracker = AdminTracker::default();
+    let first = tracker
+        .begin(1, AdminOp::Approve, A.into(), Some(r"C:\v.sqlite3".into()))
+        .unwrap();
+    assert!(tracker.reject_unsent(&first));
+    assert!(!tracker.reject_unsent(&first));
+    let second = tracker.begin(1, AdminOp::Withdraw, A.into(), None).unwrap();
+    assert_eq!(second.id, first.id + 1);
+    assert_eq!(
+        tracker.deliver(
+            &AdminReport {
+                request: first,
+                outcome: AdminOutcome::Unknown(Unknown::TimedOut),
+            },
+            Some(1)
+        ),
+        Delivery::Stale
+    );
+    assert_eq!(tracker.pending(), Some(&second));
 }
 
 /// Round 1, S2C5-R1-01 and -04: the start's commit, deterministically.

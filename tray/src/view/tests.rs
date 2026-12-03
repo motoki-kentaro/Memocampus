@@ -1036,11 +1036,17 @@ fn every_ampersand_of_a_user_text_is_shown_as_itself_in_a_menu() {
     // No catalog text carries a mnemonic of its own, so doubling a whole line never breaks one.
     // The settings dialog's own buttons (Slice 2C-4) are the exception: each carries one mnemonic
     // (Alt + its letter), and none of them is ever a menu's text (the menu's code names none).
-    const DIALOG_BUTTONS: [Key; 4] = [
+    const DIALOG_BUTTONS: [Key; 10] = [
         Key::DialogApply,
         Key::DialogAdd,
         Key::DialogDiscardNew,
         Key::DialogBrowse,
+        Key::AdminRefresh,
+        Key::AdminGrant,
+        Key::AdminRegrant,
+        Key::AdminRevoke,
+        Key::AdminConfirm,
+        Key::AdminBack,
     ];
     for lang in [Lang::Ja, Lang::En] {
         for &key in Key::ALL {

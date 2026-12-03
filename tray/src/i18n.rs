@@ -301,6 +301,46 @@ catalog! {
     FieldAllowHosts { ja: "許可Hostヘッダー", en: "Allowed Host headers" }
     FieldHostsDifference { ja: "許可Hostの差異", en: "Allowed hosts difference" }
     FieldPublication { ja: "Vault公開承認", en: "Vault publication" }
+    FieldSavedTarget { ja: "保存済みTarget", en: "Saved target" }
+    FieldTargetState { ja: "Target確認", en: "Target check" }
+    FieldApprovalGeneration { ja: "現在の承認世代", en: "Current approval generation" }
+    FieldLastAdmin { ja: "直近の管理結果", en: "Last administration result" }
+    AdminHelp { ja: "公開承認は設定保存とは別の即時操作です。実行中サーバーの承認世代と読み取り可否は未確認です。", en: "Publication is immediate and separate from saving. The running server's generation and ability to read are unverified." }
+    AdminRefresh { ja: "再確認(&H)", en: "Refres&h" }
+    AdminGrant { ja: "公開を承認(&G)", en: "&Approve" }
+    AdminRegrant { ja: "再承認(&G)", en: "Re&approve" }
+    AdminRevoke { ja: "承認を失効(&R)", en: "&Revoke" }
+    AdminConfirm { ja: "実行する(&E)", en: "&Execute" }
+    AdminBack { ja: "確認を戻る(&B)", en: "&Back" }
+    AdminConfirmResize { ja: "確認文と操作が見えるよう、ダイアログを広げてください。", en: "Enlarge the dialog so the full confirmation and action are visible." }
+    AdminUnchecked { ja: "未確認", en: "Not checked" }
+    AdminChecking { ja: "確認中…", en: "Checking…" }
+    AdminNone { ja: "公開承認なし", en: "No publication approval" }
+    AdminThisTarget { ja: "保存済みTargetの識別情報に承認あり（読み取り可否は未確認）", en: "Approved for the saved target identity (reading unverified)" }
+    AdminOtherTarget { ja: "別Targetへの承認あり", en: "Approved for another target" }
+    AdminTargetUnverified { ja: "承認記録あり・対象は確認不能", en: "Approval recorded; target unverified" }
+    AdminStatusFailed { ja: "承認状態の取得に失敗", en: "Approval status request failed" }
+    AdminStatusUnknown { ja: "承認状態を確認できません", en: "Approval status could not be confirmed" }
+    AdminTargetPresent { ja: "存在", en: "Present" }
+    AdminTargetMissing { ja: "不存在", en: "Missing" }
+    AdminTargetUnavailable { ja: "確認不能", en: "Unavailable" }
+    AdminTargetUnsupported { ja: "非対応の場所", en: "Unsupported location" }
+    AdminResultApproved { ja: "公開を承認しました。現在状態を再確認してください。", en: "Publication approved. Check the current status." }
+    AdminResultRevoked { ja: "承認と資格情報を失効しました。現在状態を再確認してください。", en: "Approval and credentials revoked. Check the current status." }
+    AdminResultRejected { ja: "操作は変更前に拒否されました", en: "Operation rejected before changes" }
+    AdminResultFailed { ja: "操作に失敗しました。副作用の可能性を確認してください", en: "Operation failed; check possible side effects" }
+    AdminResultPartial { ja: "一部のみ完了しました。資格情報の状態に注意してください", en: "Partially completed; credential state needs attention" }
+    AdminCredentialsUnknown { ja: "HTTP資格情報の状態は不明です", en: "HTTP credential state is unknown" }
+    AdminResultUnknown { ja: "操作結果は不明です。再確認しても過去操作の成否は確定しません", en: "Operation result unknown. A status check cannot prove the earlier outcome" }
+    AdminResultNotStarted { ja: "操作は開始されませんでした", en: "Operation was not started" }
+    AdminResultPriorTarget { ja: "この結果はTarget変更前の操作です: {target}", en: "This result is from an operation before the target changed: {target}" }
+    AdminResultLatestAttempt { ja: "直近の操作: {result}", en: "Latest attempt: {result}" }
+    AdminControllerEnded { ja: "設定処理が終了しました。Trayを再起動してください", en: "Configuration processing ended. Restart the tray" }
+    AdminConfirmGrant { ja: "{name} の保存済みVault {target} をMCP Serverへ読み取り公開します。別Targetの承認があれば置き換え、旧HTTP資格情報が無効になる可能性があります。新しい承認世代を発行し、稼働中Serverの従来世代は失効します。即時に永続化され、Cancelでは戻せません。", en: "Allow MCP Server to read {name}'s saved vault {target}. Any approval for another target will be replaced, and old HTTP credentials may be invalidated. This issues a new approval generation and supersedes a running server's old generation. It is immediate and durable; Cancel will not undo it." }
+    AdminConfirmReplace { ja: "別Targetの承認を置き換え、旧資格情報が無効になる可能性があります。", en: "This replaces another target's approval and may invalidate old credentials." }
+    AdminConfirmRegrant { ja: "再承認で新しい世代を発行します。稼働中Serverの従来世代は失効します。", en: "Reapproval issues a new generation and supersedes the running server's old generation." }
+    AdminConfirmRevoke { ja: "{name} の公開承認とHTTP資格情報を失効します。クライアントの接続・読み取りができなくなる可能性があります。即時操作で、Cancelでは戻せません。", en: "Revoke {name}'s approval and HTTP credentials. Clients may lose connection or reading access. This is immediate; Cancel will not undo it." }
+    AdminSaveTargetFirst { ja: "DraftのTargetが保存済みTargetと異なります。先に設定を保存してください。", en: "The draft target differs from the saved target. Save settings first." }
     FieldLastRefusal { ja: "直近の起動時の拒否", en: "Refusal at the last start" }
     FieldEndpoint { ja: "HTTPエンドポイント", en: "HTTP endpoint" }
     FieldConnectState { ja: "接続情報の適用状態", en: "Connection details applied" }

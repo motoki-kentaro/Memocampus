@@ -168,7 +168,62 @@ fn tray(mode: &str, registry: &Isolated, extra: &[&str], app: Option<&Path>) -> 
         .unwrap_or_else(|| dir.0.join("app"));
     fs::create_dir_all(&app_dir).unwrap();
     let (log, starts) = (dir.0.join("tray.log"), dir.0.join("starts.txt"));
-    let child = Command::new(TRAY)
+    let admin_gui = extra.iter().any(|arg| {
+        matches!(
+            *arg,
+            "gui"
+                | "gui-admin"
+                | "gui-admin-quit"
+                | "gui-admin-end"
+                | "gui-admin-unknown"
+                | "gui-admin-change-end"
+                | "gui-admin-revoke-end"
+                | "gui-admin-save-conflict"
+                | "gui-admin-confirm-end"
+                | "gui-admin-guards"
+                | "controller-end"
+                | "controller-panic"
+                | "edit"
+                | "edit-picker-quit"
+                | "edit-picker-session-end"
+                | "edit-save-panic"
+                | "edit-picker-stuck"
+                | "edit-picker-stuck-session-end"
+                | "edit-save-unknown"
+        )
+    });
+    let tray_exe = if admin_gui {
+        let exe = dir.0.join("memocampus-tray.exe");
+        fs::copy(TRAY, &exe).unwrap();
+        let host = Path::new(TRAY)
+            .parent()
+            .unwrap()
+            .join("examples")
+            .join("stub_admin.exe");
+        assert!(
+            host.is_file(),
+            "build the example first: {}",
+            host.display()
+        );
+        fs::copy(host, dir.0.join("memocampus-native-host.exe")).unwrap();
+        exe
+    } else {
+        PathBuf::from(TRAY)
+    };
+    let mut command = Command::new(tray_exe);
+    if admin_gui {
+        command.env("MEMOCAMPUS_STUB_ADMIN_RECORD", dir.0.join("admin.jsonl"));
+        if extra.contains(&"gui-admin-quit") {
+            command.env("MEMOCAMPUS_STUB_ADMIN_MODE", "no-read");
+        }
+        if extra.contains(&"gui-admin-unknown") {
+            command.env("MEMOCAMPUS_STUB_ADMIN_GRANT_MODE", "apply-then-crash");
+        }
+        if extra.contains(&"gui-admin-save-conflict") {
+            command.env("MEMOCAMPUS_STUB_ADMIN_MODE", "slow");
+        }
+    }
+    let child = command
         .arg("--log")
         .arg(&log)
         .arg("--registry-root")
@@ -1098,6 +1153,356 @@ fn the_settings_dialog_shows_the_instances_read_only_and_follows_keyboard_resize
     // What the self-test wrote before the dialog; nothing after it.
     let saved = settings::load(&app).unwrap();
     assert_eq!(saved.instances[0].description.as_deref(), Some("R&D notes"));
+}
+
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
+    let registry = Isolated::new("dialog-admin");
+    let apps = Temp::new("dialog-admin-app");
+    let app = app_with_two(&apps, false);
+    let original = fs::read(settings::path(&app)).unwrap();
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "gui-admin"],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 90);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    for name in [
+        "admin_gui_opens",
+        "admin_gui_access_tab",
+        "admin_gui_status_none",
+        "admin_gui_confirmation_precedes_grant",
+        "admin_gui_confirmation_note_does_not_overlap",
+        "admin_gui_grant_and_status",
+        "admin_gui_explicit_regrant",
+        "admin_gui_revoke_without_stopping",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={name} ok")),
+            "{name}: {log}"
+        );
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    assert_eq!(fs::read(settings::path(&app)).unwrap(), original);
+    assert!(!app.join(format!("stub-approved-{A}")).exists());
+    assert!(!app.join(format!("stub-approved-{B}")).exists());
+}
+
+/// Review round 2 (R2-01, R2-04, R2-05, R2-06, and the Access actions while a save's result is not
+/// known or the file cannot be used): every guard is reached through the product's handlers on the
+/// UI thread, and the stand-in Native Host sees exactly one grant (the one carried out) and nothing
+/// for the instance that left the saved settings.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn the_access_tab_guards_hold_at_the_handlers_on_the_ui_thread() {
+    let registry = Isolated::new("dialog-admin-guards");
+    let apps = Temp::new("dialog-admin-guards-app");
+    let app = app_with_two(&apps, true);
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "gui-admin-guards"],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 150);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    for name in [
+        "admin_guards_b_left_the_settings_and_is_still_listed",
+        "admin_guards_dialog_opens",
+        "admin_guards_pages_turn_normally_on_the_ui_thread",
+        "admin_guards_status_of_a",
+        "admin_guards_removed_b_selected_actions_disabled",
+        "admin_guards_removed_b_direct_commands_confirm_and_send_nothing",
+        "admin_guards_back_to_a",
+        "admin_guards_grant_confirmation_shown",
+        "admin_guards_confirmation_locks_page_keys_tab_and_selection",
+        "admin_guards_grant_unfit_click_refused",
+        "admin_guards_grant_fits_after_resize",
+        "admin_guards_stale_fit_is_measured_again_at_the_click",
+        "admin_guards_grant_fits_again",
+        "admin_guards_grant_unfit_again_click_refused",
+        "admin_guards_back_leaves_the_unfit_confirmation",
+        "admin_guards_revoke_confirmation_unfit_from_its_start",
+        "admin_guards_revoke_unfit_click_refused_and_cancel_leaves_it",
+        "admin_guards_unmeasured_confirmation_refused",
+        "admin_guards_measured_again_it_fits_then_back",
+        "admin_guards_pages_turn_again_after_the_confirmation",
+        "admin_guards_dialog_reopened",
+        "admin_guards_generation_2_grant_confirmed",
+        "admin_guards_older_generation_event_keeps_the_newer_request",
+        "admin_guards_duplicate_events_send_nothing_more_and_the_lock_ends",
+        "admin_guards_save_unknown",
+        "admin_guards_save_unknown_direct_commands_refused",
+        "admin_guards_unusable_file_actions_disabled",
+        "admin_guards_unusable_direct_commands_refused",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={name} ok")),
+            "{name}: {log}"
+        );
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    let record = fs::read_to_string(run._dir.0.join("admin.jsonl")).unwrap_or_default();
+    let count = |op: &str, id: &str| {
+        record
+            .lines()
+            .filter(|line| line.contains(&format!("\"op\":\"{op}\"")) && line.contains(id))
+            .count()
+    };
+    assert_eq!(count("grant", A), 1, "{record}");
+    assert_eq!(count("revoke", A), 0, "{record}");
+    assert!(
+        !record.contains(B),
+        "nothing for the removed instance: {record}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn quit_cancels_a_gui_started_administration_process() {
+    let registry = Isolated::new("dialog-admin-quit");
+    let apps = Temp::new("dialog-admin-quit-app");
+    let app = app_with_two(&apps, false);
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "gui-admin-quit"],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 15);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(
+        log.contains("selftest step=admin_gui_request_running_at_quit ok"),
+        "{log}"
+    );
+    assert!(log.contains("exit=done"), "{log}");
+}
+
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn controller_end_during_gui_admin_keeps_the_access_actions_disabled() {
+    let registry = Isolated::new("dialog-admin-end");
+    let apps = Temp::new("dialog-admin-end-app");
+    let app = app_with_two(&apps, false);
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "gui-admin-end"],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 20);
+    let log = run.log();
+    assert_eq!(status.code(), Some(7), "{log}");
+    assert!(
+        log.contains("selftest step=admin_end_is_unknown_and_disabled ok"),
+        "{log}"
+    );
+    assert!(
+        log.contains("quit_done supervisor=stopped controller=panicked"),
+        "{log}"
+    );
+    assert!(!log.contains("FAIL"), "{log}");
+}
+
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn controller_end_after_gui_grant_allows_close_and_accepts_one_late_answer() {
+    admin_change_end("gui-admin-change-end", false);
+}
+
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn controller_end_after_gui_revoke_allows_close_and_accepts_one_late_answer() {
+    admin_change_end("gui-admin-revoke-end", true);
+}
+
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn a_save_conflict_consumes_the_latest_pending_admin_status_request() {
+    let registry = Isolated::new("dialog-admin-save-conflict");
+    let apps = Temp::new("dialog-admin-save-conflict-app");
+    let app = app_with_two(&apps, false);
+    let mut run = tray(
+        "serve",
+        &registry,
+        &[
+            "--selftest",
+            "--selftest-scenario",
+            "gui-admin-save-conflict",
+        ],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 35);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    for step in [
+        "admin_save_conflict_a_status_in_flight",
+        "admin_save_conflict_b_selected_and_save_requested",
+        "admin_save_conflict_external_revision_written",
+        "admin_save_conflict_settled_then_latest_b_status_sent",
+    ] {
+        assert!(log.contains(&format!("selftest step={step} ok")), "{log}");
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+}
+
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn a_controller_end_clears_an_unsent_admin_confirmation() {
+    let registry = Isolated::new("dialog-admin-confirm-end");
+    let apps = Temp::new("dialog-admin-confirm-end-app");
+    let app = app_with_two(&apps, false);
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "gui-admin-confirm-end"],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 25);
+    let log = run.log();
+    assert_eq!(status.code(), Some(7), "{log}");
+    for step in [
+        "admin_confirm_end_confirmation_shown_not_sent",
+        "admin_confirm_end_confirmation_cleared_fail_closed",
+        "admin_confirm_end_cancel_closes_without_mutation",
+    ] {
+        assert!(log.contains(&format!("selftest step={step} ok")), "{log}");
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    let record = fs::read_to_string(run._dir.0.join("admin.jsonl")).unwrap();
+    assert_eq!(
+        record
+            .lines()
+            .filter(|line| line.contains("\"op\":\"grant\""))
+            .count(),
+        0
+    );
+    assert_eq!(
+        record
+            .lines()
+            .filter(|line| line.contains("\"op\":\"revoke\""))
+            .count(),
+        0
+    );
+}
+
+fn admin_change_end(scenario: &str, revoke: bool) {
+    let registry = Isolated::new("dialog-admin-change-end");
+    let apps = Temp::new("dialog-admin-change-end-app");
+    let app = app_with_two(&apps, false);
+    if revoke {
+        let settings = settings::load(&app).unwrap();
+        fs::write(
+            app.join(format!("stub-approved-{}", settings.instances[0].id)),
+            "1",
+        )
+        .unwrap();
+    }
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", scenario],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 35);
+    let log = run.log();
+    assert_eq!(status.code(), Some(7), "{log}");
+    for name in [
+        "admin_change_end_unknown_and_controller_ended",
+        "admin_change_end_cancel_closes",
+        "admin_change_end_reopened",
+        "admin_change_end_unknown_survives_reopen_and_is_disabled",
+        "admin_change_end_late_answer_updates_original_instance_only",
+        "admin_change_end_duplicate_late_answer_rejected_controller_remains_ended",
+    ] {
+        assert!(log.contains(&format!("selftest step={name} ok")), "{log}");
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    let record = fs::read_to_string(run._dir.0.join("admin.jsonl")).unwrap();
+    let op = if revoke { "revoke" } else { "grant" };
+    assert_eq!(
+        record
+            .lines()
+            .filter(|line| line.contains(&format!("\"op\":\"{op}\"")))
+            .count(),
+        1,
+        "{record}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn unknown_gui_grant_is_not_retried_and_status_does_not_erase_its_result() {
+    let registry = Isolated::new("dialog-admin-unknown");
+    let apps = Temp::new("dialog-admin-unknown-app");
+    let app = app_with_two(&apps, false);
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", "gui-admin-unknown"],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 20);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(
+        log.contains("selftest step=admin_gui_unknown_grant_and_current_status ok"),
+        "{log}"
+    );
+    assert_eq!(
+        fs::read_to_string(app.join(format!("stub-approved-{A}"))).unwrap(),
+        "1"
+    );
+    let record = fs::read_to_string(run._dir.0.join("admin.jsonl")).unwrap();
+    assert_eq!(
+        record
+            .lines()
+            .filter(|line| line.contains("\"op\":\"grant\""))
+            .count(),
+        1,
+        "{record}"
+    );
 }
 
 /// Slice 2C-3: with no instance configured the dialog shows its empty state and no details.

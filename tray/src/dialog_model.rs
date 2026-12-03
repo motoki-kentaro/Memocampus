@@ -20,6 +20,7 @@
 //! - the state of a stopped or failed operations thread is said as such: the settings shown are
 //!   then the last ones read, not the file's current content.
 
+use crate::admin::{AdminOutcome, AdminReport, AdminResult, Relation, StatusReport, TargetState};
 use crate::dialog_layout::RowKind;
 use crate::draft::{Draft, Field, Problem};
 use crate::i18n::{fill, t, Key, Lang};
@@ -61,6 +62,38 @@ pub struct DialogSnapshot {
     pub loaded: bool,
     /// What the dialog may edit and save, and its save's state (Slice 2C-4).
     pub edit: EditSource,
+    pub admin: AdminView,
+    pub revision: u64,
+}
+
+/// The selected saved instance's publication state, supplied only by a correlated Native Host
+/// result. The dialog checks `instance_id` and `target` again before displaying it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AdminView {
+    pub instance_id: Option<String>,
+    pub target: Option<String>,
+    pub revision: Option<u64>,
+    pub selection_epoch: Option<u64>,
+    pub state: ApprovalView,
+    pub last: Option<AdminReport>,
+    pub last_target: Option<String>,
+    /// A later attempt that changed nothing (not started, rejected), shown beside `last` without
+    /// taking its place (review round 2, R2-03).
+    pub attempt: Option<AdminReport>,
+    pub busy: bool,
+    pub changing: bool,
+    pub controller_ended: bool,
+    pub dispatch_ack: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ApprovalView {
+    #[default]
+    Unchecked,
+    Checking,
+    Known(StatusReport),
+    Failed(String),
+    Unknown,
 }
 
 /// What the dialog's draft is made from and whether it may be saved (Slice 2C-4), made by the UI
@@ -230,6 +263,8 @@ pub fn snapshot(
         controller,
         loaded,
         edit: EditSource::default(),
+        admin: AdminView::default(),
+        revision: 0,
     }
 }
 
@@ -356,10 +391,153 @@ pub fn unsaved_values(tab: Tab, id: &str, lang: Lang) -> Vec<String> {
         Tab::Access => {
             values[3] = t(lang, Key::ValuePublicationUnknown);
             values[4] = t(lang, Key::ValueNone);
+            values[6] = t(lang, Key::ValueUnknown);
+            values[7] = t(lang, Key::ValueUnknown);
+            values[8] = t(lang, Key::ValueNone);
         }
         Tab::Connect => values[2] = id.to_owned(),
     }
     values
+}
+
+/// The Native Host's current status, never inferred from a server's Running state. A result
+/// belongs to the saved instance and target named here; a stale snapshot displays Unchecked.
+pub fn admin_values(
+    view: &AdminView,
+    id: &str,
+    target: &str,
+    revision: u64,
+    epoch: u64,
+    lang: Lang,
+) -> [String; 4] {
+    let current = view.instance_id.as_deref() == Some(id)
+        && view.target.as_deref() == Some(target)
+        && view.revision == Some(revision)
+        && view.selection_epoch == Some(epoch);
+    let state = if current {
+        &view.state
+    } else {
+        &ApprovalView::Unchecked
+    };
+    let (approval, target_state, generation) = match state {
+        ApprovalView::Unchecked => (Key::AdminUnchecked, Key::ValueUnknown, None),
+        ApprovalView::Checking => (Key::AdminChecking, Key::ValueUnknown, None),
+        ApprovalView::Failed(_) => (Key::AdminStatusFailed, Key::ValueUnknown, None),
+        ApprovalView::Unknown => (Key::AdminStatusUnknown, Key::ValueUnknown, None),
+        ApprovalView::Known(report) => {
+            let approval = match report.approval {
+                Relation::None => Key::AdminNone,
+                Relation::ThisTarget => Key::AdminThisTarget,
+                Relation::OtherTarget => Key::AdminOtherTarget,
+                Relation::TargetUnverified => Key::AdminTargetUnverified,
+            };
+            let target = match report.target {
+                TargetState::Present => Key::AdminTargetPresent,
+                TargetState::Missing => Key::AdminTargetMissing,
+                TargetState::Unavailable => Key::AdminTargetUnavailable,
+                TargetState::Unsupported => Key::AdminTargetUnsupported,
+            };
+            (approval, target, report.generation.as_deref())
+        }
+    };
+    let mut last = view
+        .last
+        .as_ref()
+        .filter(|report| report.request.instance_id == id)
+        .map(|report| admin_result_text(&report.outcome, lang))
+        .unwrap_or_else(|| {
+            t(
+                lang,
+                if view.controller_ended {
+                    Key::AdminControllerEnded
+                } else {
+                    Key::ValueNone
+                },
+            )
+        });
+    if let (Some(report), Some(previous_target)) = (view.last.as_ref(), view.last_target.as_deref())
+    {
+        if report.request.instance_id == id && !same_target(previous_target, target) {
+            last.push_str("; ");
+            last.push_str(&fill(
+                lang,
+                Key::AdminResultPriorTarget,
+                &[("target", previous_target)],
+            ));
+        }
+    }
+    if let Some(attempt) = view
+        .attempt
+        .as_ref()
+        .filter(|attempt| attempt.request.instance_id == id)
+    {
+        last.push_str("; ");
+        last.push_str(&fill(
+            lang,
+            Key::AdminResultLatestAttempt,
+            &[("result", &admin_result_text(&attempt.outcome, lang))],
+        ));
+    }
+    let approval = match state {
+        ApprovalView::Failed(code) if !code.is_empty() => format!("{} ({code})", t(lang, approval)),
+        _ => t(lang, approval),
+    };
+    [
+        approval,
+        t(lang, target_state),
+        generation.map(str::to_owned).unwrap_or_else(|| {
+            t(
+                lang,
+                if matches!(state, ApprovalView::Known(report)
+                if report.approval == Relation::None)
+                {
+                    Key::ValueNone
+                } else {
+                    Key::ValueUnknown
+                },
+            )
+        }),
+        last,
+    ]
+}
+
+pub fn admin_result_text(outcome: &AdminOutcome, lang: Lang) -> String {
+    let (key, code) = match outcome {
+        AdminOutcome::NotStarted(_) => (Key::AdminResultNotStarted, None),
+        AdminOutcome::Unknown(_) => (Key::AdminResultUnknown, None),
+        AdminOutcome::Answered(AdminResult::Approved { .. }) => (Key::AdminResultApproved, None),
+        AdminOutcome::Answered(AdminResult::Withdrawn { .. }) => (Key::AdminResultRevoked, None),
+        AdminOutcome::Answered(AdminResult::Rejected { code }) => {
+            (Key::AdminResultRejected, Some(code.as_str()))
+        }
+        AdminOutcome::Answered(AdminResult::Failed { code, .. }) => {
+            (Key::AdminResultFailed, Some(code.as_str()))
+        }
+        AdminOutcome::Answered(AdminResult::Partial { code, .. }) => {
+            (Key::AdminResultPartial, Some(code.as_str()))
+        }
+        AdminOutcome::Answered(AdminResult::Status(_))
+        | AdminOutcome::Answered(AdminResult::Forgotten { .. }) => (Key::ValueNone, None),
+    };
+    let mut result = match code {
+        Some(code) => format!("{} ({code})", t(lang, key)),
+        None => t(lang, key),
+    };
+    let credentials_unknown = match outcome {
+        AdminOutcome::Answered(AdminResult::Failed {
+            effects: Some(effects),
+            ..
+        })
+        | AdminOutcome::Answered(AdminResult::Partial { effects, .. }) => {
+            effects.credentials == Some(crate::admin::CredentialEffect::Unknown)
+        }
+        _ => false,
+    };
+    if credentials_unknown {
+        result.push_str(" — ");
+        result.push_str(&t(lang, Key::AdminCredentialsUnknown));
+    }
+    result
 }
 
 /// What the draft changes, instance by instance ("name (fields)"; a new one "name (new)").
@@ -612,8 +790,10 @@ pub const GENERAL: [Row; 10] = [
     row(RowKind::Single, Key::FieldAttention),
 ];
 
-pub const ACCESS: [Row; 6] = [
+pub const ACCESS: [Row; 12] = [
     HEADER_DRAFT,
+    row(RowKind::Actions, Key::FieldPublication),
+    row(RowKind::Note(4), Key::AdminHelp),
     edit(
         RowKind::TallDual(HOST_LINES),
         Key::FieldAllowHosts,
@@ -623,6 +803,10 @@ pub const ACCESS: [Row; 6] = [
     row(RowKind::Note(NOTE_LINES), Key::NoteAllowHostsMeaning),
     row(RowKind::Single, Key::FieldPublication),
     row(RowKind::Single, Key::FieldLastRefusal),
+    row(RowKind::Single, Key::FieldSavedTarget),
+    row(RowKind::Single, Key::FieldTargetState),
+    row(RowKind::Single, Key::FieldApprovalGeneration),
+    row(RowKind::Single, Key::FieldLastAdmin),
 ];
 
 pub const CONNECT: [Row; 5] = [
@@ -647,7 +831,7 @@ pub fn value_count(rows: &[Row]) -> usize {
         .map(|row| match row.kind {
             RowKind::Single => 1,
             RowKind::Dual | RowKind::DualButton | RowKind::TallDual(_) => 2,
-            RowKind::Header | RowKind::Note(_) => 0,
+            RowKind::Header | RowKind::Actions | RowKind::Note(_) => 0,
         })
         .sum()
 }
@@ -853,6 +1037,10 @@ pub fn values(tab: Tab, instance: &InstanceSnapshot, lang: Lang) -> Vec<String> 
                 // Never derived from anything: not known in this dialog (Slice 2C-5/2C-6).
                 t(lang, Key::ValuePublicationUnknown),
                 refusal,
+                saved.vault_path.clone(),
+                t(lang, Key::ValueUnknown),
+                t(lang, Key::ValueUnknown),
+                t(lang, Key::ValueNone),
             ]
         }
         Tab::Connect => {
@@ -949,6 +1137,152 @@ mod tests {
         number: 1,
     };
 
+    #[test]
+    fn access_publication_states_are_only_from_the_correlated_status() {
+        let target = r"C:\Vaults\Alpha.sqlite3";
+        let mut view = AdminView {
+            instance_id: Some(A.into()),
+            target: Some(target.into()),
+            revision: Some(7),
+            selection_epoch: Some(3),
+            ..AdminView::default()
+        };
+        assert_eq!(
+            admin_values(&view, A, target, 7, 3, Lang::En)[0],
+            t(Lang::En, Key::AdminUnchecked)
+        );
+        view.state = ApprovalView::Checking;
+        assert_eq!(
+            admin_values(&view, A, target, 7, 3, Lang::Ja)[0],
+            t(Lang::Ja, Key::AdminChecking)
+        );
+        for (relation, key) in [
+            (Relation::None, Key::AdminNone),
+            (Relation::ThisTarget, Key::AdminThisTarget),
+            (Relation::OtherTarget, Key::AdminOtherTarget),
+            (Relation::TargetUnverified, Key::AdminTargetUnverified),
+        ] {
+            view.state = ApprovalView::Known(StatusReport {
+                approval: relation,
+                generation: Some(B.into()),
+                mode: None,
+                target: TargetState::Present,
+            });
+            let shown = admin_values(&view, A, target, 7, 3, Lang::En);
+            assert_eq!(shown[0], t(Lang::En, key));
+            assert_eq!(shown[2], B);
+        }
+        for (state, key) in [
+            (TargetState::Missing, Key::AdminTargetMissing),
+            (TargetState::Unavailable, Key::AdminTargetUnavailable),
+            (TargetState::Unsupported, Key::AdminTargetUnsupported),
+        ] {
+            view.state = ApprovalView::Known(StatusReport {
+                approval: Relation::TargetUnverified,
+                generation: Some(B.into()),
+                mode: None,
+                target: state,
+            });
+            assert_eq!(
+                admin_values(&view, A, target, 7, 3, Lang::Ja)[1],
+                t(Lang::Ja, key)
+            );
+        }
+        view.state = ApprovalView::Failed("ledger_busy".into());
+        assert!(admin_values(&view, A, target, 7, 3, Lang::En)[0]
+            .starts_with(&t(Lang::En, Key::AdminStatusFailed)));
+        view.state = ApprovalView::Unknown;
+        assert_eq!(
+            admin_values(&view, A, target, 7, 3, Lang::En)[0],
+            t(Lang::En, Key::AdminStatusUnknown)
+        );
+        view.state = ApprovalView::Known(StatusReport {
+            approval: Relation::ThisTarget,
+            generation: Some(B.into()),
+            mode: None,
+            target: TargetState::Present,
+        });
+        for (id, path, revision, epoch) in [
+            (B, target, 7, 3),
+            (A, r"C:\Vaults\Beta.sqlite3", 7, 3),
+            (A, target, 8, 3),
+            (A, target, 7, 4),
+        ] {
+            assert_eq!(
+                admin_values(&view, id, path, revision, epoch, Lang::En)[0],
+                t(Lang::En, Key::AdminUnchecked)
+            );
+        }
+    }
+
+    #[test]
+    fn a_later_status_does_not_erase_an_unknown_or_partial_change_result() {
+        let target = r"C:\Vaults\Alpha.sqlite3";
+        let request = crate::admin::AdminRequest {
+            id: 9,
+            origin: 2,
+            op: crate::admin::AdminOp::Withdraw,
+            instance_id: A.into(),
+            vault_path: None,
+        };
+        let mut view = AdminView {
+            instance_id: Some(A.into()),
+            target: Some(target.into()),
+            revision: Some(7),
+            selection_epoch: Some(3),
+            state: ApprovalView::Known(StatusReport {
+                approval: Relation::None,
+                generation: None,
+                mode: None,
+                target: TargetState::Present,
+            }),
+            last: Some(AdminReport {
+                request: request.clone(),
+                outcome: AdminOutcome::Unknown(crate::admin::Unknown::TimedOut),
+            }),
+            ..AdminView::default()
+        };
+        let shown = admin_values(&view, A, target, 7, 3, Lang::En);
+        assert_eq!(shown[0], t(Lang::En, Key::AdminNone));
+        assert_eq!(shown[2], t(Lang::En, Key::ValueNone));
+        assert_eq!(shown[3], t(Lang::En, Key::AdminResultUnknown));
+        view.last = Some(AdminReport {
+            request: request.clone(),
+            outcome: AdminOutcome::Answered(AdminResult::Partial {
+                code: "credentials_unknown".into(),
+                effects: crate::admin::Effects {
+                    approval: crate::admin::ApprovalEffect::Removed,
+                    credentials: Some(crate::admin::CredentialEffect::Unknown),
+                    instance_dir: None,
+                },
+            }),
+        });
+        let last = &admin_values(&view, A, target, 7, 3, Lang::Ja)[3];
+        assert!(last.contains(&t(Lang::Ja, Key::AdminResultPartial)));
+        assert!(last.contains(&t(Lang::Ja, Key::AdminCredentialsUnknown)));
+        // Review round 2 (R2-03): a later attempt that changed nothing is shown beside the
+        // important result, never instead of it; another instance's attempt is not shown.
+        let mut later = request.clone();
+        later.id = 10;
+        view.attempt = Some(AdminReport {
+            request: later.clone(),
+            outcome: AdminOutcome::NotStarted(crate::admin::NotStarted::SettingsChanged),
+        });
+        for lang in [Lang::En, Lang::Ja] {
+            let last = &admin_values(&view, A, target, 7, 3, lang)[3];
+            assert!(last.contains(&t(lang, Key::AdminResultPartial)), "{last}");
+            assert!(last.contains(&fill(
+                lang,
+                Key::AdminResultLatestAttempt,
+                &[("result", &t(lang, Key::AdminResultNotStarted))],
+            )));
+        }
+        later.instance_id = "another".into();
+        view.attempt.as_mut().unwrap().request = later;
+        let last = &admin_values(&view, A, target, 7, 3, Lang::En)[3];
+        assert!(!last.contains(&t(Lang::En, Key::AdminResultNotStarted)));
+    }
+
     /// One instance whose last committed start was given `applied` (`None`: no record), and whose
     /// report names that start: what runs is decided by the manager's own rule.
     fn one(mut status: Status, applied: Option<Instance>) -> DialogSnapshot {
@@ -991,14 +1325,17 @@ mod tests {
                 }
             }
         }
-        // Every page's rows fit the page area of the minimum dialog at every DPI (the longest page
-        // is the one `dialog_layout` checks).
+        // Every page's rows fit the page area of the minimum dialog at every DPI.
         for dpi in [96, 120, 144, 192] {
             let line = dialog_layout::scale(16, dpi);
-            let general = page_height(dpi, line, &GENERAL.map(|r| r.kind));
+            let (width, height) = dialog_layout::min_client(dpi);
+            let frame = dialog_layout::frame(width, height, dpi, line);
+            let header = line + dialog_layout::scale(14, dpi);
+            let border = dialog_layout::scale(4, dpi);
+            let available = frame.tab.h - header - border;
             for (tab, _) in TABS {
                 let kinds: Vec<RowKind> = rows(tab).iter().map(|r| r.kind).collect();
-                assert!(page_height(dpi, line, &kinds) <= general, "{tab:?}");
+                assert!(page_height(dpi, line, &kinds) <= available, "{tab:?}");
             }
         }
     }

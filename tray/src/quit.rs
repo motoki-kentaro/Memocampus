@@ -36,7 +36,7 @@ pub const CONTROLLER_WAIT: Duration = Duration::from_secs(30);
 pub enum Op {
     Act(Action),
     Save(SaveRequest),
-    Admin(AdminRequest),
+    Admin(AdminRequest, u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +74,7 @@ pub fn serve(
             match op {
                 Op::Act(action) => controller.perform(action),
                 Op::Save(request) => controller.save(request),
-                Op::Admin(request) => controller.admin(request),
+                Op::Admin(request, revision) => controller.admin_checked(request, revision),
             }
             publish(controller.state());
         }

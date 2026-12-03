@@ -15,6 +15,7 @@ use memocampus_tray::adminproc::ProcessAdmin;
 use memocampus_tray::autostart::RunRegistry;
 use memocampus_tray::controller::{Controller, ControllerState, Opener};
 use memocampus_tray::quit::{await_quit, close_operations, serve, ControllerEnd, Op};
+use memocampus_tray::settings::{self, Instance, Settings};
 use memocampus_tray::supervisor::{LaunchSpec, Launcher};
 use memocampus_tray::winproc::WinLauncher;
 use serde_json::Value;
@@ -104,6 +105,25 @@ fn request(id: u64, op: AdminOp) -> AdminRequest {
             .names_a_vault()
             .then(|| r"C:\Vaults\テスト personal.sqlite3".into()),
     }
+}
+
+fn saved_request_target(temp: &Temp) {
+    settings::save(
+        &temp.app(),
+        &Settings {
+            instances: vec![Instance {
+                id: A.into(),
+                name: "Admin test".into(),
+                description: None,
+                vault_path: r"C:\Vaults\テスト personal.sqlite3".into(),
+                listen_port: 8765,
+                allow_hosts: Vec::new(),
+                server_autostart: false,
+            }],
+            ..Settings::default()
+        },
+    )
+    .unwrap();
 }
 
 fn alive(pid: u32) -> bool {
@@ -540,12 +560,56 @@ fn reports(ops: &Ops) -> Vec<AdminReport> {
 }
 
 #[test]
+fn controller_rechecks_the_saved_revision_instance_and_target_before_starting_admin() {
+    let temp = Temp::new("checked");
+    saved_request_target(&temp);
+    let cancel = CancelToken::default();
+    let mut controller = Controller::new(
+        temp.app(),
+        temp.0.join("memocampus-tray.exe"),
+        Box::new(NoRegistry),
+        Box::new(NoOpen),
+    )
+    .with_admin(Box::new(runner(&temp, "answer", &cancel)));
+    let revision = controller.state().revision;
+    controller.admin_checked(request(1, AdminOp::Approve), revision + 1);
+    assert_eq!(
+        controller.state().admin.unwrap().outcome,
+        AdminOutcome::NotStarted(NotStarted::SettingsChanged)
+    );
+    let mut wrong_target = request(2, AdminOp::Approve);
+    wrong_target.vault_path = Some(r"C:\Vaults\wrong.sqlite3".into());
+    controller.admin_checked(wrong_target, revision);
+    assert_eq!(
+        controller.state().admin.unwrap().outcome,
+        AdminOutcome::NotStarted(NotStarted::SettingsChanged)
+    );
+    let mut wrong_id = request(3, AdminOp::Withdraw);
+    wrong_id.instance_id = "7c9e6679-7425-40de-944b-e07fc1f90ae7".into();
+    controller.admin_checked(wrong_id, revision);
+    assert_eq!(
+        controller.state().admin.unwrap().outcome,
+        AdminOutcome::NotStarted(NotStarted::SettingsChanged)
+    );
+    assert!(temp.starts().is_empty());
+    controller.admin_checked(request(4, AdminOp::Status), revision);
+    assert!(matches!(
+        controller.state().admin.unwrap().outcome,
+        AdminOutcome::Answered(AdminResult::Status(_))
+    ));
+    assert_eq!(temp.starts().len(), 1);
+}
+
+#[test]
 fn a_change_whose_answer_was_lost_is_not_retried_and_a_status_tells_the_state_now() {
     let temp = Temp::new("lost");
+    saved_request_target(&temp);
+    let settings_before = fs::read(settings::path(&temp.app())).unwrap();
     let cancel = CancelToken::default();
     let ops = operations(&temp, runner(&temp, "apply-then-crash", &cancel));
     let tx = ops.tx.as_ref().unwrap();
-    tx.send(Op::Admin(request(21, AdminOp::Approve))).unwrap();
+    tx.send(Op::Admin(request(21, AdminOp::Approve), 1))
+        .unwrap();
     let Ops {
         tx,
         done,
@@ -585,7 +649,10 @@ fn a_change_whose_answer_was_lost_is_not_retried_and_a_status_tells_the_state_no
     assert_eq!(now.approval, Relation::ThisTarget);
     assert_eq!(fs::read_to_string(&marker).unwrap(), "1");
     // The settings were never touched by any of it.
-    assert!(!temp.app().join("tray-settings.json").exists());
+    assert_eq!(
+        fs::read(settings::path(&temp.app())).unwrap(),
+        settings_before
+    );
     let states = ops.published.lock().unwrap();
     assert!(states
         .windows(2)
@@ -595,13 +662,16 @@ fn a_change_whose_answer_was_lost_is_not_retried_and_a_status_tells_the_state_no
 #[test]
 fn the_quit_does_not_wait_for_an_administration_request_and_starts_no_queued_one() {
     let temp = Temp::new("quit");
+    saved_request_target(&temp);
     let cancel = CancelToken::default();
     let mut admin = runner(&temp, "no-read", &cancel);
     admin.timeout = Duration::from_secs(20);
     let ops = operations(&temp, admin);
     let tx = ops.tx.as_ref().unwrap();
-    tx.send(Op::Admin(request(31, AdminOp::Approve))).unwrap();
-    tx.send(Op::Admin(request(32, AdminOp::Withdraw))).unwrap();
+    tx.send(Op::Admin(request(31, AdminOp::Approve), 1))
+        .unwrap();
+    tx.send(Op::Admin(request(32, AdminOp::Withdraw), 1))
+        .unwrap();
     // The first is running (its host has started) before the quit comes.
     await_start(&temp);
     // The quit's own closing of the operations (`quit::close_operations`, as `begin_quit` calls

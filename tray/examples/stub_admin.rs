@@ -28,8 +28,11 @@ fn main() {
             .and_then(|at| args.get(at + 1))
             .cloned()
     };
-    let mode = after("--stub").unwrap_or_else(|| "answer".into());
-    let record = after("--stub-record");
+    let mode = after("--stub")
+        .or_else(|| std::env::var("MEMOCAMPUS_STUB_ADMIN_MODE").ok())
+        .unwrap_or_else(|| "answer".into());
+    let record =
+        after("--stub-record").or_else(|| std::env::var("MEMOCAMPUS_STUB_ADMIN_RECORD").ok());
     let app = std::env::var_os("MEMOCAMPUS_APP_DIR").map(std::path::PathBuf::from);
     let note = |line: serde_json::Value| {
         if let Some(path) = &record {
@@ -38,7 +41,13 @@ fn main() {
                 .append(true)
                 .open(path)
             {
-                let _ = writeln!(file, "{line}");
+                // Format the complete record before touching the file. A Job Object may end this
+                // stub at any instruction; keeping serialization out of write_fmt prevents a
+                // multi-write partial JSON line from racing that termination.
+                if let Ok(mut bytes) = serde_json::to_vec(&line) {
+                    bytes.push(b'\n');
+                    let _ = file.write_all(&bytes).and_then(|()| file.flush());
+                }
             }
         }
     };
@@ -92,6 +101,11 @@ fn main() {
     note(serde_json::json!({ "event": "request", "pid": std::process::id(), "request": request }));
     let text = |key: &str| request[key].as_str().unwrap_or_default().to_owned();
     let (id, op, instance) = (text("requestId"), text("op"), text("instanceId"));
+    let mode = if op == "grant" {
+        std::env::var("MEMOCAMPUS_STUB_ADMIN_GRANT_MODE").unwrap_or(mode)
+    } else {
+        mode
+    };
     let marker = app
         .as_ref()
         .map(|dir| dir.join(format!("stub-approved-{instance}")));

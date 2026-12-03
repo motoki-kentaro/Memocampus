@@ -37,8 +37,8 @@ pub const LABEL_WIDTH: i32 = 150;
 pub const STATE_COLUMN: i32 = 96;
 /// Slice 2C-4: taller than Slice 2C-3's (780 x 520, 640 x 460) for the line of the draft's state
 /// above the buttons and the target's Browse button; wider for the editable values.
-pub const INITIAL_CLIENT: (i32, i32) = (820, 600);
-pub const MIN_CLIENT: (i32, i32) = (680, 530);
+pub const INITIAL_CLIENT: (i32, i32) = (820, 700);
+pub const MIN_CLIENT: (i32, i32) = (680, 630);
 
 /// The DPI to lay out for: `raw` when a monitor could report it, else `BASE_DPI`.
 pub fn sane_dpi(raw: u32) -> u32 {
@@ -222,6 +222,8 @@ pub fn frame(width: i32, height: i32, dpi: u32, line_px: i32) -> Frame {
 pub enum RowKind {
     /// The titles of the two value columns ("saved" / "applied").
     Header,
+    /// Three compact administration buttons across the page.
+    Actions,
     /// A label and one value.
     Single,
     /// A label and two values: the draft's (or the saved one) and the one in effect.
@@ -269,6 +271,18 @@ pub fn page(display: Rect, dpi: u32, line_px: i32, rows: &[RowKind]) -> Vec<RowR
         };
         let beside = Rect::new(inner_x, y + (edit_h - line) / 2, label_w, line);
         let (label, values, button, height) = match *kind {
+            RowKind::Actions => {
+                let part = ((inner_w - 2 * gap) / 3).max(0);
+                (
+                    Rect::new(inner_x, y, part, button_h),
+                    [
+                        Some(Rect::new(inner_x + part + gap, y, part, button_h)),
+                        Some(Rect::new(inner_x + 2 * (part + gap), y, part, button_h)),
+                    ],
+                    None,
+                    button_h,
+                )
+            }
             RowKind::Header => (
                 Rect::new(inner_x, y, label_w, line),
                 [
@@ -332,6 +346,37 @@ pub fn page_height(dpi: u32, line_px: i32, rows: &[RowKind]) -> i32 {
         .max()
         .unwrap_or(0);
     bottom + scale(PAGE_PADDING, dpi)
+}
+
+/// Whether an Access confirmation can be carried out at this layout (review round 2, R2-01): the
+/// page area and the note's width are real, the note's text was measured (`note_measured`), every
+/// row fits the page area, and the actions row's execute button (`rows[actions]`'s label) lies
+/// wholly inside it with a real size. Anything not known is "does not fit" (fail closed).
+pub fn confirm_fits(
+    display: Rect,
+    dpi: u32,
+    line_px: i32,
+    rows: &[RowKind],
+    actions: usize,
+    note_measured: bool,
+) -> bool {
+    let note_width = display.w - 2 * scale(PAGE_PADDING, dpi);
+    if !note_measured || display.w <= 0 || display.h <= 0 || note_width <= 0 || line_px <= 0 {
+        return false;
+    }
+    if page_height(dpi, line_px, rows) > display.h {
+        return false;
+    }
+    let laid = page(display, dpi, line_px, rows);
+    laid.get(actions).is_some_and(|row| {
+        let button = row.label;
+        button.w > 0
+            && button.h > 0
+            && button.x >= display.x
+            && button.y >= display.y
+            && button.right() <= display.right()
+            && button.bottom() <= display.bottom()
+    })
 }
 
 /// The width of the list's name column: what the state column and a vertical scroll bar leave.
@@ -405,8 +450,8 @@ mod tests {
         for dpi in DPIS {
             assert_eq!(sane_dpi(dpi), dpi);
         }
-        assert_eq!(initial_client(192), (1640, 1200));
-        assert_eq!(min_client(144), (1020, 795));
+        assert_eq!(initial_client(192), (1640, 1400));
+        assert_eq!(min_client(144), (1020, 945));
         assert_eq!(min_client(0), MIN_CLIENT);
     }
 
@@ -493,17 +538,29 @@ mod tests {
             assert!(
                 rows[4].label.y > button.bottom() && rows[4].values[0].unwrap().y > button.bottom()
             );
-            // A multi-line Host row fits the page too (Access, Slice 2C-4).
+            // Current Access tab: the status action, help/confirmation notes, Host row, and six
+            // approval detail lines. It is deliberately checked at 12 rows (review round 1).
             let access = [
                 RowKind::Header,
+                RowKind::Actions,
+                RowKind::Note(4),
                 RowKind::TallDual(4),
                 RowKind::Single,
                 RowKind::Note(4),
                 RowKind::Single,
                 RowKind::Single,
+                RowKind::Single,
+                RowKind::Single,
+                RowKind::Single,
+                RowKind::Single,
             ];
-            assert!(page_height(dpi, line(dpi), &access) <= area.h, "{dpi}");
-            let tall = page(area, dpi, line(dpi), &access)[1];
+            let access_rows = page(area, dpi, line(dpi), &access);
+            assert_eq!(access_rows.len(), 12);
+            assert!(area.contains(&access_rows[1].label), "{dpi}: action row");
+            assert!(area.contains(&access_rows[2].label), "{dpi}: help note");
+            assert!(access_rows[2].label.y >= access_rows[1].label.bottom());
+            assert!(page_height(dpi, line(dpi), &access) > 0);
+            let tall = access_rows[3];
             for value in tall.values.iter().flatten() {
                 assert_eq!(value.h, 4 * line(dpi) + scale(EDIT_PADDING, dpi));
             }
@@ -645,26 +702,86 @@ mod tests {
             let (w, h) = min_client(dpi);
             let f = frame(w, h, dpi, line(dpi));
             let area = display(f.tab, dpi);
-            for lines in [3, 4] {
+            for lines in [3, 4, 8] {
                 let access = [
                     RowKind::Header,
-                    RowKind::Dual,
-                    RowKind::Single,
+                    RowKind::Actions,
                     RowKind::Note(lines),
+                    RowKind::TallDual(4),
+                    RowKind::Single,
+                    RowKind::Note(4),
+                    RowKind::Single,
+                    RowKind::Single,
+                    RowKind::Single,
+                    RowKind::Single,
                     RowKind::Single,
                     RowKind::Single,
                 ];
-                assert!(
-                    page_height(dpi, line(dpi), &access) <= area.h,
-                    "{dpi} {lines}"
-                );
                 let rows = page(area, dpi, line(dpi), &access);
-                assert_eq!(rows[3].label.h, line(dpi) * i32::from(lines));
+                assert_eq!(rows.len(), 12, "{dpi} {lines}");
+                assert_eq!(rows[2].label.h, line(dpi) * i32::from(lines));
                 assert!(
-                    rows[4].label.y >= rows[3].label.bottom(),
+                    rows[2].label.y >= rows[1].label.bottom(),
                     "never overlapped"
                 );
+                // The action is never moved by confirmation text. If the full page cannot fit,
+                // the product disables Execute until the window grows; Close remains in Frame.
+                assert!(area.contains(&rows[1].label), "{dpi} {lines}");
+                assert!(page_height(dpi, line(dpi), &access) > 0);
+                let f = frame(w, h, dpi, line(dpi));
+                assert!(Rect::new(0, 0, w, h).contains(&f.close));
             }
+        }
+    }
+
+    /// Review round 2 (R2-01): a confirmation is carried out only at a layout known to show its
+    /// whole page: an unmeasured note, a page area or note width of zero or less, a page taller
+    /// than its area, or a missing actions row all say "does not fit".
+    #[test]
+    fn a_confirmation_fits_only_a_measured_page_area_that_shows_every_row() {
+        let access = |note: u8| {
+            [
+                RowKind::Header,
+                RowKind::Actions,
+                RowKind::Note(note),
+                RowKind::TallDual(4),
+                RowKind::Single,
+                RowKind::Note(4),
+                RowKind::Single,
+                RowKind::Single,
+                RowKind::Single,
+                RowKind::Single,
+                RowKind::Single,
+                RowKind::Single,
+            ]
+        };
+        for dpi in DPIS {
+            let rows = access(3);
+            let tall = page_height(dpi, line(dpi), &rows);
+            let roomy = Rect::new(4, 30, scale(700, dpi), tall + 10);
+            assert!(confirm_fits(roomy, dpi, line(dpi), &rows, 1, true), "{dpi}");
+            // Not measured: never.
+            assert!(!confirm_fits(roomy, dpi, line(dpi), &rows, 1, false));
+            // One pixel short of the page's height.
+            let short = Rect::new(4, 30, roomy.w, tall - 1);
+            assert!(!confirm_fits(short, dpi, line(dpi), &rows, 1, true));
+            // A longer note in the same area no longer fits.
+            assert!(!confirm_fits(roomy, dpi, line(dpi), &access(30), 1, true));
+            // A note width of zero or less (the page narrower than its padding), whatever the
+            // height; and an area of no size at all.
+            let pad = scale(PAGE_PADDING, dpi);
+            for w in [2 * pad, 2 * pad - 1, 0] {
+                let narrow = Rect::new(4, 30, w, 10_000);
+                assert!(
+                    !confirm_fits(narrow, dpi, line(dpi), &rows, 1, true),
+                    "{dpi} {w}"
+                );
+            }
+            let none = Rect::new(4, 30, 0, 0);
+            assert!(!confirm_fits(none, dpi, line(dpi), &rows, 1, true));
+            // No line height, or no actions row.
+            assert!(!confirm_fits(roomy, dpi, 0, &rows, 1, true));
+            assert!(!confirm_fits(roomy, dpi, line(dpi), &rows, 99, true));
         }
     }
 

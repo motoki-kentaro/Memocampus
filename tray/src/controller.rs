@@ -201,6 +201,28 @@ impl Controller {
         self.admin = Some(AdminReport { request, outcome });
     }
 
+    /// A GUI request may run after an earlier reload or save in this queue. Refuse it before
+    /// starting the host unless the settings revision and the saved target still match the
+    /// target fixed when the dialog confirmed the operation.
+    pub fn admin_checked(&mut self, request: AdminRequest, revision: u64) {
+        let saved = self
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.instance(&request.instance_id));
+        let matches_target = saved.is_some_and(|saved| {
+            !request.op.names_a_vault()
+                || request.vault_path.as_deref() == Some(saved.vault_path.as_str())
+        });
+        if self.revision != revision || self.invalid.is_some() || !matches_target {
+            self.admin = Some(AdminReport {
+                request,
+                outcome: AdminOutcome::NotStarted(NotStarted::SettingsChanged),
+            });
+        } else {
+            self.admin(request);
+        }
+    }
+
     /// A save from the settings dialog (Slice 2C-4): `settings::save_over` decides and writes. Only
     /// a save that took (`Saved`) changes the settings in force: they are then exactly what was
     /// written, as a new reading (a new `revision`), which the UI hands to the instance manager the

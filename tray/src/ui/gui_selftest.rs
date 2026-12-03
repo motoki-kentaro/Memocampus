@@ -12,6 +12,7 @@ use super::{
     append_log, stepper, terminate, wait_until, Msg, Probes, Wake, DIALOG_CLOSED, DIALOG_OPEN,
     WM_DIALOG_REFRESH,
 };
+use crate::admin::{AdminOutcome, AdminReport, AdminResult, ApprovalEffect, VaultMode};
 use crate::dialog::{self, ids};
 use crate::dialog_layout::{self as layout};
 use crate::fault::{self, Fault};
@@ -29,10 +30,11 @@ use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::Controls::{
     LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, LVM_GETNEXTITEM, TCM_GETCURSEL, TCM_GETITEMCOUNT,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetGUIThreadInfo, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsWindowVisible, PostMessageW, SendMessageW, SetWindowPos, GUITHREADINFO, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, WM_COMMAND, WM_DPICHANGED, WM_KEYDOWN, WM_NEXTDLGCTL,
+    SWP_NOMOVE, SWP_NOZORDER, WM_COMMAND, WM_DPICHANGED, WM_KEYDOWN, WM_NEXTDLGCTL, WM_SETTEXT,
 };
 
 /// What the whole process's GDI count may move by without a leak of the dialog (see the steps).
@@ -42,7 +44,11 @@ const VK_TAB: usize = 0x09;
 const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
 const VK_RIGHT: usize = 0x27;
+const VK_LEFT: usize = 0x25;
+const VK_UP: usize = 0x26;
 const VK_DOWN: usize = 0x28;
+const VK_PRIOR: usize = 0x21;
+const VK_NEXT: usize = 0x22;
 
 /// What a control shows (its thread answers `WM_GETTEXT`).
 pub(super) fn text_of(hwnd: HWND) -> String {
@@ -63,6 +69,10 @@ fn list_of_current() -> HWND {
 pub(super) fn visible(hwnd: HWND) -> bool {
     // SAFETY: a query about a window.
     !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0
+}
+
+fn enabled(hwnd: HWND) -> bool {
+    !hwnd.is_null() && unsafe { IsWindowEnabled(hwnd) } != 0
 }
 
 pub(super) fn post(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
@@ -610,9 +620,9 @@ pub(super) fn run(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Ar
             && wait_until(
                 &|| {
                     page_of(tab) == 1
-                        && visible(access(4, 1))
+                        && visible(access(6, 1))
                         && !visible(general(1, 1))
-                        && text_of(access(4, 1)) == t(lang, Key::ValuePublicationUnknown)
+                        && !text_of(access(6, 1)).is_empty()
                 },
                 5,
             )
@@ -732,7 +742,7 @@ pub(super) fn run(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Ar
     // At the minimum size, the notes are whole (the Host header one says what it is not).
     ok &= step(
         "gui_notes_are_whole_at_the_minimum_size",
-        note_fits(access(3, 0)) && note_fits(connect(4, 0)),
+        note_fits(access(5, 0)) && note_fits(connect(4, 0)),
     );
     // DPI changes (as Windows sends them for another monitor), and back: the font, the layout and
     // the minimum follow; the window, its generation, selection and page stay; one font at a time,
@@ -753,7 +763,7 @@ pub(super) fn run(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Ar
                 && dialog::current_generation() == generation
                 && selected(list) == Some(1)
                 && page_of(tab) == 1
-                && visible(access(4, 1));
+                && visible(access(6, 1));
             from = to;
         }
         gdi.push(dialog::gdi_objects());
@@ -861,6 +871,1140 @@ pub(super) fn run(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Ar
     );
     // The quit while it is shown: it goes with the tray, as ever.
     ok &= step("gui_shown_at_the_quit", open());
+    wake.send(Msg::Quit);
+    ok
+}
+
+/// A narrow real-window check of the Access controls with the isolated administration stub.
+/// The quit variant leaves the first status request running and asks the tray to quit.
+pub(super) fn run_admin(
+    wake: Wake,
+    log: Option<PathBuf>,
+    app_dir: PathBuf,
+    probes: Arc<Probes>,
+    quit_during_request: bool,
+    unknown_grant: bool,
+) -> bool {
+    let mut step = stepper(log.clone());
+    let lang = Lang::detect();
+    let Some(saved) = settings::load(&app_dir)
+        .ok()
+        .and_then(|s| s.instances.first().cloned())
+    else {
+        step("admin_gui_saved_fixture", false);
+        wake.send(Msg::Quit);
+        return false;
+    };
+    wake.send(Msg::Act(Action::OpenSettingsDialog));
+    let opened = wait_until(
+        &|| {
+            probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_OPEN
+                && !dialog::current().is_null()
+        },
+        10,
+    );
+    let mut ok = step("admin_gui_opens", opened);
+    if !opened {
+        wake.send(Msg::Quit);
+        return false;
+    }
+    let tab = dialog::control(ids::TAB);
+    let approval = dialog::control(ids::page(1, 6, 1));
+    let last = dialog::control(ids::page(1, 11, 1));
+    let marker = app_dir.join(format!("stub-approved-{}", saved.id));
+    let admin_record_path = std::env::var_os("MEMOCAMPUS_STUB_ADMIN_RECORD").map(PathBuf::from);
+    let status_requests = || {
+        admin_record_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| {
+                text.lines()
+                    .filter(|line| line.contains("\"op\":\"status\""))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let cmd = |button: usize| {
+        post(
+            dialog::current(),
+            WM_COMMAND,
+            ids::page(1, 1, button) as usize,
+            0,
+        )
+    };
+    ok &= step(
+        "admin_gui_access_tab",
+        post(tab, WM_KEYDOWN, VK_RIGHT, 0)
+            && wait_until(&|| page_of(tab) == 1 && visible(approval), 5),
+    );
+    if quit_during_request {
+        ok &= step(
+            "admin_gui_request_running_at_quit",
+            wait_until(&|| text_of(approval) == t(lang, Key::AdminChecking), 5),
+        );
+        let before =
+            std::fs::read_to_string(std::env::var_os("MEMOCAMPUS_STUB_ADMIN_RECORD").unwrap())
+                .unwrap_or_default();
+        post(
+            dialog::current(),
+            WM_COMMAND,
+            ids::page(1, 1, 1) as usize,
+            0,
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        let after =
+            std::fs::read_to_string(std::env::var_os("MEMOCAMPUS_STUB_ADMIN_RECORD").unwrap())
+                .unwrap_or_default();
+        let changes = |text: &str| {
+            text.lines()
+                .filter(|line| {
+                    line.contains("\"op\":\"grant\"") || line.contains("\"op\":\"revoke\"")
+                })
+                .count()
+        };
+        ok &= step(
+            "admin_gui_status_in_flight_rejects_change_command_without_overwriting_request",
+            changes(&before) == changes(&after),
+        );
+        wake.send(Msg::Quit);
+        return ok;
+    }
+    ok &= step(
+        "admin_gui_status_none",
+        wait_until(&|| text_of(approval) == t(lang, Key::AdminNone), 10),
+    );
+    let list = dialog::control(ids::LIST);
+    ok &= step(
+        "admin_gui_add_then_undo_keeps_saved_access_target",
+        post(dialog::current(), WM_COMMAND, ids::ADD as usize, 0)
+            && wait_until(&|| list_count(list) == 3 && selected(list) == Some(2), 5),
+    );
+    fault::arm(Fault::SelectionEventLost, 1);
+    ok &= step(
+        "admin_gui_discard_selection_notice_lost",
+        post(dialog::current(), WM_COMMAND, ids::DISCARD as usize, 0)
+            && wait_until(&|| list_count(list) == 2, 5)
+            && fault::taken(Fault::SelectionEventLost) == 1,
+    );
+    post(tab, WM_KEYDOWN, VK_RIGHT, 0);
+    ok &= step(
+        "admin_gui_watch_recovers_saved_selection_and_access_status",
+        wait_until(
+            &|| {
+                page_of(tab) == 1
+                    && text_of(approval) == t(lang, Key::AdminNone)
+                    && enabled(dialog::control(ids::page(1, 1, 1)))
+            },
+            10,
+        ),
+    );
+    ok &= step(
+        "admin_gui_selection_returns_to_original_saved_instance",
+        post(list, WM_KEYDOWN, VK_UP, 0)
+            && wait_until(
+                &|| {
+                    selected(list) == Some(0)
+                        && text_of(approval) == t(lang, Key::AdminNone)
+                        && enabled(dialog::control(ids::page(1, 1, 1)))
+                },
+                10,
+            ),
+    );
+    ok &= step(
+        "admin_gui_confirmation_precedes_grant",
+        cmd(1)
+            && wait_until(
+                &|| text_of(dialog::control(ids::page(1, 2, 0))).contains(&saved.name),
+                5,
+            )
+            && !marker.exists(),
+    );
+    let selected_before_lock = selected(list);
+    // R2-05: the page key goes through the UI thread's own message loop (`page_key`), never a
+    // call from this thread (whose `GUI` is empty: such a call does nothing).
+    let turns_refused = dialog::page_probes().0;
+    fault::arm(Fault::PageKeyCtrlHeld, 1);
+    post(list, WM_KEYDOWN, VK_NEXT, 0);
+    post(dialog::current(), WM_COMMAND, ids::ADD as usize, 0);
+    post(dialog::current(), WM_COMMAND, ids::DISCARD as usize, 0);
+    let page_refused = wait_until(&|| dialog::page_probes().0 > turns_refused, 5);
+    std::thread::sleep(Duration::from_millis(100));
+    ok &= step(
+        "admin_gui_confirm_lock_guards_page_and_delayed_add_discard_handlers",
+        page_refused
+            && fault::taken(Fault::PageKeyCtrlHeld) >= 1
+            && page_of(tab) == 1
+            && selected(list) == selected_before_lock
+            && list_count(list) == 2
+            && text_of(dialog::control(ids::page(1, 2, 0))).contains(&saved.name),
+    );
+    let note = client_rect_of(dialog::control(ids::page(1, 2, 0)));
+    let next = client_rect_of(dialog::control(ids::page(1, 3, 0)));
+    ok &= step(
+        "admin_gui_confirmation_note_does_not_overlap",
+        note.bottom <= next.top,
+    );
+    if unknown_grant {
+        ok &= step(
+            "admin_gui_unknown_grant_and_current_status",
+            cmd(0)
+                && wait_until(
+                    &|| {
+                        std::fs::read_to_string(&marker).ok().as_deref() == Some("1")
+                            && text_of(approval) == t(lang, Key::AdminThisTarget)
+                            && text_of(last) == t(lang, Key::AdminResultUnknown)
+                    },
+                    10,
+                ),
+        );
+        wake.send(Msg::Quit);
+        return ok;
+    }
+    ok &= step(
+        "admin_gui_grant_and_status",
+        cmd(0)
+            && wait_until(
+                &|| {
+                    marker.exists()
+                        && text_of(approval) == t(lang, Key::AdminThisTarget)
+                        && text_of(last) == t(lang, Key::AdminResultApproved)
+                },
+                10,
+            ),
+    );
+    ok &= step(
+        "admin_gui_explicit_regrant",
+        cmd(1)
+            && wait_until(
+                &|| {
+                    text_of(dialog::control(ids::page(1, 2, 0)))
+                        .contains(&t(lang, Key::AdminConfirmRegrant))
+                },
+                5,
+            )
+            && cmd(0)
+            && wait_until(
+                &|| std::fs::read_to_string(&marker).ok().as_deref() == Some("2"),
+                10,
+            ),
+    );
+    ok &= step(
+        "admin_gui_regrant_status_reconfirmed_before_revoke",
+        wait_until(&|| status_requests() >= 5, 10)
+            && wait_until(&|| text_of(approval) == t(lang, Key::AdminThisTarget), 10),
+    );
+    ok &= step(
+        "admin_gui_revoke_without_stopping",
+        cmd(2)
+            && wait_until(
+                &|| text_of(dialog::control(ids::page(1, 2, 0))).contains(&saved.name),
+                5,
+            )
+            && cmd(0)
+            && wait_until(
+                &|| {
+                    !marker.exists()
+                        && text_of(approval) == t(lang, Key::AdminNone)
+                        && text_of(last) == t(lang, Key::AdminResultRevoked)
+                },
+                10,
+            ),
+    );
+    wake.send(Msg::Quit);
+    ok
+}
+
+/// `--selftest-scenario gui-admin-guards` (review round 2): the Access tab's guards, each through
+/// the product's own handlers on the UI thread (messages posted to the dialog's windows, or sent
+/// to them; never a dialog function called from this thread):
+/// - R2-06: an instance the manager still lists after it left the saved settings is never
+///   confirmed for or asked about;
+/// - R2-05: page keys (Ctrl+Tab, Ctrl+PageDown, Ctrl+PageUp through the message loop's
+///   `page_key`), the tab control's page change and the list's selection work normally, are
+///   refused while a confirmation is shown, and work again after it;
+/// - R2-01: a confirmation that does not fit (the window one pixel too small for it) cannot be
+///   carried out by a click that reaches the handler, grant or revoke; nor one measured for an
+///   earlier size, nor an unmeasured one; it can once it fits, and Back and Cancel leave it;
+/// - R2-04: an older generation's late `EVENT_ADMIN` never drops the newer dialog's request: it
+///   is sent once, a duplicate event sends nothing more, and the dialog's lock ends;
+/// - the Access actions are disabled, and refused when clicked, while a save's result is not
+///   known (`SaveUnknown`) and while the settings file cannot be used (`Writable::Unusable`).
+pub(super) fn run_admin_guards(
+    wake: Wake,
+    log: Option<PathBuf>,
+    app_dir: PathBuf,
+    probes: Arc<Probes>,
+) -> bool {
+    let mut step = stepper(log.clone());
+    let lang = Lang::detect();
+    let on_disk = settings::load(&app_dir).ok();
+    let Some((a, b)) = on_disk
+        .as_ref()
+        .filter(|s| s.instances.len() >= 2)
+        .map(|s| (s.instances[0].clone(), s.instances[1].clone()))
+    else {
+        step("admin_guards_fixture", false);
+        wake.send(Msg::Quit);
+        return false;
+    };
+    let statuses = || probes.statuses.lock().unwrap().clone();
+    let status_of = |id: &str| statuses().into_iter().find(|s| s.id == id);
+    let revision = || {
+        probes
+            .controller
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.revision)
+    };
+    let record_path = std::env::var_os("MEMOCAMPUS_STUB_ADMIN_RECORD").map(PathBuf::from);
+    let requests = |op: &str, id: &str| {
+        record_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| {
+                text.lines()
+                    .filter(|line| {
+                        (op.is_empty() || line.contains(&format!("\"op\":\"{op}\"")))
+                            && line.contains(id)
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let changes = || requests("grant", "") + requests("revoke", "");
+    // R2-06's fixture, before the dialog (operations are refused while it is shown): B leaves the
+    // saved settings while it runs; the manager still lists it (held as removed).
+    let mut without_b = on_disk.clone().unwrap();
+    without_b.instances.retain(|instance| instance.id != b.id);
+    let before = revision();
+    let removed = settings::save(&app_dir, &without_b).is_ok() && {
+        wake.send(Msg::Act(Action::Reload));
+        wait_until(&|| revision() > before, 10)
+            && wait_until(
+                &|| status_of(&b.id).is_some_and(|s| s.hold == Some(Hold::Removed)),
+                15,
+            )
+    };
+    let mut ok = step(
+        "admin_guards_b_left_the_settings_and_is_still_listed",
+        removed,
+    );
+    let open = |probes: &Probes| {
+        wake.send(Msg::Act(Action::OpenSettingsDialog));
+        wait_until(
+            &|| {
+                probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_OPEN
+                    && !dialog::current().is_null()
+            },
+            10,
+        )
+    };
+    let opened = open(&probes);
+    ok &= step("admin_guards_dialog_opens", opened);
+    if !removed || !opened {
+        wake.send(Msg::Quit);
+        return false;
+    }
+    let tab = dialog::control(ids::TAB);
+    let list = dialog::control(ids::LIST);
+    let execute = || dialog::control(ids::page(1, 1, 0));
+    let grant_button = || dialog::control(ids::page(1, 1, 1));
+    let revoke_button = || dialog::control(ids::page(1, 1, 2));
+    let note = || text_of(dialog::control(ids::page(1, 2, 0)));
+    let approval = || text_of(dialog::control(ids::page(1, 6, 1)));
+    let notice = || text_of(dialog::control(ids::NOTICE));
+    let cmd = |button: usize| {
+        post(
+            dialog::current(),
+            WM_COMMAND,
+            ids::page(1, 1, button) as usize,
+            0,
+        )
+    };
+    let settle = || std::thread::sleep(Duration::from_millis(300));
+    // A page key as the UI thread's message loop gets it: the key posted to the list, Ctrl taken
+    // as held for it (a posted key carries no keyboard state).
+    let page_key = |key: usize| {
+        fault::arm(Fault::PageKeyCtrlHeld, 1);
+        post(dialog::control(ids::LIST), WM_KEYDOWN, key, 0)
+    };
+    // The tab control's own page change, as a click on a tab makes it: its selection moved, then
+    // its notification sent to the dialog (handled on the UI thread; this thread waits for it).
+    let tab_click = |page: usize| {
+        use windows_sys::Win32::UI::Controls::{NMHDR, TCM_SETCURSEL, TCN_SELCHANGE};
+        let header = NMHDR {
+            hwndFrom: dialog::control(ids::TAB),
+            idFrom: ids::TAB as usize,
+            code: TCN_SELCHANGE,
+        };
+        // SAFETY: messages to the dialog's own windows; the header lives for the sent call.
+        unsafe {
+            SendMessageW(dialog::control(ids::TAB), TCM_SETCURSEL, page, 0);
+            SendMessageW(
+                dialog::current(),
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_NOTIFY,
+                ids::TAB as usize,
+                &header as *const NMHDR as LPARAM,
+            );
+        }
+    };
+
+    // R2-05, normal state: each way of turning the page really turns it (no no-op passes).
+    let done = || dialog::page_probes().2;
+    let start = done();
+    ok &= step(
+        "admin_guards_pages_turn_normally_on_the_ui_thread",
+        post(tab, WM_KEYDOWN, VK_RIGHT, 0)
+            && wait_until(&|| page_of(tab) == 1 && done() > start, 5)
+            && page_key(VK_NEXT)
+            && wait_until(&|| page_of(tab) == 2, 5)
+            && page_key(VK_PRIOR)
+            && wait_until(&|| page_of(tab) == 1, 5)
+            && page_key(VK_TAB)
+            && wait_until(&|| page_of(tab) == 2, 5)
+            && {
+                tab_click(1);
+                page_of(tab) == 1
+            }
+            && fault::taken(Fault::PageKeyCtrlHeld) == 3
+            && done() >= start + 5,
+    );
+    ok &= step(
+        "admin_guards_status_of_a",
+        wait_until(&|| selected(list) == Some(0), 5)
+            && wait_until(&|| approval() == t(lang, Key::AdminNone), 10)
+            && enabled(execute()),
+    );
+
+    // R2-06: B is listed (the manager still has it), not saved: its Access actions are disabled,
+    // and a click that reaches the handler confirms nothing and asks nothing.
+    let help = t(lang, Key::AdminHelp);
+    ok &= step(
+        "admin_guards_removed_b_selected_actions_disabled",
+        post(list, WM_KEYDOWN, VK_DOWN, 0)
+            && wait_until(&|| selected(list) == Some(1), 5)
+            && wait_until(
+                &|| !enabled(execute()) && !enabled(grant_button()) && !enabled(revoke_button()),
+                5,
+            ),
+    );
+    let b_before = requests("", &b.id);
+    // One at a time (an earlier one's lock must not be what refuses a later one): no
+    // confirmation, no request handed to the UI (whose refusal is logged as `admin_not_sent`).
+    let not_sent = || {
+        log.as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map_or(0, |text| text.matches("admin_not_sent").count())
+    };
+    let not_sent_before = not_sent();
+    let mut each_refused = true;
+    for button in [2, 1, 0] {
+        cmd(button);
+        settle();
+        each_refused &= note() == help && !note().contains(&b.name) && enabled(list);
+    }
+    ok &= step(
+        "admin_guards_removed_b_direct_commands_confirm_and_send_nothing",
+        each_refused
+            && not_sent() == not_sent_before
+            && requests("", &b.id) == b_before
+            && enabled(list)
+            && page_key(VK_NEXT)
+            && wait_until(&|| page_of(tab) == 2, 5)
+            && page_key(VK_PRIOR)
+            && wait_until(&|| page_of(tab) == 1, 5),
+    );
+    ok &= step(
+        "admin_guards_back_to_a",
+        post(list, WM_KEYDOWN, VK_UP, 0)
+            && wait_until(&|| selected(list) == Some(0), 5)
+            && wait_until(
+                &|| approval() == t(lang, Key::AdminNone) && enabled(execute()),
+                10,
+            ),
+    );
+
+    // R2-05, locked: while the grant is confirmed every page turn and selection change is
+    // refused (counted where the handlers refuse it) and the page and selection stay.
+    ok &= step(
+        "admin_guards_grant_confirmation_shown",
+        cmd(1) && wait_until(&|| note().contains(&a.name), 5) && enabled(execute()),
+    );
+    let (turns, changes_refused, _) = dialog::page_probes();
+    // Armed once for the three keys (arming again before the UI thread takes one would not add).
+    fault::arm(Fault::PageKeyCtrlHeld, 3);
+    for key in [VK_TAB, VK_NEXT, VK_PRIOR] {
+        post(list, WM_KEYDOWN, key, 0);
+    }
+    post(tab, WM_KEYDOWN, VK_RIGHT, 0);
+    post(list, WM_KEYDOWN, VK_DOWN, 0);
+    let refused = wait_until(&|| dialog::page_probes().0 >= turns + 3, 5);
+    tab_click(2);
+    settle();
+    append_log(
+        &log,
+        &format!(
+            "selftest note=page_lock probes={:?} before=({turns},{changes_refused}) page={} selected={:?}",
+            dialog::page_probes(),
+            page_of(tab),
+            selected(list)
+        ),
+    );
+    ok &= step(
+        "admin_guards_confirmation_locks_page_keys_tab_and_selection",
+        refused
+            && dialog::page_probes().1 > changes_refused
+            && page_of(tab) == 1
+            && selected(list) == Some(0)
+            && note().contains(&a.name),
+    );
+
+    // R2-01: the confirmation does not fit (the self-test reserves exactly the room it has, then
+    // the window is made one pixel smaller): disabled, and a click that reaches the handler asks
+    // for nothing; once it fits again it can be carried out; one pixel smaller again, it cannot.
+    let (w, h) = window_size();
+    let room = dialog::confirm_room();
+    dialog::reserve_confirm_room(room);
+    let resize_hint = t(lang, Key::AdminConfirmResize);
+    // One pixel smaller than the size it fits at (`resize` is refused below the window's minimum:
+    // the client height is checked to have really changed).
+    let unfit = |label: &str, step: &mut dyn FnMut(&str, bool) -> bool| {
+        let grants = changes();
+        let before_h = client_size().1;
+        let resized = resize(w, h - 1) && wait_until(&|| client_size().1 == before_h - 1, 5);
+        let disabled = wait_until(&|| !enabled(execute()) && notice() == resize_hint, 5);
+        cmd(0);
+        settle();
+        step(
+            label,
+            resized
+                && disabled
+                && changes() == grants
+                && !enabled(execute())
+                && note().contains(&a.name),
+        )
+    };
+    ok &= unfit("admin_guards_grant_unfit_click_refused", &mut step);
+    ok &= step(
+        "admin_guards_grant_fits_after_resize",
+        resize(w, h)
+            && wait_until(
+                &|| enabled(execute()) && notice() != resize_hint && note().contains(&a.name),
+                5,
+            ),
+    );
+    // Measured for this size, then the room shrinks with no new layout: the click measures again
+    // and asks for nothing.
+    dialog::reserve_confirm_room(room + 1);
+    let grants = changes();
+    cmd(0);
+    settle();
+    ok &= step(
+        "admin_guards_stale_fit_is_measured_again_at_the_click",
+        changes() == grants && !enabled(execute()) && note().contains(&a.name),
+    );
+    dialog::reserve_confirm_room(room);
+    ok &= step(
+        "admin_guards_grant_fits_again",
+        resize(w, h - 1) && resize(w, h) && wait_until(&|| enabled(execute()), 5),
+    );
+    ok &= unfit("admin_guards_grant_unfit_again_click_refused", &mut step);
+    ok &= step(
+        "admin_guards_back_leaves_the_unfit_confirmation",
+        enabled(grant_button())
+            && cmd(1)
+            && wait_until(
+                &|| note() == help && enabled(list) && enabled(revoke_button()),
+                5,
+            )
+            && changes() == 0,
+    );
+    // Revoke (a shorter note: it would fit where the grant's does not) in no room at all:
+    // unmeasured as it starts, then measured unfit.
+    dialog::reserve_confirm_room(100_000);
+    ok &= step(
+        "admin_guards_revoke_confirmation_unfit_from_its_start",
+        cmd(2)
+            && wait_until(&|| note().contains(&a.name), 5)
+            && wait_until(&|| !enabled(execute()) && notice() == resize_hint, 5),
+    );
+    cmd(0);
+    settle();
+    ok &= step(
+        "admin_guards_revoke_unfit_click_refused_and_cancel_leaves_it",
+        changes() == 0
+            && post(dialog::current(), WM_COMMAND, dialog::IDCANCEL, 0)
+            && wait_until(&|| note() == help && enabled(list), 5)
+            && probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_OPEN,
+    );
+    dialog::reserve_confirm_room(0);
+    resize(w, h);
+    // A note that cannot be measured (no DC, no width): never carried out.
+    fault::arm(Fault::ConfirmNoteUnmeasured, fault::ALWAYS);
+    ok &= step(
+        "admin_guards_unmeasured_confirmation_refused",
+        cmd(1)
+            && wait_until(&|| note().contains(&a.name), 5)
+            && wait_until(&|| !enabled(execute()), 5)
+            && cmd(0)
+            && {
+                settle();
+                changes() == 0 && fault::taken(Fault::ConfirmNoteUnmeasured) > 0
+            },
+    );
+    fault::clear(Fault::ConfirmNoteUnmeasured);
+    ok &= step(
+        "admin_guards_measured_again_it_fits_then_back",
+        resize(w, h - 1)
+            && resize(w, h)
+            && wait_until(&|| enabled(execute()), 5)
+            && cmd(1)
+            && wait_until(&|| note() == help, 5)
+            && changes() == 0,
+    );
+    // R2-05: after the confirmation the pages turn again.
+    ok &= step(
+        "admin_guards_pages_turn_again_after_the_confirmation",
+        page_key(VK_NEXT) && wait_until(&|| page_of(tab) == 2, 5) && {
+            tab_click(1);
+            page_of(tab) == 1
+        },
+    );
+
+    // R2-04: a new generation; its grant's EVENT_ADMIN follows a late one of generation 1.
+    ok &= step(
+        "admin_guards_dialog_reopened",
+        post(dialog::current(), WM_COMMAND, dialog::IDCANCEL, 0)
+            && wait_until(
+                &|| probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_CLOSED,
+                8,
+            )
+            && open(&probes),
+    );
+    let generation = dialog::current_generation().unwrap_or(0);
+    let tab = dialog::control(ids::TAB);
+    ok &= step(
+        "admin_guards_generation_2_grant_confirmed",
+        generation >= 2
+            && post(tab, WM_KEYDOWN, VK_RIGHT, 0)
+            && wait_until(&|| page_of(tab) == 1, 5)
+            && wait_until(
+                &|| approval() == t(lang, Key::AdminNone) && enabled(execute()),
+                10,
+            )
+            && cmd(1)
+            && wait_until(&|| note().contains(&a.name), 5)
+            && wait_until(&|| enabled(execute()), 5),
+    );
+    let owner = probes.window.load(Ordering::SeqCst) as HWND;
+    let late_event = |generation: u64| {
+        // SAFETY: a posted message to the tray's own window; nothing waits.
+        unsafe {
+            PostMessageW(
+                owner,
+                dialog::WM_DIALOG_EVENT,
+                generation as WPARAM,
+                dialog::EVENT_ADMIN,
+            ) != 0
+        }
+    };
+    // Same thread, same queue: the click is handled first (it puts generation 2's request and
+    // posts its event), then generation 1's late event, then generation 2's.
+    ok &= step(
+        "admin_guards_older_generation_event_keeps_the_newer_request",
+        cmd(0)
+            && late_event(generation - 1)
+            && wait_until(&|| requests("grant", &a.id) == 1, 10)
+            && wait_until(&|| approval() == t(lang, Key::AdminThisTarget), 10),
+    );
+    late_event(generation);
+    late_event(generation - 1);
+    settle();
+    ok &= step(
+        "admin_guards_duplicate_events_send_nothing_more_and_the_lock_ends",
+        requests("grant", &a.id) == 1
+            && enabled(dialog::control(ids::LIST))
+            && enabled(execute())
+            && enabled(revoke_button())
+            && page_key(VK_NEXT)
+            && wait_until(&|| page_of(tab) == 2, 5)
+            && page_key(VK_PRIOR)
+            && wait_until(&|| page_of(tab) == 1, 5),
+    );
+
+    // Save result not known: the Access actions are disabled and refused.
+    let description = dialog::control(ids::page(
+        0,
+        crate::dialog_model::field_row(crate::draft::Field::Description),
+        1,
+    ));
+    fault::arm(Fault::SaveUnknown, 1);
+    let value: Vec<u16> = "save unknown".encode_utf16().chain([0]).collect();
+    ok &= step(
+        "admin_guards_save_unknown",
+        !description.is_null()
+            // SAFETY: a message to the dialog's own edit; the text lives for the call.
+            && unsafe { SendMessageW(description, WM_SETTEXT, 0, value.as_ptr() as LPARAM) } != 0
+            && post(dialog::current(), WM_COMMAND, ids::APPLY as usize, 0)
+            && wait_until(&|| notice() == t(lang, Key::NoticeSaveUnknown), 15)
+            && wait_until(
+                &|| !enabled(execute()) && !enabled(grant_button()) && !enabled(revoke_button()),
+                5,
+            ),
+    );
+    let all_before = requests("", "");
+    for button in [0, 1, 2] {
+        cmd(button);
+    }
+    settle();
+    ok &= step(
+        "admin_guards_save_unknown_direct_commands_refused",
+        requests("", "") == all_before && note() == help,
+    );
+    // The settings file cannot be used (`Writable::Unusable`): reopened, the same.
+    // Cancel, and once more when the first only warned of the unsaved change.
+    let closed = post(dialog::current(), WM_COMMAND, dialog::IDCANCEL, 0)
+        && {
+            settle();
+            if probes.dialog_phase.load(Ordering::SeqCst) != DIALOG_CLOSED {
+                post(dialog::current(), WM_COMMAND, dialog::IDCANCEL, 0);
+            }
+            true
+        }
+        && wait_until(
+            &|| probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_CLOSED,
+            8,
+        );
+    let before = revision();
+    let unusable = closed
+        && std::fs::write(settings::path(&app_dir), b"{ not settings").is_ok()
+        && {
+            wake.send(Msg::Act(Action::Reload));
+            wait_until(&|| revision() > before, 10)
+        }
+        && wait_until(
+            &|| {
+                probes
+                    .controller
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|c| c.settings_invalid.is_some())
+            },
+            10,
+        )
+        && open(&probes);
+    let tab = dialog::control(ids::TAB);
+    ok &= step(
+        "admin_guards_unusable_file_actions_disabled",
+        unusable
+            && post(tab, WM_KEYDOWN, VK_RIGHT, 0)
+            && wait_until(&|| page_of(tab) == 1, 5)
+            && wait_until(
+                &|| !enabled(execute()) && !enabled(grant_button()) && !enabled(revoke_button()),
+                5,
+            ),
+    );
+    let all_before = requests("", "");
+    for button in [0, 1, 2] {
+        cmd(button);
+    }
+    settle();
+    ok &= step(
+        "admin_guards_unusable_direct_commands_refused",
+        requests("", "") == all_before && note() == help,
+    );
+    wake.send(Msg::Quit);
+    ok
+}
+
+pub(super) fn run_admin_end(wake: Wake, log: Option<PathBuf>, probes: Arc<Probes>) -> bool {
+    let mut step = stepper(log);
+    let lang = Lang::detect();
+    wake.send(Msg::Act(Action::OpenSettingsDialog));
+    let opened = wait_until(
+        &|| {
+            probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_OPEN
+                && !dialog::current().is_null()
+        },
+        10,
+    );
+    let mut ok = step("admin_end_gui_opens", opened);
+    if !opened {
+        wake.send(Msg::Quit);
+        return false;
+    }
+    let tab = dialog::control(ids::TAB);
+    ok &= step(
+        "admin_end_access_tab",
+        post(tab, WM_KEYDOWN, VK_RIGHT, 0) && wait_until(&|| page_of(tab) == 1, 5),
+    );
+    let approval = dialog::control(ids::page(1, 6, 1));
+    let refresh = dialog::control(ids::page(1, 1, 0));
+    ok &= step(
+        "admin_end_is_unknown_and_disabled",
+        wait_until(
+            &|| {
+                text_of(approval) == t(lang, Key::AdminStatusUnknown)
+                    && !enabled(refresh)
+                    && text_of(dialog::control(ids::STATUS))
+                        .contains(&t(lang, Key::DialogControllerEnded))
+            },
+            10,
+        ),
+    );
+    wake.send(Msg::Quit);
+    ok
+}
+
+/// Controller-end-after-change regression through the product dialog and settlement path.
+pub(super) fn run_admin_change_end(
+    wake: Wake,
+    log: Option<PathBuf>,
+    app_dir: PathBuf,
+    probes: Arc<Probes>,
+    revoke: bool,
+) -> bool {
+    let mut step = stepper(log);
+    let lang = Lang::detect();
+    let Some(saved) = settings::load(&app_dir)
+        .ok()
+        .and_then(|settings| settings.instances.first().cloned())
+    else {
+        step("admin_change_end_saved_fixture", false);
+        wake.send(Msg::Quit);
+        return false;
+    };
+    let marker = app_dir.join(format!("stub-approved-{}", saved.id));
+    if revoke {
+        let _ = std::fs::write(&marker, "1");
+    }
+    wake.send(Msg::Act(Action::OpenSettingsDialog));
+    let opened = wait_until(
+        &|| probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_OPEN,
+        10,
+    );
+    let mut ok = step("admin_change_end_opened", opened);
+    if !opened {
+        wake.send(Msg::Quit);
+        return false;
+    }
+    let tab = dialog::control(ids::TAB);
+    ok &= step(
+        "admin_change_end_access",
+        post(tab, WM_KEYDOWN, VK_RIGHT, 0) && wait_until(&|| page_of(tab) == 1, 5),
+    );
+    let approval = dialog::control(ids::page(1, 6, 1));
+    let expected_status = if revoke {
+        Key::AdminThisTarget
+    } else {
+        Key::AdminNone
+    };
+    ok &= step(
+        "admin_change_end_status_ready",
+        wait_until(&|| text_of(approval) == t(lang, expected_status), 10),
+    );
+    let action = if revoke { 2 } else { 1 };
+    let execute = || {
+        post(
+            dialog::current(),
+            WM_COMMAND,
+            ids::page(1, 1, 0) as usize,
+            0,
+        )
+    };
+    ok &= step(
+        "admin_change_end_confirmation_before_send",
+        post(
+            dialog::current(),
+            WM_COMMAND,
+            ids::page(1, 1, action) as usize,
+            0,
+        ) && wait_until(
+            &|| text_of(dialog::control(ids::page(1, 2, 0))).contains(&saved.name),
+            5,
+        ),
+    );
+    fault::arm(Fault::OperationPanic, 1);
+    ok &= step("admin_change_end_execute_posted", execute());
+    let unknown_result = wait_until(
+        &|| {
+            probes
+                .admin_request
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|request| request.op.changes_state())
+                && text_of(approval) == t(lang, Key::AdminStatusUnknown)
+                && text_of(dialog::control(ids::page(1, 11, 1))) == t(lang, Key::AdminResultUnknown)
+                && text_of(dialog::control(ids::STATUS))
+                    .contains(&t(lang, Key::DialogControllerEnded))
+        },
+        15,
+    );
+    ok &= step(
+        "admin_change_end_unknown_and_controller_ended",
+        unknown_result,
+    );
+
+    // The pending request is retained for one late correlated answer, but no longer owns a close
+    // lock. Closing tears down only this dialog; the UI keeps the request and its Unknown report.
+    ok &= step(
+        "admin_change_end_cancel_closes",
+        post(dialog::current(), WM_COMMAND, dialog::IDCANCEL, 0)
+            && wait_until(
+                &|| probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_CLOSED,
+                8,
+            ),
+    );
+    wake.send(Msg::Act(Action::OpenSettingsDialog));
+    let reopened = wait_until(
+        &|| probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_OPEN,
+        10,
+    );
+    ok &= step("admin_change_end_reopened", reopened);
+    if !reopened {
+        wake.send(Msg::Quit);
+        return false;
+    }
+    let tab = dialog::control(ids::TAB);
+    post(tab, WM_KEYDOWN, VK_RIGHT, 0);
+    wait_until(&|| page_of(tab) == 1, 5);
+    let approval = dialog::control(ids::page(1, 6, 1));
+    let last = dialog::control(ids::page(1, 11, 1));
+    let grant = dialog::control(ids::page(1, 1, 1));
+    ok &= step(
+        "admin_change_end_unknown_survives_reopen_and_is_disabled",
+        wait_until(
+            &|| {
+                text_of(approval) == t(lang, Key::AdminStatusUnknown)
+                    && text_of(last) == t(lang, Key::AdminResultUnknown)
+                    && !enabled(grant)
+            },
+            5,
+        ),
+    );
+    let request = probes.admin_request.lock().unwrap().clone();
+    let Some(request) = request else {
+        step("admin_change_end_request_captured", false);
+        wake.send(Msg::Quit);
+        return false;
+    };
+    let outcome = if revoke {
+        AdminOutcome::Answered(AdminResult::Withdrawn {
+            approval: ApprovalEffect::Removed,
+        })
+    } else {
+        AdminOutcome::Answered(AdminResult::Approved {
+            generation: "late-generation".into(),
+            mode: VaultMode::Plain,
+        })
+    };
+    let report = AdminReport { request, outcome };
+    wake.send(Msg::SelfTestAdminReport(report.clone()));
+    let expected_result = if revoke {
+        Key::AdminResultRevoked
+    } else {
+        Key::AdminResultApproved
+    };
+    ok &= step(
+        "admin_change_end_late_answer_updates_original_instance_only",
+        wait_until(&|| text_of(last) == t(lang, expected_result), 5)
+            && text_of(approval) == t(lang, Key::AdminStatusUnknown)
+            && !enabled(grant),
+    );
+    wake.send(Msg::SelfTestAdminReport(report));
+    std::thread::sleep(Duration::from_millis(150));
+    ok &= step(
+        "admin_change_end_duplicate_late_answer_rejected_controller_remains_ended",
+        text_of(last) == t(lang, expected_result)
+            && text_of(approval) == t(lang, Key::AdminStatusUnknown)
+            && !enabled(grant)
+            && text_of(dialog::control(ids::STATUS)).contains(&t(lang, Key::DialogControllerEnded)),
+    );
+    wake.send(Msg::Quit);
+    ok
+}
+
+/// The pending-status/save-conflict interleaving from review R1-06, through the real dialog and
+/// Controller queue. A slow status for A is already running when B is selected and Save conflicts.
+pub(super) fn run_admin_save_conflict(
+    wake: Wake,
+    log: Option<PathBuf>,
+    app_dir: PathBuf,
+    probes: Arc<Probes>,
+) -> bool {
+    let mut step = stepper(log.clone());
+    let lang = Lang::detect();
+    let Some(saved) = settings::load(&app_dir).ok() else {
+        step("admin_save_conflict_fixture", false);
+        wake.send(Msg::Quit);
+        return false;
+    };
+    if saved.instances.len() < 2 {
+        step("admin_save_conflict_two_instances", false);
+        wake.send(Msg::Quit);
+        return false;
+    }
+    let (a, b) = (saved.instances[0].id.clone(), saved.instances[1].id.clone());
+    wake.send(Msg::Act(Action::OpenSettingsDialog));
+    let opened = wait_until(
+        &|| probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_OPEN,
+        10,
+    );
+    let mut ok = step("admin_save_conflict_dialog_opened", opened);
+    if !opened {
+        wake.send(Msg::Quit);
+        return false;
+    }
+    let tab = dialog::control(ids::TAB);
+    let list = dialog::control(ids::LIST);
+    post(tab, WM_KEYDOWN, VK_RIGHT, 0);
+    ok &= step(
+        "admin_save_conflict_access_tab",
+        wait_until(&|| page_of(tab) == 1, 5),
+    );
+    let record_path = std::env::var_os("MEMOCAMPUS_STUB_ADMIN_RECORD").map(PathBuf::from);
+    let status_count = |id: &str| {
+        record_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| {
+                text.lines()
+                    .filter(|line| line.contains("\"op\":\"status\"") && line.contains(id))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    ok &= step(
+        "admin_save_conflict_a_status_in_flight",
+        wait_until(&|| status_count(&a) == 1, 5),
+    );
+    ok &= step(
+        "admin_save_conflict_selection_a_b_a_b_while_status_pending",
+        post(list, WM_KEYDOWN, VK_DOWN, 0)
+            && wait_until(&|| selected(list) == Some(1), 2)
+            && post(list, WM_KEYDOWN, VK_UP, 0)
+            && wait_until(&|| selected(list) == Some(0), 2)
+            && post(list, WM_KEYDOWN, VK_DOWN, 0)
+            && wait_until(&|| selected(list) == Some(1), 2),
+    );
+    ok &= step(
+        "admin_save_conflict_b_selected_and_save_requested",
+        wait_until(&|| selected(list) == Some(1), 5)
+            && post(tab, WM_KEYDOWN, VK_LEFT, 0)
+            && wait_until(&|| page_of(tab) == 0, 5)
+            && {
+                let row = crate::dialog_model::field_row(crate::draft::Field::Description);
+                let edit = dialog::control(ids::page(0, row, 1));
+                let value: Vec<u16> = "draft on B".encode_utf16().chain([0]).collect();
+                !edit.is_null()
+                    && unsafe { SendMessageW(edit, WM_SETTEXT, 0, value.as_ptr() as LPARAM) } != 0
+                    && post(dialog::current(), WM_COMMAND, ids::APPLY as usize, 0)
+                    && wait_until(
+                        &|| {
+                            log.as_ref()
+                                .and_then(|path| std::fs::read_to_string(path).ok())
+                                .is_some_and(|text| text.contains("save_sent"))
+                        },
+                        5,
+                    )
+            },
+    );
+    let mut external = saved.clone();
+    external.instances[0].description = Some("external writer revision".into());
+    ok &= step(
+        "admin_save_conflict_external_revision_written",
+        settings::save(&app_dir, &external).is_ok(),
+    );
+    ok &= step(
+        "admin_save_conflict_settled_then_latest_b_status_sent",
+        wait_until(&|| status_count(&b) == 1, 20)
+            && wait_until(
+                &|| text_of(dialog::control(ids::page(1, 6, 1))) == t(lang, Key::AdminNone),
+                12,
+            ),
+    );
+    wake.send(Msg::Quit);
+    ok
+}
+
+/// A Controller end while approval is only being confirmed cancels the unsent local ask and
+/// restores the dialog layout without opening a change request.
+pub(super) fn run_admin_confirm_end(
+    wake: Wake,
+    log: Option<PathBuf>,
+    app_dir: PathBuf,
+    probes: Arc<Probes>,
+) -> bool {
+    let mut step = stepper(log);
+    let lang = Lang::detect();
+    let Some(saved) = settings::load(&app_dir)
+        .ok()
+        .and_then(|settings| settings.instances.first().cloned())
+    else {
+        step("admin_confirm_end_fixture", false);
+        wake.send(Msg::Quit);
+        return false;
+    };
+    wake.send(Msg::Act(Action::OpenSettingsDialog));
+    let opened = wait_until(
+        &|| probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_OPEN,
+        10,
+    );
+    let mut ok = step("admin_confirm_end_dialog_opened", opened);
+    if !opened {
+        wake.send(Msg::Quit);
+        return false;
+    }
+    let tab = dialog::control(ids::TAB);
+    post(tab, WM_KEYDOWN, VK_RIGHT, 0);
+    let access = dialog::control(ids::page(1, 6, 1));
+    let grant = dialog::control(ids::page(1, 1, 1));
+    ok &= step(
+        "admin_confirm_end_status_ready",
+        wait_until(
+            &|| page_of(tab) == 1 && text_of(access) == t(lang, Key::AdminNone),
+            10,
+        ),
+    );
+    post(
+        dialog::current(),
+        WM_COMMAND,
+        ids::page(1, 1, 1) as usize,
+        0,
+    );
+    ok &= step(
+        "admin_confirm_end_confirmation_shown_not_sent",
+        wait_until(
+            &|| text_of(dialog::control(ids::page(1, 2, 0))).contains(&saved.name),
+            5,
+        ) && enabled(grant),
+    );
+    wake.send(Msg::EndOperationsProbe(true));
+    let note = dialog::control(ids::page(1, 2, 0));
+    ok &= step(
+        "admin_confirm_end_confirmation_cleared_fail_closed",
+        wait_until(
+            &|| {
+                text_of(access) == t(lang, Key::AdminNone)
+                    && !text_of(note).contains(&saved.name)
+                    && !enabled(grant)
+                    && text_of(dialog::control(ids::STATUS))
+                        .contains(&t(lang, Key::DialogControllerEnded))
+            },
+            10,
+        ),
+    );
+    ok &= step(
+        "admin_confirm_end_cancel_closes_without_mutation",
+        post(dialog::current(), WM_COMMAND, dialog::IDCANCEL, 0)
+            && wait_until(
+                &|| probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_CLOSED,
+                8,
+            ),
+    );
     wake.send(Msg::Quit);
     ok
 }

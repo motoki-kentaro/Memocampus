@@ -100,16 +100,21 @@
 //! `DETACHED_PROCESS` (Slice 1), and files and folders are opened through `ShellExecuteW`, never
 //! through a shell.
 
-use crate::admin::CancelToken;
+use crate::admin::{
+    AdminOp, AdminOutcome, AdminReport, AdminResult, AdminTracker, CancelToken,
+    ControllerEnd as AdminControllerEnd, Delivery, NotStarted, Unknown,
+};
 use crate::adminproc::{exe_beside, ProcessAdmin};
 use crate::autostart::WinRegistry;
 use crate::controller::SaveRequest;
 use crate::controller::{Controller, ControllerState, Opener};
 use crate::dialog::{
-    self, EVENT_CLOSE, EVENT_CREATED, EVENT_CREATE_FAILED, EVENT_DESTROYED, EVENT_SAVE,
-    WM_DIALOG_EVENT,
+    self, AdminAction, AdminSelection, EVENT_ADMIN, EVENT_CLOSE, EVENT_CREATED,
+    EVENT_CREATE_FAILED, EVENT_DESTROYED, EVENT_SAVE, EVENT_SELECTION, WM_DIALOG_EVENT,
 };
-use crate::dialog_model::{self, ControllerHealth, DialogSnapshot, EditSource, SaveView};
+use crate::dialog_model::{
+    self, AdminView, ApprovalView, ControllerHealth, DialogSnapshot, EditSource, SaveView,
+};
 use crate::fault::{self, Fault};
 use crate::i18n::{t, Key, Lang};
 use crate::manager::{finish_all, Incarnation, InstanceManager, Spawner, Status};
@@ -132,6 +137,7 @@ use crate::view::{
 use crate::wake::{Gate, Kind, Poster};
 use crate::winproc::WinLauncher;
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -311,6 +317,8 @@ pub enum Msg {
     /// `true` by a panic in a reload handed to it here, `false` by closing its queue (as the quit
     /// does), so it ends in order.
     EndOperationsProbe(bool),
+    /// Inject a correlated late answer into the real administration settlement path (self-test only).
+    SelfTestAdminReport(AdminReport),
 }
 
 impl Kind for Msg {
@@ -329,6 +337,7 @@ impl Kind for Msg {
                 | Msg::CloseMenuProbe
                 | Msg::SendWhileBusy(..)
                 | Msg::EndOperationsProbe(_)
+                | Msg::SelfTestAdminReport(_)
         )
     }
 }
@@ -388,6 +397,25 @@ pub enum Scenario {
     /// The settings dialog's contents (Slice 2C-3): the list, the pages, the keyboard, resizing,
     /// DPI changes, updates while it is shown and their lost notices, its fonts and GDI objects.
     Gui,
+    /// The Access tab's publication actions through an isolated stand-in Native Host.
+    GuiAdmin,
+    /// Quit while a GUI-initiated administration process is still running.
+    GuiAdminQuit,
+    /// The controller ends while the Access tab's status is in flight.
+    GuiAdminEnd,
+    /// A grant or revoke completes in the host, but the controller ends before publishing it.
+    GuiAdminChangeEnd,
+    /// The same end path after a revoke request.
+    GuiAdminRevokeEnd,
+    /// A queued Save conflicts while a prior status request is in flight; the latest selection is rechecked.
+    GuiAdminSaveConflict,
+    /// A pending approval confirmation is cleared when the Controller ends before send.
+    GuiAdminConfirmEnd,
+    /// The Access tab's guards (review round 2): an unfit confirmation, page turns while locked, a
+    /// late event of an older generation, an instance that left the saved settings.
+    GuiAdminGuards,
+    /// A grant changes the isolated marker, then the stand-in host loses its answer.
+    GuiAdminUnknown,
     /// The operations thread ends in order while the dialog is shown (review round 1, S2C3-04).
     ControllerEnd,
     /// It panics while the dialog is shown, and its end notice is lost (S2C3-04).
@@ -419,6 +447,15 @@ impl Scenario {
             "close-while-busy" => Some(Self::CloseWhileBusy),
             "session-end-while-busy" => Some(Self::SessionEndWhileBusy),
             "gui" => Some(Self::Gui),
+            "gui-admin" => Some(Self::GuiAdmin),
+            "gui-admin-quit" => Some(Self::GuiAdminQuit),
+            "gui-admin-end" => Some(Self::GuiAdminEnd),
+            "gui-admin-change-end" => Some(Self::GuiAdminChangeEnd),
+            "gui-admin-revoke-end" => Some(Self::GuiAdminRevokeEnd),
+            "gui-admin-save-conflict" => Some(Self::GuiAdminSaveConflict),
+            "gui-admin-confirm-end" => Some(Self::GuiAdminConfirmEnd),
+            "gui-admin-guards" => Some(Self::GuiAdminGuards),
+            "gui-admin-unknown" => Some(Self::GuiAdminUnknown),
             "controller-end" => Some(Self::ControllerEnd),
             "controller-panic" => Some(Self::ControllerPanic),
             "edit" => Some(Self::Edit),
@@ -584,6 +621,8 @@ struct Probes {
     window: AtomicUsize,
     /// What a requested dialog waits for now (`WAIT_*`).
     dialog_wait: AtomicU8,
+    /// The most recent change request, captured for the GUI lifecycle self-test only.
+    admin_request: Mutex<Option<crate::admin::AdminRequest>>,
 }
 
 const WAIT_NONE: u8 = 0;
@@ -658,6 +697,13 @@ struct Ui {
     /// Slice 2C-5: set by the quit before the operations queue closes, so an MCP administration
     /// request still queued never starts the Native Host and one that runs is ended at once.
     admin_cancel: CancelToken,
+    admin_tracker: AdminTracker,
+    admin_selection: Option<AdminSelection>,
+    admin_flight: Option<AdminSelection>,
+    admin_state: ApprovalView,
+    admin_recheck: bool,
+    admin_last: HashMap<String, AdminSlot>,
+    admin_dispatch_ack: u64,
     /// The session's end was handled (once only, R2-F3).
     session_ended: bool,
     quit_report: Option<QuitReport>,
@@ -698,6 +744,158 @@ struct SaveDone {
     view: SaveView,
 }
 
+#[derive(Debug, Clone)]
+struct AdminRecord {
+    report: AdminReport,
+    saved_target: Option<String>,
+}
+
+impl AdminRecord {
+    fn id(&self) -> u64 {
+        self.report.request.id
+    }
+}
+
+/// Whether an administration report is settled (`Final`) or a placeholder recorded when the
+/// controller ended before a sent request's own outcome arrived (`Provisional`, R3-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdminReportKind {
+    Final,
+    Provisional,
+}
+
+/// What is kept of one instance's administration results (review round 2, R2-03; round 3, R3-01):
+/// the newest settled result of a request that may have changed something
+/// (`AdminOutcome::may_have_changed`: every outcome but a `NotStarted`, a `Rejected` and a
+/// `Status`), the newest attempt after it that changed nothing, and any unsettled provisional
+/// `Unknown(ControllerEnded)` kept separately until the same request's late answer settles it so
+/// it never discards a prior important result.
+#[derive(Debug, Clone, Default)]
+struct AdminSlot {
+    changed: Option<AdminRecord>,
+    attempt: Option<AdminRecord>,
+    provisional: Option<AdminRecord>,
+}
+
+impl AdminSlot {
+    /// The newest request any slot entry holds (to order what is dropped first).
+    fn newest(&self) -> u64 {
+        [&self.changed, &self.attempt, &self.provisional]
+            .into_iter()
+            .flatten()
+            .map(AdminRecord::id)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// It holds a result whose effects are not all known to be done (R2-02, R3-01: a provisional
+    /// `Unknown`, or a settled `Unknown`, `Partial` or `Failed`): dropped last.
+    fn unresolved(&self) -> bool {
+        self.provisional.is_some()
+            || self.changed.as_ref().is_some_and(|record| {
+                !matches!(
+                    record.report.outcome,
+                    AdminOutcome::Answered(
+                        AdminResult::Approved { .. }
+                            | AdminResult::Withdrawn { .. }
+                            | AdminResult::Forgotten { .. }
+                    )
+                )
+            })
+    }
+
+    /// What the dialog shows: an unsettled provisional `Unknown` while its late answer is pending,
+    /// otherwise the settled result that may have changed something (or the newest attempt if
+    /// none), together with any strictly newer non-changing attempt beside it.
+    fn shown(&self) -> (Option<&AdminRecord>, Option<&AdminRecord>) {
+        if let Some(provisional) = &self.provisional {
+            (
+                Some(provisional),
+                self.attempt
+                    .as_ref()
+                    .filter(|attempt| attempt.id() > provisional.id()),
+            )
+        } else {
+            match (&self.changed, &self.attempt) {
+                (Some(changed), attempt) => (
+                    Some(changed),
+                    attempt.as_ref().filter(|a| a.id() > changed.id()),
+                ),
+                (None, attempt) => (attempt.as_ref(), None),
+            }
+        }
+    }
+}
+
+/// How many instances' results are kept (R2-02): twice the instances a settings file may hold.
+/// Never reached by dropping the results of an instance in `protected` (the instances of the
+/// settings in force, those the manager still lists, and the one asked about or selected), nor
+/// that of the instance just recorded: when nothing else can go, the map stays above the limit,
+/// by at most those instances' count, until they leave the settings and the manager.
+const ADMIN_REPORT_LIMIT: usize = crate::settings::MAX_INSTANCES * 2;
+
+fn record_admin_report(
+    records: &mut HashMap<String, AdminSlot>,
+    report: AdminReport,
+    saved_target: Option<String>,
+    kind: AdminReportKind,
+    protected: &HashSet<String>,
+) {
+    let instance = report.request.instance_id.clone();
+    let id = report.request.id;
+    let changes = report.outcome.may_have_changed(report.request.op);
+    let record = AdminRecord {
+        report,
+        saved_target,
+    };
+    let slot = records.entry(instance.clone()).or_default();
+    match kind {
+        AdminReportKind::Provisional => {
+            if slot.changed.as_ref().is_none_or(|old| id > old.id())
+                && slot.attempt.as_ref().is_none_or(|old| id > old.id())
+                && slot.provisional.as_ref().is_none_or(|old| id > old.id())
+            {
+                slot.provisional = Some(record);
+            }
+        }
+        AdminReportKind::Final => {
+            // Only the same request's late answer (accepted once by the tracker) clears its
+            // provisional placeholder; prior `changed` stays intact if the late answer changed
+            // nothing (`NotStarted` or `Rejected`).
+            if slot.provisional.as_ref().is_some_and(|old| old.id() == id) {
+                slot.provisional = None;
+            }
+            if changes {
+                if slot.provisional.is_none()
+                    && slot.changed.as_ref().is_none_or(|old| id > old.id())
+                    && slot.attempt.as_ref().is_none_or(|old| old.id() != id)
+                {
+                    if slot.attempt.as_ref().is_some_and(|old| old.id() < id) {
+                        slot.attempt = None;
+                    }
+                    slot.changed = Some(record);
+                }
+            } else if slot.provisional.as_ref().is_none_or(|old| id > old.id())
+                && slot.changed.as_ref().is_none_or(|old| id > old.id())
+                && slot.attempt.as_ref().is_none_or(|old| id > old.id())
+            {
+                slot.attempt = Some(record);
+            }
+        }
+    }
+    while records.len() > ADMIN_REPORT_LIMIT {
+        // Of the instances that may go: first those whose results are all settled, then those with
+        // a result not known to be done; the oldest first within each.
+        let victim = records
+            .iter()
+            .filter(|(id, _)| **id != instance && !protected.contains(*id))
+            .min_by_key(|(_, slot)| (slot.unresolved(), slot.newest()))
+            .map(|(id, _)| id.clone());
+        let Some(victim) = victim else { break };
+        records.remove(&victim);
+    }
+}
+
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
     /// The gate of the window of this thread, reachable without borrowing `UI`: closed when the
@@ -725,6 +923,83 @@ pub fn append_log(path: &Option<PathBuf>, text: &str) {
 impl Ui {
     fn log(&self, text: &str) {
         append_log(&self.log, text);
+    }
+
+    fn record_admin_report(&mut self, report: AdminReport, saved_target: Option<String>) {
+        let protected = self.admin_protected_ids();
+        record_admin_report(
+            &mut self.admin_last,
+            report,
+            saved_target,
+            AdminReportKind::Final,
+            &protected,
+        );
+    }
+
+    fn record_provisional_admin_report(
+        &mut self,
+        report: AdminReport,
+        saved_target: Option<String>,
+    ) {
+        let protected = self.admin_protected_ids();
+        record_admin_report(
+            &mut self.admin_last,
+            report,
+            saved_target,
+            AdminReportKind::Provisional,
+            &protected,
+        );
+    }
+
+    /// The instances whose administration results are never dropped to keep the map bounded
+    /// (R2-02): those of the settings in force (the last valid reading, kept while the file cannot
+    /// be used), those the manager still lists (one that left the settings and still runs, or
+    /// stops), and the one selected, in flight or pending.
+    fn admin_protected_ids(&self) -> HashSet<String> {
+        let mut ids: HashSet<String> = self
+            .controller
+            .as_ref()
+            .and_then(|state| state.settings.as_ref())
+            .map(|settings| {
+                settings
+                    .instances
+                    .iter()
+                    .map(|instance| instance.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        ids.extend(self.manager.statuses().into_iter().map(|status| status.id));
+        ids.extend(
+            [&self.admin_selection, &self.admin_flight]
+                .into_iter()
+                .flatten()
+                .map(|selection| selection.instance_id.clone()),
+        );
+        if let Some(request) = self.admin_tracker.pending() {
+            ids.insert(request.instance_id.clone());
+        }
+        ids
+    }
+
+    fn admin_change_in_progress(&self) -> bool {
+        !self.admin_tracker.has_controller_ended()
+            && self
+                .admin_tracker
+                .pending()
+                .is_some_and(|request| request.op.changes_state())
+    }
+
+    fn sync_dialog_admin_selection(&mut self, generation: u64) {
+        if self.quitting
+            || self.quit_asked()
+            || self.dialog.phase() != (DialogPhase::Open { generation })
+        {
+            return;
+        }
+        let selection = dialog::admin_selection(generation);
+        if selection != self.admin_selection {
+            self.on_admin_selection(generation);
+        }
     }
 
     /// Handles what is in the channel. The dialog is reconciled with its window first, before every
@@ -828,6 +1103,12 @@ impl Ui {
                 } else {
                     // The queue closed: the thread finishes and ends in order.
                     self.ops = None;
+                }
+            }
+            Msg::SelfTestAdminReport(report) => {
+                if fault::enabled() {
+                    self.settle_admin(&report);
+                    self.refresh();
                 }
             }
         }
@@ -1032,10 +1313,14 @@ impl Ui {
         // Taken by the manager (or not, while quitting) before the dialog hears of the result.
         let applied = step.apply && !self.quitting;
         let report = state.save.clone();
+        let admin_report = state.admin.clone();
         *self.probes.controller.lock().expect("controller") = Some(state.clone());
         self.controller = Some(state);
         if let Some(report) = report {
             self.settle_save(&report, applied);
+        }
+        if let Some(report) = admin_report.as_ref() {
+            self.settle_admin(report);
         }
         if !self.started_automatically && !self.quit_asked() {
             self.started_automatically = true;
@@ -1152,6 +1437,41 @@ impl Ui {
         // was disconnected, so it is let go. The quit is handed `controller_ended` as it is; were
         // the receiver kept, a reading after the quit took that would log an end "lost".
         self.controller_done = None;
+        if let Some(ended) = self.admin_tracker.controller_ended() {
+            let saved_target = self
+                .admin_flight
+                .as_ref()
+                .map(|flight| flight.saved_target.clone());
+            match ended {
+                AdminControllerEnd::NotSent(request) => {
+                    if request.op == AdminOp::Status {
+                        self.admin_state = ApprovalView::Failed("controller_ended".into());
+                    } else {
+                        self.record_admin_report(
+                            AdminReport {
+                                request,
+                                outcome: AdminOutcome::NotStarted(NotStarted::ControllerEnded),
+                            },
+                            saved_target,
+                        );
+                    }
+                    self.admin_flight = None;
+                }
+                AdminControllerEnd::Unknown(request) => {
+                    self.admin_state = ApprovalView::Unknown;
+                    if request.op != AdminOp::Status {
+                        self.record_provisional_admin_report(
+                            AdminReport {
+                                request,
+                                outcome: AdminOutcome::Unknown(Unknown::ControllerEnded),
+                            },
+                            saved_target,
+                        );
+                    }
+                }
+            }
+            self.admin_recheck = false;
+        }
         // A save it had and never reported (Slice 2C-4): whether it was written is not known (the
         // thread may have ended after the write and before its report). Never said to be "not
         // saved", never taken as saved.
@@ -1277,7 +1597,10 @@ impl Ui {
     fn on_dialog_event(&mut self, generation: u64, event: isize) {
         match event {
             EVENT_CREATED => match self.dialog.created(generation) {
-                DialogCreated::Open => self.log(&format!("dialog_opened generation={generation}")),
+                DialogCreated::Open => {
+                    self.log(&format!("dialog_opened generation={generation}"));
+                    self.on_admin_selection(generation);
+                }
                 DialogCreated::Known => self.log(&format!(
                     "dialog_created_report late generation={generation}"
                 )),
@@ -1294,10 +1617,16 @@ impl Ui {
                 }
             }
             EVENT_SAVE => self.take_dialog_save(generation),
+            EVENT_ADMIN => self.take_dialog_admin(generation),
+            EVENT_SELECTION => self.on_admin_selection(generation),
             EVENT_CLOSE
                 if self
                     .saving
-                    .is_some_and(|flight| flight.generation == generation) =>
+                    .is_some_and(|flight| flight.generation == generation)
+                    || self.admin_change_in_progress()
+                        && self.admin_tracker.pending().is_some_and(|request| {
+                            request.origin == generation && request.op.changes_state()
+                        }) =>
             {
                 // A save of it runs (Slice 2C-4): never closed by the person meanwhile (the
                 // dialog refuses it itself as well); the quit and the session's end still close it.
@@ -1317,6 +1646,13 @@ impl Ui {
             EVENT_DESTROYED => {
                 if self.dialog.destroyed(generation) {
                     self.log(&format!("dialog_destroyed generation={generation}"));
+                    self.admin_selection = None;
+                    self.admin_state = if self.admin_tracker.has_controller_ended() {
+                        ApprovalView::Unknown
+                    } else {
+                        ApprovalView::Unchecked
+                    };
+                    self.admin_recheck = false;
                 } else {
                     self.log(&format!("dialog_destroyed ignored generation={generation}"));
                 }
@@ -1338,6 +1674,8 @@ impl Ui {
             Some("dialog_not_open")
         } else if self.saving.is_some() {
             Some("save_running")
+        } else if self.admin_change_in_progress() {
+            Some("admin_running")
         } else if self.quit_asked() {
             Some("quitting")
         } else if self.controller_ended.is_some() || self.ops.is_none() {
@@ -1377,6 +1715,259 @@ impl Ui {
             ));
         }
         self.refresh();
+    }
+
+    fn admin_target_valid(&self, selection: &AdminSelection) -> bool {
+        if self.quit_asked()
+            || self.controller_ended.is_some()
+            || self.saving.is_some()
+            || self.manager.settings_error().is_some()
+        {
+            return false;
+        }
+        let Some(state) = &self.controller else {
+            return false;
+        };
+        state.settings_invalid.is_none()
+            && state.revision == selection.revision
+            && state
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.instance(&selection.instance_id))
+                .is_some_and(|saved| saved.vault_path == selection.saved_target)
+    }
+
+    /// A selection carries its own monotonically changing epoch from the dialog, so A-B-A never
+    /// makes an earlier status current again. Only one status is sent; a later selection replaces
+    /// the desired target instead of adding another queued request.
+    fn on_admin_selection(&mut self, generation: u64) {
+        if self.dialog.phase() != (DialogPhase::Open { generation }) {
+            return;
+        }
+        let selection = dialog::admin_selection(generation);
+        if self.admin_selection != selection {
+            self.admin_selection = selection;
+            self.admin_state = if self.admin_tracker.has_controller_ended() {
+                ApprovalView::Unknown
+            } else {
+                ApprovalView::Unchecked
+            };
+            self.admin_recheck = self.admin_selection.is_some();
+        }
+        self.maybe_admin_status();
+        self.refresh();
+    }
+
+    fn maybe_admin_status(&mut self) {
+        if !self.admin_recheck
+            || self.admin_tracker.pending().is_some()
+            || self.admin_tracker.has_controller_ended()
+        {
+            return;
+        }
+        let Some(selection) = self.admin_selection.clone() else {
+            return;
+        };
+        if self.dialog.phase()
+            != (DialogPhase::Open {
+                generation: selection.generation,
+            })
+        {
+            return;
+        }
+        if !self.admin_target_valid(&selection) {
+            return;
+        }
+        self.admin_recheck = false;
+        self.send_admin(selection, AdminOp::Status);
+    }
+
+    fn take_dialog_admin(&mut self, generation: u64) {
+        // R2-04: the dialog's phase is read first, and only this generation's request is taken
+        // (`take_admin`): an event of another generation leaves another's request, its lock and
+        // its acknowledgement as they are. A request of a dialog no longer open is taken and
+        // never sent (acknowledged to its own generation only: nothing else is waiting then).
+        let open = self.dialog.phase() == (DialogPhase::Open { generation });
+        let Some(ask) = dialog::take_admin(generation) else {
+            return;
+        };
+        self.admin_dispatch_ack = self.admin_dispatch_ack.saturating_add(1);
+        let selected = self.admin_selection.as_ref();
+        let same = selected.is_some_and(|now| {
+            now.instance_id == ask.instance_id
+                && now.saved_target == ask.saved_target
+                && now.revision == ask.revision
+                && now.epoch == ask.selection_epoch
+        });
+        if !open
+            || !same
+            || !self.admin_target_valid(selected.expect("same requires a selection"))
+            || self.admin_tracker.pending().is_some()
+        {
+            self.log("admin_not_sent reason=stale_or_busy");
+            self.refresh();
+            return;
+        }
+        let selection = selected.cloned().expect("same requires a selection");
+        let op = match ask.action {
+            AdminAction::Status => AdminOp::Status,
+            AdminAction::Approve => AdminOp::Approve,
+            AdminAction::Withdraw => AdminOp::Withdraw,
+        };
+        if op == AdminOp::Approve && !dialog::admin_grant_target_matches(generation, &ask) {
+            self.log("admin_not_sent reason=draft_target_changed");
+            self.refresh();
+            return;
+        }
+        self.send_admin(selection, op);
+        self.refresh();
+    }
+
+    fn send_admin(&mut self, selection: AdminSelection, op: AdminOp) {
+        let vault = op.names_a_vault().then(|| selection.saved_target.clone());
+        let request = match self.admin_tracker.begin(
+            selection.generation,
+            op,
+            selection.instance_id.clone(),
+            vault,
+        ) {
+            Ok(request) => request,
+            Err(reason) => {
+                self.log(&format!("admin_not_sent reason={reason:?}"));
+                return;
+            }
+        };
+        if let Err(reason) = request.encode() {
+            self.admin_tracker.reject_unsent(&request);
+            self.log(&format!("admin_not_sent reason={reason:?}"));
+            if op == AdminOp::Status {
+                self.admin_state = ApprovalView::Failed(format!("{reason:?}"));
+            } else {
+                self.record_admin_report(
+                    AdminReport {
+                        request,
+                        outcome: AdminOutcome::NotStarted(NotStarted::Request(reason)),
+                    },
+                    Some(selection.saved_target.clone()),
+                );
+            }
+            return;
+        }
+        // The UI's fixed selection is checked again immediately before queueing. The controller
+        // checks the revision and saved target again when this queued operation actually runs.
+        if !self.admin_target_valid(&selection) {
+            self.admin_tracker.reject_unsent(&request);
+            self.log("admin_not_sent reason=settings_changed");
+            if op == AdminOp::Status {
+                self.admin_state = ApprovalView::Failed("settings_changed".into());
+            } else {
+                self.record_admin_report(
+                    AdminReport {
+                        request,
+                        outcome: AdminOutcome::NotStarted(NotStarted::SettingsChanged),
+                    },
+                    Some(selection.saved_target.clone()),
+                );
+            }
+            return;
+        }
+        let sent = self.ops.as_ref().is_some_and(|ops| {
+            ops.send(Op::Admin(request.clone(), selection.revision))
+                .is_ok()
+        });
+        if sent {
+            self.admin_tracker.mark_sent(&request);
+            if op.changes_state() && fault::enabled() {
+                *self
+                    .probes
+                    .admin_request
+                    .lock()
+                    .expect("admin request probe") = Some(request.clone());
+            }
+            self.admin_flight = Some(selection);
+            self.ops_sent += 1;
+            if op == AdminOp::Status {
+                self.admin_state = ApprovalView::Checking;
+            } else {
+                self.admin_state = ApprovalView::Unchecked;
+            }
+            self.log(&format!(
+                "admin_sent id={} op={:?} instance={}",
+                request.id, op, request.instance_id
+            ));
+        } else {
+            self.admin_tracker.controller_ended();
+            self.admin_flight = None;
+            if op == AdminOp::Status {
+                self.admin_state = ApprovalView::Failed("controller_queue_closed".into());
+            } else {
+                self.record_admin_report(
+                    AdminReport {
+                        request: request.clone(),
+                        outcome: AdminOutcome::NotStarted(NotStarted::ControllerEnded),
+                    },
+                    Some(selection.saved_target.clone()),
+                );
+            }
+            self.log("admin_not_sent reason=controller_queue_closed");
+        }
+    }
+
+    fn settle_admin(&mut self, report: &AdminReport) {
+        let origin = match self.dialog.phase() {
+            DialogPhase::Open { generation } => Some(generation),
+            _ => None,
+        };
+        // The tracker correlates the complete request, including id, operation, instance and
+        // target. The transport separately correlates the Native Host's wire response.
+        let delivery = self.admin_tracker.deliver(report, origin);
+        if delivery == Delivery::Stale {
+            return;
+        }
+        let flight = self.admin_flight.take();
+        if report.request.op == AdminOp::Status {
+            if !self.admin_tracker.has_controller_ended()
+                && flight.as_ref() == self.admin_selection.as_ref()
+            {
+                self.admin_state = match &report.outcome {
+                    AdminOutcome::Answered(AdminResult::Status(status)) => {
+                        ApprovalView::Known(status.clone())
+                    }
+                    AdminOutcome::Unknown(_) => ApprovalView::Unknown,
+                    AdminOutcome::Answered(AdminResult::Failed { code, .. }) => {
+                        ApprovalView::Failed(code.clone())
+                    }
+                    _ => ApprovalView::Failed("status_unavailable".into()),
+                };
+            }
+        } else {
+            self.record_admin_report(
+                report.clone(),
+                flight
+                    .as_ref()
+                    .map(|selection| selection.saved_target.clone()),
+            );
+            if report.outcome.may_have_changed(report.request.op) {
+                self.admin_state = if self.admin_tracker.has_controller_ended() {
+                    ApprovalView::Unknown
+                } else {
+                    ApprovalView::Unchecked
+                };
+            }
+            if !self.admin_tracker.has_controller_ended()
+                && self
+                    .admin_selection
+                    .as_ref()
+                    .is_some_and(|now| now.instance_id == report.request.instance_id)
+            {
+                self.admin_recheck = true;
+            }
+        }
+        self.log(&format!(
+            "admin_done id={} delivery={delivery:?} outcome={:?}",
+            report.request.id, report.outcome
+        ));
+        self.maybe_admin_status();
     }
 
     /// The result of the save in flight arrived with the operations thread's state (`report`),
@@ -1443,6 +2034,9 @@ impl Ui {
                 flight.generation
             ));
             self.destroy_dialog(flight.generation);
+        }
+        if !flight.close_after || !took {
+            self.maybe_admin_status();
         }
     }
 
@@ -1593,6 +2187,9 @@ impl Ui {
             ));
             self.take_dialog_save(generation);
         }
+        if let Some(generation) = dialog::admin_waiting() {
+            self.take_dialog_admin(generation);
+        }
         self.try_open_dialog();
         self.update_watch();
     }
@@ -1690,6 +2287,35 @@ impl Ui {
             self.manager.has_loaded(),
         );
         snapshot.edit = self.edit_source(generation);
+        snapshot.revision = self.controller.as_ref().map_or(0, |state| state.revision);
+        let shown = self
+            .admin_selection
+            .as_ref()
+            .and_then(|selection| self.admin_last.get(&selection.instance_id))
+            .map_or((None, None), AdminSlot::shown);
+        snapshot.admin = AdminView {
+            instance_id: self.admin_selection.as_ref().map(|s| s.instance_id.clone()),
+            target: self
+                .admin_selection
+                .as_ref()
+                .map(|s| s.saved_target.clone()),
+            revision: self.admin_selection.as_ref().map(|s| s.revision),
+            selection_epoch: self.admin_selection.as_ref().map(|s| s.epoch),
+            state: self.admin_state.clone(),
+            last: shown.0.map(|record| record.report.clone()),
+            last_target: shown.0.and_then(|record| record.saved_target.clone()),
+            attempt: shown.1.map(|record| record.report.clone()),
+            busy: !self.admin_tracker.has_controller_ended()
+                && self.admin_tracker.pending().is_some(),
+            changing: !self.admin_tracker.has_controller_ended()
+                && self
+                    .admin_tracker
+                    .pending()
+                    .is_some_and(|request| request.op.changes_state()),
+            controller_ended: self.admin_tracker.has_controller_ended()
+                || self.controller_ended.is_some(),
+            dispatch_ack: self.admin_dispatch_ack,
+        };
         snapshot
     }
 
@@ -2469,6 +3095,9 @@ unsafe extern "system" fn window_proc(
                 // Outside the borrow: the dialog shows the latest offer even if its notice was
                 // lost (Slice 2C-3). Nothing when it shows it already, or nothing is offered.
                 dialog::sync_current();
+                if let Some(generation) = dialog::current_generation() {
+                    let _ = with_ui(|ui| ui.sync_dialog_admin_selection(generation));
+                }
             }
             0
         }
@@ -3109,6 +3738,9 @@ pub fn run(config: UiConfig) -> i32 {
             fault::hold(Fault::StartSlow); // released by the self-test (a latch, not a sleep)
             fault::arm(Fault::StartPanic, 1);
         }
+        if config.scenario == Scenario::GuiAdminEnd {
+            fault::arm(Fault::OperationPanic, 1);
+        }
     }
     let (ops_tx, ops_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
@@ -3203,6 +3835,13 @@ pub fn run(config: UiConfig) -> i32 {
         menu_watch: MenuCloseWatch::default(),
         quit_receipt: Arc::new(ReportReceipt::default()),
         admin_cancel,
+        admin_tracker: AdminTracker::default(),
+        admin_selection: None,
+        admin_flight: None,
+        admin_state: ApprovalView::Unchecked,
+        admin_recheck: false,
+        admin_last: HashMap::new(),
+        admin_dispatch_ack: 0,
         session_ended: false,
         quit_report: None,
         picker_deadline: None,
@@ -3241,6 +3880,27 @@ pub fn run(config: UiConfig) -> i32 {
             Scenario::CloseWhileBusy => selftest_while_busy(wake, log, WM_CLOSE, 0),
             Scenario::SessionEndWhileBusy => selftest_while_busy(wake, log, WM_ENDSESSION, 1),
             Scenario::Gui => gui_selftest::run(wake, log, app_dir, probes),
+            Scenario::GuiAdmin => gui_selftest::run_admin(wake, log, app_dir, probes, false, false),
+            Scenario::GuiAdminQuit => {
+                gui_selftest::run_admin(wake, log, app_dir, probes, true, false)
+            }
+            Scenario::GuiAdminEnd => gui_selftest::run_admin_end(wake, log, probes),
+            Scenario::GuiAdminChangeEnd => {
+                gui_selftest::run_admin_change_end(wake, log, app_dir, probes, false)
+            }
+            Scenario::GuiAdminRevokeEnd => {
+                gui_selftest::run_admin_change_end(wake, log, app_dir, probes, true)
+            }
+            Scenario::GuiAdminSaveConflict => {
+                gui_selftest::run_admin_save_conflict(wake, log, app_dir, probes)
+            }
+            Scenario::GuiAdminConfirmEnd => {
+                gui_selftest::run_admin_confirm_end(wake, log, app_dir, probes)
+            }
+            Scenario::GuiAdminGuards => gui_selftest::run_admin_guards(wake, log, app_dir, probes),
+            Scenario::GuiAdminUnknown => {
+                gui_selftest::run_admin(wake, log, app_dir, probes, false, true)
+            }
             Scenario::ControllerEnd => gui_selftest::controller_end(wake, log, probes, false),
             Scenario::ControllerPanic => gui_selftest::controller_end(wake, log, probes, true),
             Scenario::Edit => edit_selftest::run(wake, log, app_dir, probes, Variant::Full),
@@ -4357,4 +5017,747 @@ fn selftest(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Arc<Prob
     wake.send(Msg::Act(Action::ToggleAutostart));
     wake.send(Msg::Quit);
     ok
+}
+
+#[cfg(test)]
+mod admin_record_tests {
+    use super::*;
+
+    fn report(id: u64, instance: &str, outcome: AdminOutcome) -> AdminReport {
+        AdminReport {
+            request: crate::admin::AdminRequest {
+                id,
+                origin: 1,
+                op: AdminOp::Approve,
+                instance_id: instance.to_owned(),
+                vault_path: Some(format!("{instance}.sqlite3")),
+            },
+            outcome,
+        }
+    }
+
+    fn status(id: u64, instance: &str, outcome: AdminOutcome) -> AdminReport {
+        let mut report = report(id, instance, outcome);
+        report.request.op = AdminOp::Status;
+        report.request.vault_path = None;
+        report
+    }
+
+    fn record(records: &mut HashMap<String, AdminSlot>, report: AdminReport, keep: &[&str]) {
+        let target = Some(format!("{}.sqlite3", report.request.instance_id));
+        let protected: HashSet<String> = keep.iter().map(|id| (*id).to_owned()).collect();
+        record_admin_report(records, report, target, AdminReportKind::Final, &protected);
+    }
+
+    fn record_provisional(
+        records: &mut HashMap<String, AdminSlot>,
+        report: AdminReport,
+        keep: &[&str],
+    ) {
+        let target = Some(format!("{}.sqlite3", report.request.instance_id));
+        let protected: HashSet<String> = keep.iter().map(|id| (*id).to_owned()).collect();
+        record_admin_report(
+            records,
+            report,
+            target,
+            AdminReportKind::Provisional,
+            &protected,
+        );
+    }
+
+    fn approved() -> AdminOutcome {
+        AdminOutcome::Answered(AdminResult::Approved {
+            generation: "g2".into(),
+            mode: crate::admin::VaultMode::Plain,
+        })
+    }
+
+    fn effects(credentials: crate::admin::CredentialEffect) -> crate::admin::Effects {
+        crate::admin::Effects {
+            approval: crate::admin::ApprovalEffect::Unchanged,
+            credentials: Some(credentials),
+            instance_dir: None,
+        }
+    }
+
+    /// The results R2-02 and R2-03 protect: not known to be done, or known to be part done.
+    fn important() -> Vec<AdminOutcome> {
+        use crate::admin::CredentialEffect;
+        vec![
+            AdminOutcome::Unknown(Unknown::TimedOut),
+            AdminOutcome::Answered(AdminResult::Partial {
+                code: "partial".into(),
+                effects: effects(CredentialEffect::Remain),
+            }),
+            AdminOutcome::Answered(AdminResult::Failed {
+                code: "credentials".into(),
+                effects: Some(effects(CredentialEffect::Unknown)),
+            }),
+        ]
+    }
+
+    fn changed_id(records: &HashMap<String, AdminSlot>, id: &str) -> Option<u64> {
+        records[id].changed.as_ref().map(AdminRecord::id)
+    }
+
+    #[test]
+    fn change_results_remain_isolated_per_instance_and_older_duplicates_do_not_replace() {
+        let mut records = HashMap::new();
+        record(
+            &mut records,
+            report(10, "A", AdminOutcome::Unknown(Unknown::TimedOut)),
+            &[],
+        );
+        record(&mut records, report(11, "B", approved()), &[]);
+        record_admin_report(
+            &mut records,
+            report(9, "A", AdminOutcome::Unknown(Unknown::Crashed(1))),
+            Some("old-A.sqlite3".into()),
+            AdminReportKind::Final,
+            &HashSet::new(),
+        );
+        let a = records["A"].changed.as_ref().unwrap();
+        assert_eq!(a.id(), 10);
+        assert_eq!(a.saved_target.as_deref(), Some("A.sqlite3"));
+        assert!(matches!(
+            a.report.outcome,
+            AdminOutcome::Unknown(Unknown::TimedOut)
+        ));
+        assert_eq!(changed_id(&records, "B"), Some(11));
+        assert!(records["A"].attempt.is_none() && records["B"].attempt.is_none());
+    }
+
+    /// R2-03: an attempt of another request that changed nothing (not started for any reason,
+    /// rejected, a status) never takes the place of an `Unknown`, a `Partial` or a `Failed`; it is
+    /// shown beside it, as the latest attempt.
+    #[test]
+    fn an_attempt_that_changed_nothing_never_replaces_an_important_result() {
+        let nothing = [
+            AdminOutcome::NotStarted(NotStarted::SettingsChanged),
+            AdminOutcome::NotStarted(NotStarted::Cancelled),
+            AdminOutcome::NotStarted(NotStarted::ControllerEnded),
+            AdminOutcome::NotStarted(NotStarted::Unavailable),
+            AdminOutcome::NotStarted(NotStarted::Request(
+                crate::admin::RequestError::VaultPathRequired,
+            )),
+            AdminOutcome::Answered(AdminResult::Rejected {
+                code: "vault_missing".into(),
+            }),
+        ];
+        for kept in important() {
+            assert!(kept.may_have_changed(AdminOp::Approve), "{kept:?}");
+            for later in &nothing {
+                let mut records = HashMap::new();
+                record(&mut records, report(10, "A", kept.clone()), &["A"]);
+                record(&mut records, report(11, "B", approved()), &["B"]);
+                record(&mut records, report(12, "A", later.clone()), &["A"]);
+                let slot = &records["A"];
+                assert_eq!(slot.changed.as_ref().unwrap().report.outcome, kept);
+                assert_eq!(slot.attempt.as_ref().unwrap().report.outcome, *later);
+                let (shown, attempt) = slot.shown();
+                assert_eq!(shown.unwrap().id(), 10, "{kept:?} {later:?}");
+                assert_eq!(attempt.unwrap().id(), 12);
+                // The other instance is untouched.
+                assert_eq!(changed_id(&records, "B"), Some(11));
+                assert!(records["B"].attempt.is_none());
+            }
+            // A status, answered or failed, is read-only: it settles nothing either.
+            for answer in [
+                AdminOutcome::Answered(AdminResult::Status(crate::admin::StatusReport {
+                    approval: crate::admin::Relation::ThisTarget,
+                    generation: Some("g".into()),
+                    mode: None,
+                    target: crate::admin::TargetState::Present,
+                })),
+                AdminOutcome::Answered(AdminResult::Failed {
+                    code: "status".into(),
+                    effects: None,
+                }),
+                AdminOutcome::Unknown(Unknown::Malformed),
+            ] {
+                let mut records = HashMap::new();
+                record(&mut records, report(10, "A", kept.clone()), &["A"]);
+                record(&mut records, status(11, "A", answer), &["A"]);
+                assert_eq!(records["A"].changed.as_ref().unwrap().report.outcome, kept);
+            }
+        }
+    }
+
+    /// R2-03: the same request's own late answer (accepted once by the tracker) replaces its
+    /// provisional `Unknown`; an older request's never replaces a newer one's; a newer request's
+    /// result that may have changed something settles the instance's results.
+    #[test]
+    fn the_same_requests_late_answer_replaces_its_provisional_unknown_and_older_ones_never() {
+        let mut records = HashMap::new();
+        record_provisional(
+            &mut records,
+            report(5, "A", AdminOutcome::Unknown(Unknown::ControllerEnded)),
+            &["A"],
+        );
+        record(
+            &mut records,
+            report(
+                6,
+                "A",
+                AdminOutcome::NotStarted(NotStarted::ControllerEnded),
+            ),
+            &["A"],
+        );
+        record(&mut records, report(5, "A", approved()), &["A"]);
+        assert!(records["A"].provisional.is_none());
+        assert_eq!(
+            records["A"].changed.as_ref().unwrap().report.outcome,
+            approved()
+        );
+        assert_eq!(records["A"].attempt.as_ref().unwrap().id(), 6, "kept");
+        // An older request's result never comes back over it.
+        record(
+            &mut records,
+            report(4, "A", AdminOutcome::Unknown(Unknown::Crashed(3))),
+            &["A"],
+        );
+        record(
+            &mut records,
+            report(3, "A", AdminOutcome::NotStarted(NotStarted::Cancelled)),
+            &["A"],
+        );
+        assert_eq!(changed_id(&records, "A"), Some(5));
+        assert_eq!(records["A"].attempt.as_ref().unwrap().id(), 6);
+        // A provisional Unknown whose late answer is a refusal: it changed nothing after all.
+        let mut records = HashMap::new();
+        record_provisional(
+            &mut records,
+            report(7, "A", AdminOutcome::Unknown(Unknown::ControllerEnded)),
+            &["A"],
+        );
+        record(
+            &mut records,
+            report(
+                7,
+                "A",
+                AdminOutcome::Answered(AdminResult::Rejected { code: "x".into() }),
+            ),
+            &["A"],
+        );
+        assert!(records["A"].provisional.is_none());
+        assert!(records["A"].changed.is_none());
+        assert_eq!(records["A"].attempt.as_ref().unwrap().id(), 7);
+        // A newer request that may have changed something settles both.
+        record(
+            &mut records,
+            report(8, "A", AdminOutcome::Unknown(Unknown::TimedOut)),
+            &["A"],
+        );
+        record(
+            &mut records,
+            report(
+                9,
+                "A",
+                AdminOutcome::NotStarted(NotStarted::SettingsChanged),
+            ),
+            &["A"],
+        );
+        record(&mut records, report(10, "A", approved()), &["A"]);
+        assert_eq!(changed_id(&records, "A"), Some(10));
+        assert!(records["A"].attempt.is_none());
+    }
+
+    /// R3-01: a provisional `Unknown(ControllerEnded)` on request 11 never discards an earlier
+    /// unresolved result (`Partial`, `Unknown`, `Failed` with unknown effects) on request 10; when
+    /// request 11's own late `NotStarted` or `Rejected` arrives, request 10 re-emerges intact and
+    /// request 11 is shown as the latest attempt.
+    #[test]
+    fn provisional_unknown_preserves_prior_important_result_when_late_answer_changed_nothing() {
+        use crate::admin::CredentialEffect;
+        let partial = AdminOutcome::Answered(AdminResult::Partial {
+            code: "partial".into(),
+            effects: effects(CredentialEffect::Remain),
+        });
+        let unknown = AdminOutcome::Unknown(Unknown::TimedOut);
+        let failed_unknown = AdminOutcome::Answered(AdminResult::Failed {
+            code: "credentials".into(),
+            effects: Some(effects(CredentialEffect::Unknown)),
+        });
+        let not_started = AdminOutcome::NotStarted(NotStarted::SettingsChanged);
+        let rejected = AdminOutcome::Answered(AdminResult::Rejected {
+            code: "vault_missing".into(),
+        });
+        let cases = [
+            (&partial, &not_started),
+            (&partial, &rejected),
+            (&unknown, &not_started),
+            (&unknown, &rejected),
+            (&failed_unknown, &not_started),
+        ];
+        for (prior, late) in cases {
+            let mut records = HashMap::new();
+            record_admin_report(
+                &mut records,
+                report(10, "A", prior.clone()),
+                Some("prior-A.sqlite3".into()),
+                AdminReportKind::Final,
+                &HashSet::from(["A".to_owned()]),
+            );
+            record_admin_report(
+                &mut records,
+                report(11, "A", AdminOutcome::Unknown(Unknown::ControllerEnded)),
+                Some("A.sqlite3".into()),
+                AdminReportKind::Provisional,
+                &HashSet::from(["A".to_owned()]),
+            );
+            let slot = &records["A"];
+            assert_eq!(slot.provisional.as_ref().unwrap().id(), 11);
+            assert_eq!(slot.changed.as_ref().unwrap().id(), 10);
+            assert_eq!(slot.changed.as_ref().unwrap().report.outcome, *prior);
+            assert!(slot.unresolved());
+            let (shown, attempt) = slot.shown();
+            assert_eq!(shown.unwrap().id(), 11);
+            assert!(matches!(
+                shown.unwrap().report.outcome,
+                AdminOutcome::Unknown(Unknown::ControllerEnded)
+            ));
+            assert!(attempt.is_none());
+
+            record_admin_report(
+                &mut records,
+                report(11, "A", late.clone()),
+                Some("A.sqlite3".into()),
+                AdminReportKind::Final,
+                &HashSet::from(["A".to_owned()]),
+            );
+            let slot = &records["A"];
+            assert!(slot.provisional.is_none(), "{prior:?} -> {late:?}");
+            let kept = slot.changed.as_ref().expect("prior changed must remain");
+            assert_eq!(kept.id(), 10, "{prior:?} -> {late:?}");
+            assert_eq!(kept.report.outcome, *prior);
+            assert_eq!(kept.saved_target.as_deref(), Some("prior-A.sqlite3"));
+            let latest = slot.attempt.as_ref().expect("late non-changing attempt");
+            assert_eq!(latest.id(), 11);
+            assert_eq!(latest.report.outcome, *late);
+            let (shown, attempt) = slot.shown();
+            assert_eq!(shown.unwrap().id(), 10);
+            assert_eq!(shown.unwrap().report.outcome, *prior);
+            assert_eq!(attempt.unwrap().id(), 11);
+            assert_eq!(attempt.unwrap().report.outcome, *late);
+        }
+    }
+
+    /// R3-01: when the same request's late answer may have changed state, the provisional entry is
+    /// cleared and replaced by the settled outcome (including settled `Unknown`).
+    #[test]
+    fn provisional_unknown_resolves_to_confirmed_changing_outcome() {
+        use crate::admin::CredentialEffect;
+        let partial_prior = AdminOutcome::Answered(AdminResult::Partial {
+            code: "prior_partial".into(),
+            effects: effects(CredentialEffect::Remain),
+        });
+        let withdrawn = AdminOutcome::Answered(AdminResult::Withdrawn {
+            approval: crate::admin::ApprovalEffect::Removed,
+        });
+        let partial_late = AdminOutcome::Answered(AdminResult::Partial {
+            code: "late_partial".into(),
+            effects: effects(CredentialEffect::Removed),
+        });
+        let failed_unknown = AdminOutcome::Answered(AdminResult::Failed {
+            code: "late_failed".into(),
+            effects: Some(effects(CredentialEffect::Unknown)),
+        });
+        let cases = [
+            (&partial_prior, approved(), false),
+            (
+                &AdminOutcome::Unknown(Unknown::TimedOut),
+                withdrawn.clone(),
+                false,
+            ),
+            (&partial_prior, partial_late, true),
+            (&partial_prior, failed_unknown, true),
+            (
+                &partial_prior,
+                AdminOutcome::Unknown(Unknown::TimedOut),
+                true,
+            ),
+            (
+                &partial_prior,
+                AdminOutcome::Unknown(Unknown::ControllerEnded),
+                true,
+            ),
+        ];
+        for (prior, late, expect_unresolved) in cases {
+            let mut records = HashMap::new();
+            record(&mut records, report(10, "A", prior.clone()), &["A"]);
+            record_provisional(
+                &mut records,
+                report(11, "A", AdminOutcome::Unknown(Unknown::ControllerEnded)),
+                &["A"],
+            );
+            record(&mut records, report(11, "A", late.clone()), &["A"]);
+            let slot = &records["A"];
+            assert!(slot.provisional.is_none(), "{late:?}");
+            assert!(slot.attempt.is_none(), "{late:?}");
+            assert_eq!(slot.unresolved(), expect_unresolved, "{late:?}");
+            let settled = slot.changed.as_ref().unwrap();
+            assert_eq!(settled.id(), 11);
+            assert_eq!(settled.report.outcome, late);
+            let (shown, attempt) = slot.shown();
+            assert_eq!(shown.unwrap().id(), 11);
+            assert_eq!(shown.unwrap().report.outcome, late);
+            assert!(attempt.is_none());
+        }
+    }
+
+    /// R3-01: provisional entries respect request-id and instance-id correlation, tolerate no late
+    /// answer or duplicates, work alongside a prior attempt, and integrate with `newest`,
+    /// `unresolved`, and `ADMIN_REPORT_LIMIT` eviction.
+    #[test]
+    fn provisional_correlation_isolation_duplicates_prior_attempt_and_bounds() {
+        use crate::admin::CredentialEffect;
+        let partial = AdminOutcome::Answered(AdminResult::Partial {
+            code: "partial".into(),
+            effects: effects(CredentialEffect::Remain),
+        });
+
+        // 1. No late answer + unrelated IDs / other instance do not clear provisional or changed.
+        let mut records = HashMap::new();
+        record(&mut records, report(10, "A", partial.clone()), &["A", "B"]);
+        record_provisional(
+            &mut records,
+            report(11, "A", AdminOutcome::Unknown(Unknown::ControllerEnded)),
+            &["A", "B"],
+        );
+        // Other instance B is completely independent.
+        record(&mut records, report(20, "B", approved()), &["A", "B"]);
+        assert_eq!(records["A"].provisional.as_ref().unwrap().id(), 11);
+        assert_eq!(changed_id(&records, "A"), Some(10));
+        // Older ID (9), prior ID (10), and different newer changing ID (12) leave provisional(11) intact.
+        record(&mut records, report(9, "A", approved()), &["A", "B"]);
+        record(&mut records, report(10, "A", approved()), &["A", "B"]);
+        record(&mut records, report(12, "A", approved()), &["A", "B"]);
+        assert_eq!(records["A"].provisional.as_ref().unwrap().id(), 11);
+        assert_eq!(changed_id(&records, "A"), Some(10));
+        assert_eq!(
+            records["A"].changed.as_ref().unwrap().report.outcome,
+            partial
+        );
+        assert_eq!(records["A"].shown().0.unwrap().id(), 11);
+        // Newer non-changing attempt (12) does not clear provisional(11) either.
+        record(
+            &mut records,
+            report(
+                12,
+                "A",
+                AdminOutcome::NotStarted(NotStarted::ControllerEnded),
+            ),
+            &["A", "B"],
+        );
+        assert_eq!(records["A"].provisional.as_ref().unwrap().id(), 11);
+        assert_eq!(changed_id(&records, "A"), Some(10));
+        let (shown, attempt) = records["A"].shown();
+        assert_eq!(shown.unwrap().id(), 11);
+        assert_eq!(attempt.unwrap().id(), 12);
+
+        // 2. Duplicate legitimate late answers do not corrupt state.
+        let mut records = HashMap::new();
+        record(&mut records, report(10, "A", partial.clone()), &["A"]);
+        record_provisional(
+            &mut records,
+            report(11, "A", AdminOutcome::Unknown(Unknown::ControllerEnded)),
+            &["A"],
+        );
+        let ns = AdminOutcome::NotStarted(NotStarted::SettingsChanged);
+        record(&mut records, report(11, "A", ns.clone()), &["A"]);
+        record(&mut records, report(11, "A", ns.clone()), &["A"]);
+        record(&mut records, report(11, "A", approved()), &["A"]);
+        assert!(records["A"].provisional.is_none());
+        assert_eq!(changed_id(&records, "A"), Some(10));
+        assert_eq!(records["A"].attempt.as_ref().unwrap().id(), 11);
+        assert_eq!(records["A"].attempt.as_ref().unwrap().report.outcome, ns);
+
+        let mut records = HashMap::new();
+        record(&mut records, report(10, "A", partial.clone()), &["A"]);
+        record_provisional(
+            &mut records,
+            report(11, "A", AdminOutcome::Unknown(Unknown::ControllerEnded)),
+            &["A"],
+        );
+        record(&mut records, report(11, "A", approved()), &["A"]);
+        record(
+            &mut records,
+            report(
+                11,
+                "A",
+                AdminOutcome::Answered(AdminResult::Rejected { code: "dup".into() }),
+            ),
+            &["A"],
+        );
+        record(&mut records, report(11, "A", partial.clone()), &["A"]);
+        assert!(records["A"].provisional.is_none());
+        assert_eq!(changed_id(&records, "A"), Some(11));
+        assert_eq!(
+            records["A"].changed.as_ref().unwrap().report.outcome,
+            approved()
+        );
+        assert!(records["A"].attempt.is_none());
+
+        // 3. Prior attempt exists alongside prior changed before provisional 12.
+        let mut records = HashMap::new();
+        record(&mut records, report(10, "A", partial.clone()), &["A"]);
+        record(
+            &mut records,
+            report(
+                11,
+                "A",
+                AdminOutcome::NotStarted(NotStarted::SettingsChanged),
+            ),
+            &["A"],
+        );
+        record_provisional(
+            &mut records,
+            report(12, "A", AdminOutcome::Unknown(Unknown::ControllerEnded)),
+            &["A"],
+        );
+        let (shown, attempt) = records["A"].shown();
+        assert_eq!(shown.unwrap().id(), 12);
+        assert!(
+            attempt.is_none(),
+            "older attempt 11 stays hidden behind provisional 12"
+        );
+        assert_eq!(records["A"].attempt.as_ref().unwrap().id(), 11);
+        // Late NotStarted(12): keeps changed(10), updates attempt to 12.
+        let mut not_started_case = records.clone();
+        record(
+            &mut not_started_case,
+            report(12, "A", AdminOutcome::NotStarted(NotStarted::Cancelled)),
+            &["A"],
+        );
+        assert!(not_started_case["A"].provisional.is_none());
+        assert_eq!(changed_id(&not_started_case, "A"), Some(10));
+        assert_eq!(not_started_case["A"].attempt.as_ref().unwrap().id(), 12);
+        assert_eq!(not_started_case["A"].shown().0.unwrap().id(), 10);
+        assert_eq!(not_started_case["A"].shown().1.unwrap().id(), 12);
+        // Late Approved(12): promotes changed to 12 and clears older attempt(11).
+        record(&mut records, report(12, "A", approved()), &["A"]);
+        assert!(records["A"].provisional.is_none());
+        assert_eq!(changed_id(&records, "A"), Some(12));
+        assert!(records["A"].attempt.is_none());
+
+        // 4. `newest`, `unresolved`, and `ADMIN_REPORT_LIMIT` treat provisional as unresolved/latest.
+        let mut records = HashMap::new();
+        record(
+            &mut records,
+            report(1, "settled_with_prov", approved()),
+            &[],
+        );
+        record_provisional(
+            &mut records,
+            report(
+                500,
+                "settled_with_prov",
+                AdminOutcome::Unknown(Unknown::ControllerEnded),
+            ),
+            &[],
+        );
+        assert!(records["settled_with_prov"].unresolved());
+        assert_eq!(records["settled_with_prov"].newest(), 500);
+        record_provisional(
+            &mut records,
+            report(
+                5,
+                "older_prov",
+                AdminOutcome::Unknown(Unknown::ControllerEnded),
+            ),
+            &[],
+        );
+        for n in 0..((ADMIN_REPORT_LIMIT as u64) - 1) {
+            record(
+                &mut records,
+                report(10 + n, &format!("s{n}"), approved()),
+                &[],
+            );
+        }
+        assert_eq!(records.len(), ADMIN_REPORT_LIMIT);
+        assert!(records.contains_key("settled_with_prov"));
+        assert!(records.contains_key("older_prov"));
+        // Next settled record drops settled `s0`, not either provisional slot; then dropping one
+        // more forces eviction between unresolved slots: older `older_prov` (5) goes before 500.
+        record(&mut records, report(600, "new_s", approved()), &[]);
+        assert!(!records.contains_key("s0"));
+        assert!(records.contains_key("settled_with_prov"));
+        assert!(records.contains_key("older_prov"));
+
+        let mut unres_only = HashMap::new();
+        record_provisional(
+            &mut unres_only,
+            report(
+                5,
+                "older_prov",
+                AdminOutcome::Unknown(Unknown::ControllerEnded),
+            ),
+            &[],
+        );
+        record(&mut unres_only, report(1, "newer_prov", approved()), &[]);
+        record_provisional(
+            &mut unres_only,
+            report(
+                500,
+                "newer_prov",
+                AdminOutcome::Unknown(Unknown::ControllerEnded),
+            ),
+            &[],
+        );
+        for n in 0..((ADMIN_REPORT_LIMIT as u64) - 1) {
+            record(
+                &mut unres_only,
+                report(10 + n, &format!("u{n}"), AdminOutcome::Unknown(Unknown::Io)),
+                &[],
+            );
+        }
+        assert_eq!(unres_only.len(), ADMIN_REPORT_LIMIT);
+        assert!(!unres_only.contains_key("older_prov"));
+        assert!(unres_only.contains_key("newer_prov"));
+
+        // Protected provisional slot is never evicted even above ADMIN_REPORT_LIMIT.
+        let mut prot = HashMap::new();
+        record(&mut prot, report(1, "keep", approved()), &["keep"]);
+        record_provisional(
+            &mut prot,
+            report(2, "keep", AdminOutcome::Unknown(Unknown::ControllerEnded)),
+            &["keep"],
+        );
+        for n in 0..(ADMIN_REPORT_LIMIT as u64 + 5) {
+            record(
+                &mut prot,
+                report(100 + n, &format!("x{n}"), approved()),
+                &["keep"],
+            );
+        }
+        assert!(prot.contains_key("keep"));
+        assert_eq!(prot["keep"].provisional.as_ref().unwrap().id(), 2);
+    }
+
+    /// R2-02: whatever is recorded for other instances, the results of an instance in the settings
+    /// in force are never dropped, an important one least of all; of the others, settled ones go
+    /// before unresolved ones, the oldest first.
+    #[test]
+    fn the_results_of_instances_in_force_are_never_dropped_to_keep_the_bound() {
+        for kept in important() {
+            let mut records = HashMap::new();
+            record(&mut records, report(1, "A", kept.clone()), &["A"]);
+            for n in 0..(ADMIN_REPORT_LIMIT as u64 + 10) {
+                record(
+                    &mut records,
+                    report(100 + n, &format!("x{n}"), approved()),
+                    &["A"],
+                );
+                assert!(records.len() <= ADMIN_REPORT_LIMIT);
+            }
+            assert_eq!(records["A"].changed.as_ref().unwrap().report.outcome, kept);
+            assert_eq!(changed_id(&records, "A"), Some(1));
+        }
+        // As many instances in force as a settings file may hold, each with an Unknown, and then
+        // more instances' results than the bound: all of them stay.
+        let in_force: Vec<String> = (0..crate::settings::MAX_INSTANCES)
+            .map(|n| format!("in{n}"))
+            .collect();
+        let keep: Vec<&str> = in_force.iter().map(String::as_str).collect();
+        let mut records = HashMap::new();
+        for (n, id) in in_force.iter().enumerate() {
+            record(
+                &mut records,
+                report(n as u64 + 1, id, AdminOutcome::Unknown(Unknown::TimedOut)),
+                &keep,
+            );
+        }
+        for n in 0..(ADMIN_REPORT_LIMIT as u64 * 2) {
+            record(
+                &mut records,
+                report(1000 + n, &format!("x{n}"), approved()),
+                &keep,
+            );
+        }
+        assert_eq!(records.len(), ADMIN_REPORT_LIMIT);
+        for id in &in_force {
+            assert!(matches!(
+                records[id].changed.as_ref().unwrap().report.outcome,
+                AdminOutcome::Unknown(Unknown::TimedOut)
+            ));
+        }
+        // Of the instances not in force, a settled result goes before an unresolved one, even an
+        // older unresolved one.
+        let mut records = HashMap::new();
+        record(
+            &mut records,
+            report(1, "gone", AdminOutcome::Unknown(Unknown::TimedOut)),
+            &[],
+        );
+        for n in 0..(ADMIN_REPORT_LIMIT as u64) {
+            record(
+                &mut records,
+                report(10 + n, &format!("x{n}"), approved()),
+                &[],
+            );
+        }
+        assert_eq!(records.len(), ADMIN_REPORT_LIMIT);
+        assert!(records.contains_key("gone"), "the unresolved one stays");
+        assert!(!records.contains_key("x0"), "the oldest settled one went");
+        // Only unresolved ones left to drop: the oldest goes.
+        let mut records = HashMap::new();
+        for n in 0..(ADMIN_REPORT_LIMIT as u64 + 1) {
+            record(
+                &mut records,
+                report(10 + n, &format!("u{n}"), AdminOutcome::Unknown(Unknown::Io)),
+                &[],
+            );
+        }
+        assert_eq!(records.len(), ADMIN_REPORT_LIMIT);
+        assert!(!records.contains_key("u0"));
+    }
+
+    /// R2-02: when every result held is of an instance that may not go (more instances than the
+    /// bound, as in a transition between two settings with their old and new instances, or ones
+    /// the manager still lists), none is dropped and the map stays above the bound, by at most
+    /// those instances, until they leave; an instance that left the settings and came back.
+    #[test]
+    fn the_bound_waits_for_protected_instances_to_leave_and_an_instance_may_come_back() {
+        let old: Vec<String> = (0..40).map(|n| format!("old{n}")).collect();
+        let new: Vec<String> = (0..40).map(|n| format!("new{n}")).collect();
+        let both: Vec<&str> = old.iter().chain(&new).map(String::as_str).collect();
+        let mut records = HashMap::new();
+        for (n, id) in old.iter().chain(&new).enumerate() {
+            record(
+                &mut records,
+                report(n as u64 + 1, id, AdminOutcome::Unknown(Unknown::TimedOut)),
+                &both,
+            );
+        }
+        assert_eq!(records.len(), 80, "nothing in force is dropped");
+        // A late answer for an instance in neither settings: it is kept too (just recorded).
+        record(&mut records, report(500, "late", approved()), &both);
+        assert_eq!(records.len(), 81);
+        assert_eq!(changed_id(&records, "late"), Some(500));
+        // The old settings' instances leave (and the manager no longer lists them): the next
+        // record brings the map back to its bound, dropping only instances not in force.
+        let now: Vec<&str> = new.iter().map(String::as_str).collect();
+        record(&mut records, report(501, "new0", approved()), &now);
+        assert_eq!(records.len(), ADMIN_REPORT_LIMIT);
+        for id in &new {
+            assert!(records.contains_key(id), "{id}");
+        }
+        assert!(
+            !records.contains_key("late"),
+            "settled, not in force: went first"
+        );
+        // An instance that left and was dropped comes back: its results start afresh.
+        let gone = old.iter().find(|id| !records.contains_key(*id)).unwrap();
+        record(
+            &mut records,
+            report(
+                502,
+                gone,
+                AdminOutcome::NotStarted(NotStarted::SettingsChanged),
+            ),
+            &[gone.as_str()],
+        );
+        assert!(records[gone].changed.is_none());
+        assert_eq!(records[gone].attempt.as_ref().unwrap().id(), 502);
+    }
 }

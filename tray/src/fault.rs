@@ -60,6 +60,8 @@ pub enum Fault {
     DeferredPostFail,
     /// The settings dialog's update is posted, but the message never arrives (Slice 2C-3).
     RefreshPostLost,
+    /// A real list selection changed, but its notice to the UI is lost (Slice 2C-6A R1-02).
+    SelectionEventLost,
     /// One of the dialog's controls cannot be made (its window goes again, nothing leaks).
     ControlCreateFail,
     /// The dialog's font cannot be made (the stock GUI font is used, and never deleted).
@@ -81,12 +83,17 @@ pub enum Fault {
     /// A save is written, and its result is then not known (as after a rename that reported an
     /// error and a file that reads as neither the basis nor what was written).
     SaveUnknown,
+    /// The page key the self-test posts is taken as pressed with Ctrl (a posted key carries no
+    /// keyboard state; review round 2, R2-05).
+    PageKeyCtrlHeld,
+    /// The Access confirmation's note cannot be measured (as without a DC; R2-01).
+    ConfirmNoteUnmeasured,
 }
 
 /// How many wake-ups `QuitDoneWakeLost` loses: the report's own and the first nudges.
 pub const QUIT_WAKES_LOST: u32 = 5;
 
-const COUNT: usize = 31;
+const COUNT: usize = 34;
 /// `arm` with this many: the fault stays until `clear`.
 pub const ALWAYS: u32 = u32::MAX;
 
@@ -191,7 +198,7 @@ mod tests {
         clear(Fault::StartPanic);
         assert!(!take(Fault::StartPanic));
         assert_eq!(
-            index(Fault::SaveUnknown),
+            index(Fault::ConfirmNoteUnmeasured),
             COUNT - 1,
             "every fault has its slot"
         );

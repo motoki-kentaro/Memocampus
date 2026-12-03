@@ -65,7 +65,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontIndirectW, DeleteObject, DrawTextW, GetDC, GetDeviceCaps, GetMonitorInfoW,
@@ -112,6 +114,34 @@ pub const IDOK: usize = 1;
 pub const IDCANCEL: usize = 2;
 /// Slice 2C-4: the dialog asks the UI to save its draft (`take_save`).
 pub const EVENT_SAVE: isize = 5;
+pub const EVENT_SELECTION: isize = 6;
+pub const EVENT_ADMIN: isize = 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminAction {
+    Status,
+    Approve,
+    Withdraw,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminAsk {
+    pub generation: u64,
+    pub action: AdminAction,
+    pub instance_id: String,
+    pub saved_target: String,
+    pub revision: u64,
+    pub selection_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminSelection {
+    pub generation: u64,
+    pub instance_id: String,
+    pub saved_target: String,
+    pub revision: u64,
+    pub epoch: u64,
+}
 
 /// The dialog's control ids, all of them here; none is used twice (`all`, tested).
 pub mod ids {
@@ -211,6 +241,123 @@ thread_local! {
     /// The save the dialog asks for (Slice 2C-4): put here, then `EVENT_SAVE` is posted; the UI
     /// takes it under its borrow (`take_save`). One at a time.
     static SAVE_ASK: RefCell<Option<SaveAsk>> = const { RefCell::new(None) };
+    static ADMIN_ASK: RefCell<Option<AdminAsk>> = const { RefCell::new(None) };
+}
+
+pub fn take_admin(generation: u64) -> Option<AdminAsk> {
+    // R2-04: only a request of this generation is taken; one of another generation stays where
+    // it is (an old generation's late event never drops a newer request, its lock or its ack).
+    ADMIN_ASK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|ask| ask.generation == generation)
+        {
+            slot.take()
+        } else {
+            None
+        }
+    })
+}
+
+pub fn admin_waiting() -> Option<u64> {
+    ADMIN_ASK.with(|slot| slot.borrow().as_ref().map(|ask| ask.generation))
+}
+
+fn clear_admin_ask(generation: u64) {
+    ADMIN_ASK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|ask| ask.generation == generation)
+        {
+            *slot = None;
+        }
+    });
+}
+
+pub fn admin_selection(generation: u64) -> Option<AdminSelection> {
+    if !is_alive(generation) {
+        return None;
+    }
+    with_gui(|gui| {
+        let listed = gui.selected_listed()?;
+        let shot = gui.snapshot.as_ref()?;
+        Some(AdminSelection {
+            generation,
+            instance_id: listed.status.id.clone(),
+            saved_target: listed.status.saved.vault_path.clone(),
+            revision: shot.revision,
+            epoch: gui.selection_epoch,
+        })
+    })
+    .flatten()
+}
+
+pub fn admin_grant_target_matches(generation: u64, ask: &AdminAsk) -> bool {
+    if !is_alive(generation) || ask.generation != generation {
+        return false;
+    }
+    with_gui(|gui| {
+        gui.selected.as_deref() == Some(ask.instance_id.as_str())
+            && gui.selection_epoch == ask.selection_epoch
+            && gui
+                .snapshot
+                .as_ref()
+                .is_some_and(|shot| shot.revision == ask.revision)
+            && saved_grant_target(gui.draft.as_ref(), &ask.instance_id, &ask.saved_target)
+    })
+    .unwrap_or(false)
+}
+
+fn saved_grant_target(draft: Option<&Draft>, id: &str, target: &str) -> bool {
+    draft.is_some_and(|draft| {
+        draft.base().instance(id).is_some()
+            && draft
+                .get(id)
+                .is_some_and(|instance| crate::settings::same_target(&instance.vault_path, target))
+    })
+}
+
+fn set_selection(gui: &mut Gui, selected: Option<String>) -> bool {
+    if gui.selected == selected {
+        return false;
+    }
+    gui.selected = selected;
+    gui.selection_epoch = gui.selection_epoch.saturating_add(1);
+    true
+}
+
+fn confirmation_matches(ask: &AdminAsk, id: &str, target: &str, revision: u64, epoch: u64) -> bool {
+    ask.instance_id == id
+        && ask.saved_target == target
+        && ask.revision == revision
+        && ask.selection_epoch == epoch
+}
+
+fn grant_confirmation_text(
+    lang: Lang,
+    name: &str,
+    target: &str,
+    state: Option<&model::ApprovalView>,
+) -> String {
+    let mut message = fill(
+        lang,
+        Key::AdminConfirmGrant,
+        &[("name", name), ("target", target)],
+    );
+    if let Some(model::ApprovalView::Known(report)) = state {
+        let extra = match report.approval {
+            crate::admin::Relation::ThisTarget => Some(Key::AdminConfirmRegrant),
+            crate::admin::Relation::OtherTarget => Some(Key::AdminConfirmReplace),
+            _ => None,
+        };
+        if let Some(extra) = extra {
+            message.push(' ');
+            message.push_str(&t(lang, extra));
+        }
+    }
+    message
 }
 
 /// A save the dialog of `generation` asks for (Slice 2C-4): its draft as settings that passed the
@@ -390,6 +537,46 @@ pub fn first_focus() -> HWND {
 /// The DPI the dialog's window is laid out for now (0: none yet).
 pub fn laid_out_dpi() -> u32 {
     LAID_OUT_DPI.load(Ordering::SeqCst)
+}
+
+/// The Access page's rows, for the confirmation's fit (R2-01): the page, its actions row (whose
+/// label is the execute button while confirming) and its confirmation note.
+const ACCESS_PAGE: usize = 1;
+const ADMIN_ACTIONS_ROW: usize = 1;
+const ADMIN_NOTE_ROW: usize = 2;
+
+/// Self-test only (R2-01): pixels of the Access page area the confirmation may not use, a stand-in
+/// for a note longer than the window shows (the layout itself is unchanged); and the room the
+/// Access page had at the last layout (its page area's height less its rows' height).
+static CONFIRM_RESERVE: AtomicI32 = AtomicI32::new(0);
+static CONFIRM_ROOM: AtomicI32 = AtomicI32::new(0);
+/// Self-test probes (R2-05): page turns and tab-control page changes refused while an
+/// administration operation is locked, and done, counted where the product's handlers decide
+/// (on the dialog's own thread: `GUI` is that thread's).
+static PAGE_TURNS_REFUSED: AtomicU64 = AtomicU64::new(0);
+static PAGE_CHANGES_REFUSED: AtomicU64 = AtomicU64::new(0);
+static PAGE_CHANGES_DONE: AtomicU64 = AtomicU64::new(0);
+
+/// Self-test (R2-01): reserves `px` of the Access page area from the next layout on. Nothing
+/// outside a self-test run.
+pub fn reserve_confirm_room(px: i32) {
+    if fault::enabled() {
+        CONFIRM_RESERVE.store(px.max(0), Ordering::SeqCst);
+    }
+}
+
+/// The Access page's room at the last layout (self-test).
+pub fn confirm_room() -> i32 {
+    CONFIRM_ROOM.load(Ordering::SeqCst)
+}
+
+/// (page turns refused, page changes refused, page changes done) so far (self-test).
+pub fn page_probes() -> (u64, u64, u64) {
+    (
+        PAGE_TURNS_REFUSED.load(Ordering::SeqCst),
+        PAGE_CHANGES_REFUSED.load(Ordering::SeqCst),
+        PAGE_CHANGES_DONE.load(Ordering::SeqCst),
+    )
 }
 
 /// Self-test: whether this thread runs Per-Monitor V2 DPI aware (the manifest took effect); `None`
@@ -796,6 +983,12 @@ fn post(dialog: HWND, event: isize) -> bool {
         && unsafe { PostMessageW(owner, WM_DIALOG_EVENT, generation as WPARAM, event) } != 0
 }
 
+fn post_selection_changed() {
+    if !fault::take(Fault::SelectionEventLost) {
+        post(current(), EVENT_SELECTION);
+    }
+}
+
 /// The generation whose save waits to be taken by the UI (its notice may have been lost: the UI's
 /// watch timer looks here too).
 pub fn save_waiting() -> Option<u64> {
@@ -858,6 +1051,9 @@ unsafe extern "system" fn dialog_proc(
                 (ids::APPLY, BN_CLICKED) => on_save(dialog, false),
                 (ids::ADD, BN_CLICKED) => on_add(),
                 (ids::DISCARD, BN_CLICKED) => on_discard(),
+                (id, BN_CLICKED) if (ids::page(1, 1, 0)..=ids::page(1, 1, 2)).contains(&id) => {
+                    on_admin_button(dialog, (id - ids::page(1, 1, 0)) as usize)
+                }
                 (id, BN_CLICKED) if is_browse(id) => on_browse(dialog),
                 (_, EN_CHANGE | BN_CLICKED) if lparam != 0 => on_field_changed(lparam as HWND),
                 // Enter (`IDOK`: no button has that id) and anything else: nothing.
@@ -955,6 +1151,9 @@ unsafe extern "system" fn dialog_proc(
             // Its draft goes with it (never saved by its going), and a save it asked for that the
             // UI did not take is not handed on any more.
             SAVE_ASK.with(|ask| ask.borrow_mut().take());
+            if generation != 0 {
+                clear_admin_ask(generation);
+            }
             *DRAFT_PROBE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -1057,6 +1256,7 @@ struct Gui {
     rows: Vec<ListRow>,
     selected: Option<String>,
     selected_row: Option<usize>,
+    selection_epoch: u64,
     page: usize,
     /// The draft (Slice 2C-4): made once the settings can be edited, kept whatever is shown,
     /// replaced only by a save of it that took (or, while it changes nothing, by the settings now
@@ -1073,6 +1273,15 @@ struct Gui {
     message: Option<String>,
     /// Cancel was asked once with unsaved changes: the next one closes.
     discard_armed: bool,
+    confirm: Option<AdminAsk>,
+    /// R2-01: the confirmation was measured to fit (whole page, execute button inside it) by the
+    /// last layout, for the note text in `confirm_measured`. A new confirmation starts unmeasured
+    /// (false, `None`); only `relayout` sets it, and only for the text it measured.
+    confirm_fits: bool,
+    confirm_measured: Option<String>,
+    admin_requesting: bool,
+    admin_requesting_change: bool,
+    admin_ack_seen: u64,
 }
 
 /// The state of a check box.
@@ -1128,7 +1337,67 @@ impl Gui {
     /// The selected instance can be edited now: the draft has it, a save can be asked for, and
     /// none waits for its result.
     fn editable_now(&self) -> bool {
-        self.writable == Writable::Yes && self.saving.is_none() && self.selected_drafted().is_some()
+        self.writable == Writable::Yes
+            && self.saving.is_none()
+            && !self.admin_operation_locked()
+            && self.selected_drafted().is_some()
+    }
+
+    fn admin_busy(&self) -> bool {
+        self.admin_requesting_change
+            || self.snapshot.as_ref().is_some_and(|shot| {
+                !shot.admin.controller_ended && shot.admin.busy && shot.admin.changing
+            })
+    }
+
+    fn admin_operation_locked(&self) -> bool {
+        self.confirm.is_some() || self.admin_busy()
+    }
+
+    /// R2-01: a confirmation can be carried out now: there is one, the last layout measured it to
+    /// fit, and what it measured is the note shown now (a note that changed since is unmeasured).
+    fn confirm_ready(&self) -> bool {
+        self.confirm.is_some()
+            && self.confirm_fits
+            && self.confirm_measured.as_deref() == Some(self.admin_confirmation_text().as_str())
+    }
+
+    /// R2-06: `id` is an instance of the saved settings the dialog's snapshot was made from (one
+    /// the manager still lists after it left the settings, e.g. while it stops, is not).
+    fn saved_in_basis(&self, id: &str) -> bool {
+        self.snapshot
+            .as_ref()
+            .and_then(|shot| shot.edit.basis.as_ref())
+            .is_some_and(|basis| basis.settings().instance(id).is_some())
+    }
+
+    fn admin_view(&self) -> Option<&model::AdminView> {
+        let listed = self.selected_listed()?;
+        let view = &self.snapshot.as_ref()?.admin;
+        (view.instance_id.as_deref() == Some(listed.status.id.as_str())
+            && view.target.as_deref() == Some(listed.status.saved.vault_path.as_str())
+            && view.revision == self.snapshot.as_ref().map(|shot| shot.revision)
+            && view.selection_epoch == Some(self.selection_epoch))
+        .then_some(view)
+    }
+
+    fn admin_confirmation_text(&self) -> String {
+        let Some(confirm) = &self.confirm else {
+            return t(self.lang, Key::AdminHelp);
+        };
+        let name = self
+            .selected_listed()
+            .map_or("", |listed| listed.status.saved.name.as_str());
+        match confirm.action {
+            AdminAction::Approve => grant_confirmation_text(
+                self.lang,
+                name,
+                &confirm.saved_target,
+                self.admin_view().map(|view| &view.state),
+            ),
+            AdminAction::Withdraw => fill(self.lang, Key::AdminConfirmRevoke, &[("name", name)]),
+            AdminAction::Status => t(self.lang, Key::AdminHelp),
+        }
     }
 
     fn notice_text(&self) -> String {
@@ -1164,10 +1433,58 @@ impl Gui {
                     .map(|l| DraftInstance::from_saved(&l.status.saved))
             });
             for (at, (tab, _)) in TABS.iter().enumerate() {
-                let shown = match (&listed, is_new) {
+                let mut shown = match (&listed, is_new) {
                     (Some(listed), false) => model::values(*tab, listed, self.lang),
                     _ => model::unsaved_values(*tab, &id, self.lang),
                 };
+                if *tab == model::Tab::Access {
+                    if let Some(listed) = listed.as_ref().filter(|_| !is_new) {
+                        let admin = model::admin_values(
+                            &snapshot.admin,
+                            &id,
+                            &listed.status.saved.vault_path,
+                            snapshot.revision,
+                            self.selection_epoch,
+                            self.lang,
+                        );
+                        shown[3] = admin[0].clone();
+                        shown[6] = admin[1].clone();
+                        shown[7] = admin[2].clone();
+                        shown[8] = admin[3].clone();
+                    }
+                    let action = &self.pages[at][1];
+                    let confirming = self.confirm.is_some();
+                    wanted.push((
+                        action.label,
+                        t(
+                            self.lang,
+                            if confirming {
+                                Key::AdminConfirm
+                            } else {
+                                Key::AdminRefresh
+                            },
+                        ),
+                    ));
+                    wanted.push((
+                        action.values[0],
+                        t(
+                            self.lang,
+                            if confirming {
+                                Key::AdminBack
+                            } else if self.admin_view().is_some_and(|view| {
+                                matches!(view.state,
+                            model::ApprovalView::Known(ref report)
+                                if report.approval == crate::admin::Relation::ThisTarget)
+                            }) {
+                                Key::AdminRegrant
+                            } else {
+                                Key::AdminGrant
+                            },
+                        ),
+                    ));
+                    wanted.push((action.values[1], t(self.lang, Key::AdminRevoke)));
+                    wanted.push((self.pages[at][2].label, self.admin_confirmation_text()));
+                }
                 let mut values = shown.into_iter();
                 for row in self.pages[at].iter().filter(|row| row.holds_values) {
                     for (part, hwnd) in row.values.iter().enumerate() {
@@ -1236,13 +1553,17 @@ impl Gui {
         let has = self.has_selection();
         let mut wanted = vec![(self.empty, !has)];
         for (at, rows) in self.pages.iter().enumerate() {
-            for row in rows {
+            for (row_at, row) in rows.iter().enumerate() {
                 for hwnd in std::iter::once(row.label)
                     .chain(row.values)
                     .chain([row.second_name, row.button])
                 {
                     if !hwnd.is_null() {
-                        wanted.push((hwnd, has && at == self.page));
+                        let confirming_hidden = at == 1
+                            && row_at == 1
+                            && hwnd == row.values[1]
+                            && self.confirm.is_some();
+                        wanted.push((hwnd, has && at == self.page && !confirming_hidden));
                     }
                 }
             }
@@ -1259,7 +1580,8 @@ impl Gui {
     /// result (OK also not when there are changes that cannot be saved now).
     fn changed_enables(&mut self) -> Vec<(HWND, bool)> {
         let editable = self.editable_now();
-        let can_save = self.writable == Writable::Yes && self.saving.is_none();
+        let locked = self.admin_operation_locked();
+        let can_save = self.writable == Writable::Yes && self.saving.is_none() && !locked;
         let dirty = self.draft.as_ref().is_some_and(Draft::dirty);
         let count = self
             .draft
@@ -1281,6 +1603,8 @@ impl Gui {
             }
         }
         wanted.extend([
+            (self.list, !locked),
+            (self.tab, !locked),
             (
                 self.add,
                 can_save && self.draft.is_some() && count < crate::settings::MAX_INSTANCES,
@@ -1289,10 +1613,42 @@ impl Gui {
             (self.apply, can_save && dirty),
             (
                 self.ok,
-                self.saving.is_none() && !(dirty && self.writable != Writable::Yes),
+                self.saving.is_none() && !locked && !(dirty && self.writable != Writable::Yes),
             ),
-            (self.close, self.saving.is_none()),
+            (self.close, self.saving.is_none() && !self.admin_busy()),
         ]);
+        if let Some(actions) = self.pages.get(1).and_then(|rows| rows.get(1)) {
+            let selected_saved = self
+                .selected_listed()
+                .is_some_and(|listed| self.saved_in_basis(&listed.status.id))
+                && !selected_new;
+            let healthy = self.snapshot.as_ref().is_some_and(|shot| {
+                shot.controller == model::ControllerHealth::Live
+                    && shot.edit.writable == Writable::Yes
+                    && !shot.admin.controller_ended
+            });
+            let target_matches = self.selected_listed().is_some_and(|listed| {
+                saved_grant_target(
+                    self.draft.as_ref(),
+                    &listed.status.id,
+                    &listed.status.saved.vault_path,
+                )
+            });
+            let ordinary = selected_saved
+                && healthy
+                && self.saving.is_none()
+                && !self.admin_requesting
+                && !self.snapshot.as_ref().is_some_and(|shot| shot.admin.busy);
+            wanted.push((
+                actions.label,
+                ordinary && (self.confirm.is_none() || self.confirm_ready()),
+            ));
+            wanted.push((
+                actions.values[0],
+                ordinary && (self.confirm.is_some() || target_matches),
+            ));
+            wanted.push((actions.values[1], ordinary && self.confirm.is_none()));
+        }
         wanted
             .into_iter()
             .filter(|(hwnd, on)| self.enabled.insert(*hwnd as usize, *on) != Some(*on))
@@ -1331,7 +1687,7 @@ impl Gui {
         } else {
             let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
             let row = model::reselect(self.selected.as_deref(), self.selected_row, &ids);
-            self.selected = row.map(|at| ids[at].to_owned());
+            set_selection(self, row.map(|at| ids[at].to_owned()));
             self.selected_row = row;
             plan.rebuild = Some(rows.clone());
             plan.select = Some(row);
@@ -1381,6 +1737,7 @@ struct Plan {
     focus: Option<(HWND, HWND)>,
     /// The dialog and its list: where a focus goes that is left on a control just disabled.
     fallback: Option<(HWND, HWND)>,
+    selection_changed: bool,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -1524,9 +1881,48 @@ fn apply_snapshot(snapshot: Rc<DialogSnapshot>, version: u64) {
         if version <= gui.version {
             return None;
         }
+        let revision_changed = gui
+            .snapshot
+            .as_ref()
+            .is_some_and(|old| old.revision != snapshot.revision);
         gui.version = version;
         gui.snapshot = Some(Rc::clone(&snapshot));
         gui.writable = snapshot.edit.writable;
+        if snapshot.admin.dispatch_ack != gui.admin_ack_seen {
+            gui.admin_ack_seen = snapshot.admin.dispatch_ack;
+            gui.admin_requesting = false;
+            gui.admin_requesting_change = false;
+        }
+        if snapshot.controller != model::ControllerHealth::Live
+            || snapshot.edit.writable != Writable::Yes
+            || snapshot.admin.controller_ended
+        {
+            gui.admin_requesting = false;
+            gui.admin_requesting_change = false;
+        }
+        let confirmation_invalid = gui.confirm.as_ref().is_some_and(|confirm| {
+            snapshot.controller != model::ControllerHealth::Live
+                || snapshot.edit.writable != Writable::Yes
+                || snapshot.admin.controller_ended
+                || snapshot.revision != confirm.revision
+                || snapshot.instances.iter().all(|item| {
+                    item.status.id != confirm.instance_id
+                        || item.status.saved.vault_path != confirm.saved_target
+                })
+        });
+        if confirmation_invalid {
+            gui.confirm = None;
+            gui.message = Some(t(
+                gui.lang,
+                if snapshot.controller != model::ControllerHealth::Live
+                    || snapshot.admin.controller_ended
+                {
+                    Key::DialogControllerEnded
+                } else {
+                    Key::AdminStatusUnknown
+                },
+            ));
+        }
         let basis = snapshot.edit.basis.as_ref();
         // Held now: the instances whose target this save changed that the manager holds (review
         // round 1, S2C4-11: a target set back to the one first known is not held, and not said to
@@ -1593,13 +1989,26 @@ fn apply_snapshot(snapshot: Rc<DialogSnapshot>, version: u64) {
                 _ => {}
             }
         }
+        let before = gui.selection_epoch;
         let mut plan = Plan::default();
         gui.refresh_plan(&mut plan);
-        Some(plan)
+        Some((
+            plan,
+            gui.selection_epoch != before || revision_changed,
+            // R2-01: a confirmation still shown is measured again (its note may have changed with
+            // the snapshot; until then `confirm_ready` holds it unmeasured).
+            confirmation_invalid || gui.confirm.is_some(),
+        ))
     })
     .flatten();
-    if let Some(plan) = plan {
+    if let Some((plan, changed, measure_again)) = plan {
         run(plan);
+        if changed {
+            post_selection_changed();
+        }
+        if measure_again {
+            relayout(current());
+        }
         UPDATES.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -1613,11 +2022,23 @@ fn on_user_selection() {
     // SAFETY: a query to our own list view.
     let row = unsafe { SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED) };
     let plan = with_gui(|gui| {
+        if gui.admin_operation_locked() {
+            return (
+                Plan {
+                    list: Some(gui.list),
+                    select: Some(gui.selected_row),
+                    ..Plan::default()
+                },
+                false,
+                gui.tab,
+                false,
+            );
+        }
         let row = usize::try_from(row)
             .ok()
             .filter(|row| *row < gui.rows.len());
         gui.selected_row = row;
-        gui.selected = row.map(|at| gui.rows[at].id.clone());
+        let changed = set_selection(gui, row.map(|at| gui.rows[at].id.clone()));
         // The draft's values of the instance now selected (each instance keeps its own).
         let mut plan = Plan {
             fallback: Some((gui.dialog, gui.list)),
@@ -1628,12 +2049,15 @@ fn on_user_selection() {
         plan.shows = gui.changed_visibility();
         plan.enables = gui.changed_enables();
         publish_probe(gui);
-        (plan, row.is_none(), gui.tab)
+        (plan, row.is_none(), gui.tab, changed)
     });
-    let Some((plan, none, tab)) = plan else {
+    let Some((plan, none, tab, changed)) = plan else {
         return;
     };
     run(plan);
+    if changed {
+        post_selection_changed();
+    }
     if none {
         // Nothing selected: the page's fields are hidden; a focus left on one goes to the list
         // (review round 1, S2C3-07), never stays on a hidden control.
@@ -1730,6 +2154,132 @@ fn is_browse(id: i32) -> bool {
     id == ids::page(model::field_page(Field::TargetVault), row, 4)
 }
 
+/// The three compact Access buttons: refresh/execute, approve/back, revoke. Confirmation is
+/// local to this window; only its second click produces an immutable request for the owner UI.
+fn on_admin_button(dialog: HWND, button: usize) {
+    let generation = generation_of(dialog);
+    // R2-01: a confirmation is carried out only as it is measured right now (its note as shown,
+    // at this size and DPI), never on a fit an earlier layout left behind.
+    if button == 0 && with_gui(|gui| gui.confirm.is_some()).unwrap_or(false) {
+        relayout(dialog);
+    }
+    let decision = with_gui(|gui| {
+        if gui.saving.is_some()
+            || gui.admin_busy()
+            || gui.admin_requesting
+            || gui.snapshot.as_ref().is_some_and(|shot| shot.admin.busy)
+        {
+            return Decision::Nothing;
+        }
+        let Some(shot) = gui.snapshot.as_ref() else {
+            return Decision::Nothing;
+        };
+        if shot.controller != model::ControllerHealth::Live
+            || shot.edit.writable != Writable::Yes
+            || shot.admin.controller_ended
+        {
+            return Decision::Nothing;
+        }
+        let Some(listed) = gui.selected_listed() else {
+            return Decision::Nothing;
+        };
+        let id = listed.status.id.clone();
+        let target = listed.status.saved.vault_path.clone();
+        let revision = shot.revision;
+        let epoch = gui.selection_epoch;
+        let is_new = gui.draft.as_ref().is_some_and(|draft| draft.is_new(&id));
+        if is_new {
+            return Decision::Nothing;
+        }
+        let mut event = None;
+        if let Some(confirm) = gui.confirm.clone() {
+            match button {
+                // R2-01: the window is too small for the confirmation (or it is not measured yet):
+                // nothing is asked for; the confirmation stays, Back, Cancel, X and Esc still work.
+                0 if !gui.confirm_ready() => {
+                    gui.message = Some(t(gui.lang, Key::AdminConfirmResize));
+                }
+                0 if confirmation_matches(&confirm, &id, &target, revision, epoch)
+                    && gui.saved_in_basis(&id) =>
+                {
+                    if confirm.action == AdminAction::Approve {
+                        let matches = saved_grant_target(gui.draft.as_ref(), &id, &target);
+                        if !matches {
+                            gui.confirm = None;
+                            gui.message = Some(t(gui.lang, Key::AdminSaveTargetFirst));
+                        } else {
+                            ADMIN_ASK.with(|slot| *slot.borrow_mut() = Some(confirm));
+                            gui.confirm = None;
+                            gui.admin_requesting = true;
+                            gui.admin_requesting_change = true;
+                            event = Some(EVENT_ADMIN);
+                        }
+                    } else {
+                        ADMIN_ASK.with(|slot| *slot.borrow_mut() = Some(confirm));
+                        gui.confirm = None;
+                        gui.admin_requesting = true;
+                        gui.admin_requesting_change = true;
+                        event = Some(EVENT_ADMIN);
+                    }
+                }
+                1 => {
+                    gui.confirm = None;
+                    gui.message = None;
+                }
+                _ => {
+                    gui.confirm = None;
+                    gui.message = Some(t(gui.lang, Key::AdminStatusUnknown));
+                }
+            }
+        } else {
+            let action = match button {
+                0 => AdminAction::Status,
+                1 => AdminAction::Approve,
+                2 => AdminAction::Withdraw,
+                _ => return Decision::Nothing,
+            };
+            // R2-06: as `changed_enables` says: only an instance of the saved settings (not one
+            // the manager still lists after it left them) is confirmed for, or asked about.
+            if !gui.saved_in_basis(&id) {
+                return Decision::Nothing;
+            }
+            if action == AdminAction::Approve
+                && !saved_grant_target(gui.draft.as_ref(), &id, &target)
+            {
+                gui.message = Some(t(gui.lang, Key::AdminSaveTargetFirst));
+            } else {
+                let ask = AdminAsk {
+                    generation,
+                    action,
+                    instance_id: id,
+                    saved_target: target,
+                    revision,
+                    selection_epoch: epoch,
+                };
+                if action == AdminAction::Status {
+                    ADMIN_ASK.with(|slot| *slot.borrow_mut() = Some(ask));
+                    gui.admin_requesting = true;
+                    gui.admin_requesting_change = false;
+                    event = Some(EVENT_ADMIN);
+                } else {
+                    // R2-01: a new confirmation is unmeasured until `relayout` (below) measures
+                    // it: nothing of an earlier one, or of the page before it, carries over.
+                    gui.confirm = Some(ask);
+                    gui.confirm_fits = false;
+                    gui.confirm_measured = None;
+                    gui.message = None;
+                }
+            }
+        }
+        let mut plan = Plan::default();
+        gui.refresh_plan(&mut plan);
+        Decision::Plan(Box::new(plan), event)
+    })
+    .unwrap_or(Decision::Nothing);
+    carry_out(dialog, decision);
+    relayout(dialog);
+}
+
 /// Cancel, Esc or the close button (Slice 2C-4): unsaved changes are thrown away only when Cancel
 /// is asked twice (the first time says what would be lost); never while a save waits for its result
 /// (that would look like the save was called off: it is not). What was saved before stays saved;
@@ -1737,7 +2287,11 @@ fn is_browse(id: i32) -> bool {
 fn on_cancel(dialog: HWND) {
     let decision = with_gui(|gui| {
         let dirty = gui.draft.as_ref().is_some_and(Draft::dirty);
-        if gui.saving.is_some() {
+        if gui.admin_busy() {
+            gui.message = Some(t(gui.lang, Key::AdminChecking));
+        } else if gui.confirm.take().is_some() {
+            gui.message = None;
+        } else if gui.saving.is_some() {
             gui.message = Some(t(gui.lang, Key::NoticeCloseWhileSaving));
         } else if dirty && !gui.discard_armed {
             gui.discard_armed = true;
@@ -1751,6 +2305,7 @@ fn on_cancel(dialog: HWND) {
     })
     .unwrap_or(Decision::Close);
     carry_out(dialog, decision);
+    relayout(dialog);
 }
 
 fn carry_out(dialog: HWND, decision: Decision) {
@@ -1760,7 +2315,11 @@ fn carry_out(dialog: HWND, decision: Decision) {
             post(dialog, EVENT_CLOSE);
         }
         Decision::Plan(plan, event) => {
+            let selection_changed = plan.selection_changed;
             run(*plan);
+            if selection_changed {
+                post_selection_changed();
+            }
             if let Some(event) = event {
                 // Self-test: "posted", and never arrives (the UI's watch timer finds the request).
                 let lost = event == EVENT_SAVE && fault::take(Fault::SaveEventLost);
@@ -1794,7 +2353,7 @@ fn carry_out(dialog: HWND, decision: Decision) {
 fn on_save(dialog: HWND, close_after: bool) {
     let generation = generation_of(dialog);
     let decision = with_gui(|gui| {
-        if gui.saving.is_some() {
+        if gui.saving.is_some() || gui.confirm.is_some() || gui.admin_busy() {
             return Decision::Nothing;
         }
         let lang = gui.lang;
@@ -1825,7 +2384,7 @@ fn on_save(dialog: HWND, close_after: bool) {
                 gui.discard_armed = false;
                 // Shown where it is: its instance selected, its field's page, the field focused.
                 if let Some(id) = problem.id.clone() {
-                    gui.selected = Some(id);
+                    plan.selection_changed = set_selection(gui, Some(id));
                 }
                 if let Some(field) = problem.field {
                     gui.page = model::field_page(field);
@@ -1877,7 +2436,7 @@ fn on_save(dialog: HWND, close_after: bool) {
 /// Nothing is saved, started, made or approved by it; at the maximum, it says so.
 fn on_add() {
     let plan = with_gui(|gui| {
-        if gui.writable != Writable::Yes || gui.saving.is_some() {
+        if gui.writable != Writable::Yes || gui.saving.is_some() || gui.admin_operation_locked() {
             return None;
         }
         let lang = gui.lang;
@@ -1905,7 +2464,7 @@ fn on_add() {
         };
         match draft.add(id.clone(), &t(lang, Key::NewInstanceStem)) {
             Ok(()) => {
-                gui.selected = Some(id);
+                plan.selection_changed = set_selection(gui, Some(id));
                 gui.page = 0;
                 gui.message = None;
                 gui.discard_armed = false;
@@ -1920,7 +2479,11 @@ fn on_add() {
     })
     .flatten();
     if let Some(plan) = plan {
+        let selection_changed = plan.selection_changed;
         run(plan);
+        if selection_changed {
+            post_selection_changed();
+        }
     }
 }
 
@@ -1928,7 +2491,7 @@ fn on_add() {
 /// instance is never removed here.
 fn on_discard() {
     let plan = with_gui(|gui| {
-        if gui.saving.is_some() {
+        if gui.saving.is_some() || gui.admin_operation_locked() {
             return None;
         }
         let id = gui.selected.clone()?;
@@ -1938,14 +2501,20 @@ fn on_discard() {
         }
         gui.message = None;
         gui.discard_armed = false;
+        let before_epoch = gui.selection_epoch;
         let mut plan = Plan::default();
         gui.refresh_plan(&mut plan);
+        plan.selection_changed = gui.selection_epoch != before_epoch;
         plan.focus = Some((gui.dialog, gui.list));
         Some(plan)
     })
     .flatten();
     if let Some(plan) = plan {
+        let selection_changed = plan.selection_changed;
         run(plan);
+        if selection_changed {
+            post_selection_changed();
+        }
     }
 }
 
@@ -2146,7 +2715,9 @@ pub fn page_key(message: &MSG) -> bool {
         k if k == VK_PRIOR => false,
         _ => return false,
     };
-    if !ours || !control {
+    // Self-test (R2-05): a posted key carries no keyboard state, so the test says Ctrl is held for
+    // its next page key (armed only in a self-test run; never otherwise).
+    if !ours || !(control || fault::take(Fault::PageKeyCtrlHeld)) {
         return false;
     }
     turn_page(forward);
@@ -2154,10 +2725,16 @@ pub fn page_key(message: &MSG) -> bool {
 }
 
 /// Shows the next (or previous) page, as a click on its tab would.
-pub fn turn_page(forward: bool) {
-    let Some((tab, page)) = with_gui(|gui| (gui.tab, gui.page)) else {
+fn turn_page(forward: bool) {
+    let Some((tab, page, locked)) =
+        with_gui(|gui| (gui.tab, gui.page, gui.admin_operation_locked()))
+    else {
         return;
     };
+    if locked {
+        PAGE_TURNS_REFUSED.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
     // SAFETY: a message to our own tab control (it sends no notification for it).
     unsafe { SendMessageW(tab, TCM_SETCURSEL, next_page(page, TABS.len(), forward), 0) };
     on_page_change();
@@ -2196,18 +2773,31 @@ fn on_page_change() {
     // SAFETY: a query to our own tab control.
     let page = unsafe { SendMessageW(tab, TCM_GETCURSEL, 0, 0) };
     let plan = with_gui(|gui| {
+        if gui.admin_operation_locked() {
+            PAGE_CHANGES_REFUSED.fetch_add(1, Ordering::SeqCst);
+            return (Plan::default(), Some(gui.page));
+        }
         if let Ok(page) = usize::try_from(page) {
             if page < TABS.len() {
                 gui.page = page;
             }
         }
-        Plan {
-            shows: gui.changed_visibility(),
-            ..Plan::default()
-        }
+        PAGE_CHANGES_DONE.fetch_add(1, Ordering::SeqCst);
+        (
+            Plan {
+                shows: gui.changed_visibility(),
+                ..Plan::default()
+            },
+            None,
+        )
     });
-    if let Some(plan) = plan {
-        run(plan);
+    if let Some((plan, restore)) = plan {
+        if let Some(page) = restore {
+            // A direct tab-control notification is refused too; the enabled state is only a hint.
+            unsafe { SendMessageW(tab, TCM_SETCURSEL, page, 0) };
+        } else {
+            run(plan);
+        }
     }
 }
 
@@ -2376,8 +2966,24 @@ fn work_area(hwnd: HWND) -> Option<Rect> {
 /// `least` (review round 1, S2C3-05: a note is laid out for its measured height, never cut). `least`
 /// when it cannot be measured.
 fn lines_needed(hwnd: HWND, font: HFONT, text: &str, width: i32, line_px: i32, least: u8) -> u8 {
-    if width <= 0 || line_px <= 0 || text.is_empty() {
-        return least;
+    measured_lines(hwnd, font, text, width, line_px, least).unwrap_or(least)
+}
+
+/// The lines `text` needs at `width`, or `None` when it could not be measured (no width, no line
+/// height, no DC, or nothing drawn): R2-01, an unmeasured confirmation is never carried out.
+fn measured_lines(
+    hwnd: HWND,
+    font: HFONT,
+    text: &str,
+    width: i32,
+    line_px: i32,
+    least: u8,
+) -> Option<u8> {
+    if width <= 0 || line_px <= 0 {
+        return None;
+    }
+    if text.is_empty() {
+        return Some(least);
     }
     let units: Vec<u16> = text.encode_utf16().collect();
     // SAFETY: the window's DC with the font selected and put back, released at once; the text
@@ -2385,7 +2991,7 @@ fn lines_needed(hwnd: HWND, font: HFONT, text: &str, width: i32, line_px: i32, l
     let height = unsafe {
         let dc = GetDC(hwnd);
         if dc.is_null() {
-            return least;
+            return None;
         }
         let before = SelectObject(dc, font as _);
         let mut rect = RECT {
@@ -2406,10 +3012,10 @@ fn lines_needed(hwnd: HWND, font: HFONT, text: &str, width: i32, line_px: i32, l
         height
     };
     if height <= 0 {
-        return least;
+        return None;
     }
     let lines = (height + line_px - 1) / line_px;
-    u8::try_from(lines).unwrap_or(u8::MAX).max(least)
+    Some(u8::try_from(lines).unwrap_or(u8::MAX).max(least))
 }
 
 /// The system's message font for `dpi`, or the stock GUI font when none can be made.
@@ -2566,6 +3172,7 @@ fn build(dialog: HWND, lang: Lang) -> Result<(), ()> {
         rows: Vec::new(),
         selected: None,
         selected_row: None,
+        selection_epoch: 0,
         page: 0,
         draft: None,
         writable: Writable::Reading,
@@ -2574,6 +3181,12 @@ fn build(dialog: HWND, lang: Lang) -> Result<(), ()> {
         unknown: None,
         message: None,
         discard_armed: false,
+        confirm: None,
+        confirm_fits: false,
+        confirm_measured: None,
+        admin_requesting: false,
+        admin_requesting_change: false,
+        admin_ack_seen: 0,
     };
     let (font_handle, controls) = (gui.font.handle, gui.controls());
     GUI.with(|slot| *slot.borrow_mut() = Some(gui));
@@ -2759,6 +3372,38 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
             let id = |part| ids::page(page_at, row_at, part);
             let text = row.label.map(|key| t(lang, key)).unwrap_or_default();
             let made_row = match row.kind {
+                RowKind::Actions => PageRow {
+                    label: made(child(
+                        tab,
+                        button,
+                        &t(lang, Key::AdminRefresh),
+                        WS_TABSTOP | BS_PUSHBUTTON,
+                        0,
+                        id(0),
+                    ))?,
+                    values: [
+                        made(child(
+                            tab,
+                            button,
+                            &t(lang, Key::AdminGrant),
+                            WS_TABSTOP | BS_PUSHBUTTON,
+                            0,
+                            id(1),
+                        ))?,
+                        made(child(
+                            tab,
+                            button,
+                            &t(lang, Key::AdminRevoke),
+                            WS_TABSTOP | BS_PUSHBUTTON,
+                            0,
+                            id(2),
+                        ))?,
+                    ],
+                    holds_values: false,
+                    second_name: null,
+                    edit: None,
+                    button: null,
+                },
                 RowKind::Header => PageRow {
                     label: null,
                     values: [
@@ -2964,29 +3609,107 @@ fn relayout(dialog: HWND) {
     );
     // Each note as high as its text needs at this width and font (measured: a note is never cut,
     // whatever the language, the DPI or the text size; its rows' kind is the least).
-    let Some((font, lang)) = with_gui(|gui| (gui.font.handle, gui.lang)) else {
+    let Some((font, lang, admin_note)) =
+        with_gui(|gui| (gui.font.handle, gui.lang, gui.admin_confirmation_text()))
+    else {
         return;
     };
     let note_width = display.w - 2 * layout::scale(layout::PAGE_PADDING, dpi);
+    // R2-01: whether the Access page's confirmation note was really measured (a width of zero or
+    // less, no DC, or nothing drawn is "not measured": its confirmation is not carried out).
+    let mut admin_note_measured = false;
     let kinds: Vec<Vec<RowKind>> = TABS
         .iter()
         .map(|(tab_kind, _)| {
             model::rows(*tab_kind)
                 .iter()
-                .map(|row| match (row.kind, row.label) {
-                    (RowKind::Note(least), Some(key)) => RowKind::Note(lines_needed(
-                        dialog,
-                        font,
-                        &t(lang, key),
-                        note_width,
-                        line_px,
-                        least,
-                    )),
+                .enumerate()
+                .map(|(at, row)| match (row.kind, row.label) {
+                    (RowKind::Note(least), Some(key)) => {
+                        if *tab_kind == model::Tab::Access && at == ADMIN_NOTE_ROW {
+                            let measured = if fault::take(Fault::ConfirmNoteUnmeasured) {
+                                None // as when no DC can be had, or nothing is drawn
+                            } else {
+                                measured_lines(
+                                    dialog,
+                                    font,
+                                    &admin_note,
+                                    note_width,
+                                    line_px,
+                                    least,
+                                )
+                            };
+                            admin_note_measured = measured.is_some();
+                            RowKind::Note(measured.unwrap_or(least))
+                        } else {
+                            RowKind::Note(lines_needed(
+                                dialog,
+                                font,
+                                &t(lang, key),
+                                note_width,
+                                line_px,
+                                least,
+                            ))
+                        }
+                    }
                     (kind, _) => kind,
                 })
                 .collect()
         })
         .collect();
+    // The self-test's stand-in for a note longer than this window shows (`reserve_confirm_room`):
+    // the room it reserves is taken from the page area the confirmation must fit. Always 0
+    // outside a self-test run.
+    let reserve = if fault::enabled() {
+        CONFIRM_RESERVE.load(Ordering::SeqCst).max(0)
+    } else {
+        0
+    };
+    let fit_area = Rect::new(display.x, display.y, display.w, display.h - reserve);
+    let access_fits = kinds.get(ACCESS_PAGE).is_some_and(|rows| {
+        CONFIRM_ROOM.store(
+            display.h - layout::page_height(dpi, line_px, rows),
+            Ordering::SeqCst,
+        );
+        layout::confirm_fits(
+            fit_area,
+            dpi,
+            line_px,
+            rows,
+            ADMIN_ACTIONS_ROW,
+            admin_note_measured,
+        )
+    });
+    if let Some(plan) = with_gui(|gui| {
+        let confirming = gui.confirm.is_some();
+        // A confirmation's fit is only ever what was measured just now, for the note measured
+        // (`admin_note`, read with this layout); without a confirmation nothing is measured.
+        let fits = !confirming || access_fits;
+        let measured = (confirming && fits).then(|| admin_note.clone());
+        let resize_hint = t(gui.lang, Key::AdminConfirmResize);
+        let changed = gui.confirm_fits != fits
+            || gui.confirm_measured != measured
+            || (!fits && gui.message.as_deref() != Some(resize_hint.as_str()))
+            || (fits && gui.message.as_deref() == Some(resize_hint.as_str()));
+        gui.confirm_fits = fits;
+        gui.confirm_measured = measured;
+        if !fits {
+            gui.message = Some(resize_hint.clone());
+        } else if gui.message.as_deref() == Some(resize_hint.as_str()) {
+            gui.message = None;
+        }
+        if changed {
+            let mut plan = Plan::default();
+            gui.refresh_plan(&mut plan);
+            Some(plan)
+        } else {
+            None
+        }
+    })
+    .flatten()
+    {
+        run(plan);
+    }
     let moves = with_gui(|gui| {
         let mut moves = Vec::new();
         for (at, kinds) in kinds.iter().enumerate() {
@@ -3209,6 +3932,181 @@ pub fn template(title: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review round 2 (R2-04): an event of another generation never takes, nor drops, the request
+    /// waiting for its own generation; that generation's event takes it once.
+    #[test]
+    fn an_admin_request_is_taken_only_by_its_own_generation_and_only_once() {
+        let ask = |generation| AdminAsk {
+            generation,
+            action: AdminAction::Withdraw,
+            instance_id: "A".into(),
+            saved_target: "A.sqlite3".into(),
+            revision: 3,
+            selection_epoch: 4,
+        };
+        ADMIN_ASK.with(|slot| *slot.borrow_mut() = Some(ask(2)));
+        assert_eq!(take_admin(1), None, "a late event of generation 1");
+        assert_eq!(admin_waiting(), Some(2), "generation 2's request stays");
+        clear_admin_ask(1);
+        assert_eq!(
+            admin_waiting(),
+            Some(2),
+            "nor does generation 1's clearing drop it"
+        );
+        assert_eq!(take_admin(2), Some(ask(2)));
+        assert_eq!(take_admin(2), None, "a duplicate event finds nothing");
+        assert_eq!(admin_waiting(), None);
+    }
+
+    #[test]
+    fn grant_requires_a_saved_instance_and_the_saved_target_but_keeps_other_draft_changes() {
+        let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let new_id = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+        let target = r"C:\Vaults\saved.sqlite3";
+        let saved = crate::settings::Instance {
+            id: id.into(),
+            name: "Saved".into(),
+            description: None,
+            vault_path: target.into(),
+            listen_port: 8765,
+            allow_hosts: Vec::new(),
+            server_autostart: false,
+        };
+        let mut draft = Draft::new(crate::settings::Disk::Present(crate::settings::Settings {
+            instances: vec![saved],
+            ..crate::settings::Settings::default()
+        }));
+        assert!(saved_grant_target(Some(&draft), id, target));
+        assert!(draft.set_text(id, Field::Name, "Unsaved name"));
+        assert!(saved_grant_target(Some(&draft), id, target));
+        assert_eq!(draft.get(id).unwrap().name, "Unsaved name");
+        assert!(draft.set_text(id, Field::TargetVault, r"C:\Vaults\draft.sqlite3"));
+        assert!(!saved_grant_target(Some(&draft), id, target));
+        assert!(draft.add(new_id.into(), "New").is_ok());
+        assert!(draft.set_text(new_id, Field::TargetVault, target));
+        assert!(!saved_grant_target(Some(&draft), new_id, target));
+        assert!(!saved_grant_target(None, id, target));
+    }
+
+    #[test]
+    fn a_confirmation_cannot_be_redirected_to_another_saved_subject() {
+        let ask = AdminAsk {
+            generation: 2,
+            action: AdminAction::Approve,
+            instance_id: "0f8fad5b-d9cb-469f-a165-70867728950e".into(),
+            saved_target: r"C:\Vaults\one.sqlite3".into(),
+            revision: 7,
+            selection_epoch: 4,
+        };
+        assert!(confirmation_matches(
+            &ask,
+            &ask.instance_id,
+            &ask.saved_target,
+            7,
+            4
+        ));
+        assert!(!confirmation_matches(
+            &ask,
+            "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            &ask.saved_target,
+            7,
+            4
+        ));
+        assert!(!confirmation_matches(
+            &ask,
+            &ask.instance_id,
+            r"C:\Vaults\two.sqlite3",
+            7,
+            4
+        ));
+        assert!(!confirmation_matches(
+            &ask,
+            &ask.instance_id,
+            &ask.saved_target,
+            8,
+            4
+        ));
+        assert!(!confirmation_matches(
+            &ask,
+            &ask.instance_id,
+            &ask.saved_target,
+            7,
+            5
+        ));
+    }
+
+    #[test]
+    fn grant_confirmation_always_explains_replacement_credentials_and_generation_effects() {
+        use crate::admin::{Relation, StatusReport, TargetState};
+        let states = [
+            None,
+            Some(model::ApprovalView::Unchecked),
+            Some(model::ApprovalView::Checking),
+            Some(model::ApprovalView::Failed("status_failed".into())),
+            Some(model::ApprovalView::Unknown),
+            Some(model::ApprovalView::Known(StatusReport {
+                approval: Relation::None,
+                generation: None,
+                mode: None,
+                target: TargetState::Unavailable,
+            })),
+            Some(model::ApprovalView::Known(StatusReport {
+                approval: Relation::ThisTarget,
+                generation: Some("old".into()),
+                mode: None,
+                target: TargetState::Present,
+            })),
+            Some(model::ApprovalView::Known(StatusReport {
+                approval: Relation::OtherTarget,
+                generation: Some("old".into()),
+                mode: None,
+                target: TargetState::Present,
+            })),
+            Some(model::ApprovalView::Known(StatusReport {
+                approval: Relation::TargetUnverified,
+                generation: None,
+                mode: None,
+                target: TargetState::Unavailable,
+            })),
+        ];
+        for lang in [Lang::Ja, Lang::En] {
+            for state in &states {
+                let message =
+                    grant_confirmation_text(lang, "Alpha", r"C:\Vaults\a.sqlite3", state.as_ref());
+                assert!(match lang {
+                    Lang::Ja => message.contains("Alpha の保存済みVault"),
+                    Lang::En => message.contains("Alpha's saved vault"),
+                });
+                match lang {
+                    Lang::Ja => {
+                        for phrase in [
+                            "別Targetの承認",
+                            "旧HTTP資格情報",
+                            "新しい承認世代",
+                            "従来世代",
+                            "即時",
+                            "Cancel",
+                        ] {
+                            assert!(message.contains(phrase), "{message}");
+                        }
+                    }
+                    Lang::En => {
+                        for phrase in [
+                            "approval for another target",
+                            "old HTTP credentials",
+                            "new approval generation",
+                            "old generation",
+                            "immediate",
+                            "Cancel",
+                        ] {
+                            assert!(message.contains(phrase), "{message}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn what_a_generations_window_is_comes_from_the_record_never_from_another_generation() {
