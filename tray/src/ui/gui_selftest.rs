@@ -895,6 +895,27 @@ pub(super) fn run_admin(
         wake.send(Msg::Quit);
         return false;
     };
+    if quit_during_request
+        && !step(
+            "admin_gui_both_servers_running",
+            wait_until(
+                &|| {
+                    probes
+                        .statuses
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|status| status.snapshot.state == ServerState::Running)
+                        .count()
+                        == 2
+                },
+                10,
+            ),
+        )
+    {
+        wake.send(Msg::Quit);
+        return false;
+    }
     wake.send(Msg::Act(Action::OpenSettingsDialog));
     let opened = wait_until(
         &|| {
@@ -940,7 +961,16 @@ pub(super) fn run_admin(
     if quit_during_request {
         ok &= step(
             "admin_gui_request_running_at_quit",
-            wait_until(&|| text_of(approval) == t(lang, Key::AdminChecking), 5),
+            wait_until(
+                &|| {
+                    text_of(approval) == t(lang, Key::AdminChecking)
+                        && admin_record_path.as_ref().is_some_and(|path| {
+                            std::fs::read_to_string(path)
+                                .is_ok_and(|text| text.contains("\"event\":\"start\""))
+                        })
+                },
+                5,
+            ),
         );
         let before =
             std::fs::read_to_string(std::env::var_os("MEMOCAMPUS_STUB_ADMIN_RECORD").unwrap())
@@ -966,7 +996,7 @@ pub(super) fn run_admin(
             "admin_gui_status_in_flight_rejects_change_command_without_overwriting_request",
             changes(&before) == changes(&after),
         );
-        wake.send(Msg::Quit);
+        wake.send(Msg::SendWhileBusy(super::WM_ENDSESSION, 1, 0));
         return ok;
     }
     ok &= step(
@@ -1624,6 +1654,7 @@ pub(super) fn run_delete(
     log: Option<PathBuf>,
     app_dir: PathBuf,
     probes: Arc<Probes>,
+    session_end: bool,
 ) -> bool {
     use crate::controller::DeleteOutcome;
     use crate::settings::SaveOutcome;
@@ -1697,6 +1728,40 @@ pub(super) fn run_delete(
         return false;
     }
     let mut ok = true;
+    if session_end {
+        let both_running = wait_until(
+            &|| {
+                probes
+                    .statuses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|status| status.snapshot.state == ServerState::Running)
+                    .count()
+                    == 2
+            },
+            10,
+        );
+        fault::hold(Fault::SaveSlow);
+        fault::arm(Fault::SaveSlow, 1);
+        let started = step(
+            "delete_session_end_after_forget_before_save",
+            both_running
+                && resize(1300, 870)
+                && delete()
+                && wait_until(&|| enabled(dialog::control(ids::page(1, 1, 0))), 5)
+                && execute()
+                && wait_until(&|| fault::taken(Fault::SaveSlow) == 1, 10)
+                && intent().contains(&a.id),
+        );
+        if started {
+            wake.send(Msg::SendWhileBusy(super::WM_ENDSESSION, 1, 1));
+        } else {
+            fault::release(Fault::SaveSlow);
+            wake.send(Msg::Quit);
+        }
+        return started;
+    }
     let help = t(lang, Key::AdminHelp);
     let wait_help = || wait_until(&|| note() == help, 5);
     ok &= step(

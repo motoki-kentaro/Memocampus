@@ -743,6 +743,103 @@ fn a_quit_that_runs_out_of_time_says_so_and_does_not_wait_longer() {
     assert!(began.elapsed() < Duration::from_millis(250));
 }
 
+#[cfg(windows)]
+#[test]
+fn deferred_quit_rejects_a_suspended_launch_while_another_server_is_running() {
+    let mut rig = rig();
+    rig.mode(B, Mode::Paused);
+    rig.manager.apply(&two());
+    rig.manager.autostart();
+    rig.wait_entered(B);
+    rig.until("A running", |m| is(m, A, ServerState::Running));
+    let close = rig.manager.launch_quit_gate();
+    close();
+    rig.release();
+    rig.until("B prepared launch settled", |m| {
+        !is(m, B, ServerState::Starting)
+    });
+    assert_eq!(rig.resumed_of(B), 0);
+    let status = status_of(&rig.manager, B);
+    assert_eq!(status.snapshot.launch, None);
+    assert_eq!(
+        status.snapshot.generation,
+        crate::state::RunningGeneration::None
+    );
+    assert!(finish_all(
+        rig.manager.begin_quit(),
+        Instant::now() + Duration::from_secs(2)
+    ));
+}
+
+#[test]
+fn quit_stops_two_supervisors_while_the_controller_cancels_management() {
+    use crate::quit::{await_quit, close_operations, serve, Op};
+
+    struct StatusStub<F>(F);
+    impl<F: FnMut() -> AdminOutcome + Send> AdminRunner for StatusStub<F> {
+        fn run(&mut self, request: &AdminRequest) -> AdminOutcome {
+            assert_eq!(request.op, AdminOp::Status);
+            (self.0)()
+        }
+    }
+
+    let dir = deletions::tests::Dir::new();
+    let mut rig = deletion_fixture(&dir.0, &two());
+    for id in [A, B] {
+        rig.mode(id, Mode::Meet);
+    }
+    rig.meeting.count.lock().unwrap().1 = 2;
+    rig.manager.autostart();
+    rig.until("both running", |m| {
+        [A, B].iter().all(|id| is(m, id, ServerState::Running))
+    });
+    let cancel = CancelToken::default();
+    let cancellation = cancel.clone();
+    let meeting = Arc::clone(&rig.meeting);
+    let (entered, accepted) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    let mut tx = Some(tx);
+    let (done, ended) = mpsc::channel();
+    let controller = crate::controller::tests::controller_at(&dir.0).with_admin(Box::new(
+        StatusStub(move || {
+            entered.send(()).unwrap();
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until {
+                if cancellation.is_cancelled() && meeting.count.lock().unwrap().0 == 2 {
+                    return AdminOutcome::Unknown(Unknown::Cancelled);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("cancellation and both supervisor stops must be in flight together");
+        }),
+    ));
+    let request = AdminRequest {
+        id: 1,
+        origin: 1,
+        op: AdminOp::Status,
+        instance_id: A.into(),
+        vault_path: Some(two().instances[0].vault_path.clone()),
+    };
+    let revision = controller.state().revision;
+    let worker = thread::spawn(move || serve(controller, false, rx, |_| {}, done));
+    tx.as_ref()
+        .unwrap()
+        .send(Op::Admin(request, revision))
+        .unwrap();
+    accepted.recv_timeout(Duration::from_secs(2)).unwrap();
+    close_operations(&cancel, &mut tx);
+    let supervisors = rig.manager.begin_quit();
+    let until = Instant::now() + Duration::from_secs(2);
+    let report = await_quit(
+        || finish_all(supervisors, until),
+        &ended,
+        Duration::from_secs(2),
+    );
+    worker.join().unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert!(!rig.meeting.missed.load(Ordering::SeqCst));
+}
+
 #[test]
 fn a_changed_name_port_or_host_list_needs_a_restart_and_restarts_nothing() {
     let mut rig = rig();
@@ -1728,10 +1825,9 @@ fn quit_after_forget_keeps_the_intent_and_refuses_to_start_the_save_stage() {
     let mut controller = crate::controller::tests::controller_at(&dir.0);
     let request = delete_request(&rig, A, controller.state().revision, 1);
     let cancel = request.cancel.clone();
-    controller = controller.with_admin(Box::new(ForgetStub(move |request: &AdminRequest| {
-        cancel.cancel();
-        forgotten(request)
-    })));
+    crate::controller::tests::BEFORE_SAVE
+        .with(|hook| hook.set(Some(Box::new(move || cancel.cancel()))));
+    controller = controller.with_admin(Box::new(ForgetStub(forgotten)));
     controller.delete_instance(request);
     let state = controller.state();
     assert_eq!(state.deletion.unwrap().outcome, DeleteOutcome::Cancelled);

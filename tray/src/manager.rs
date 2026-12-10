@@ -1191,16 +1191,28 @@ impl InstanceManager {
         self.quitting
     }
 
+    /// Close launch admission even when a window message reenters a borrowed UI.
+    #[cfg(windows)]
+    pub(crate) fn launch_quit_gate(&self) -> impl Fn() + 'static {
+        let board = Arc::clone(&self.board);
+        move || Self::close_launches(&board)
+    }
+
+    fn close_launches(board: &SharedBoard) {
+        let mut board = lock(board);
+        if !board.quitting {
+            board.quitting = true;
+            board.revoke_all();
+        }
+    }
+
     /// The quit begins, irreversibly: no operation is accepted any more, no start is committed any
     /// more (the board says so first), and every supervisor (those of removed instances included)
     /// is asked to stop its server and end, all at once. They are handed over to be waited for off
     /// this thread (`finish_all`).
     pub fn begin_quit(&mut self) -> Vec<Supervisor> {
         self.quitting = true;
-        self.write_board(|board| {
-            board.quitting = true;
-            board.revoke_all();
-        });
+        Self::close_launches(&self.board);
         let mut all: Vec<Supervisor> = self
             .entries
             .iter_mut()

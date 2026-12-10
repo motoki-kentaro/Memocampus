@@ -349,11 +349,14 @@ impl Controller {
         }) {
             return DeleteOutcome::Forget;
         }
+        let mut next = saved;
+        next.instances.retain(|instance| instance.id != *id);
+        Self::prepare_save();
+        // Admit the whole save here. An admitted write and its read-back can finish
+        // without holding the cancellation lock over I/O.
         if request.cancel.is_cancelled() {
             return DeleteOutcome::Cancelled;
         }
-        let mut next = saved;
-        next.instances.retain(|instance| instance.id != *id);
         let outcome = self.write_save(&basis, &next);
         self.apply_save_result(&next, &outcome);
         if outcome != SaveOutcome::Saved {
@@ -388,15 +391,25 @@ impl Controller {
     /// (nothing starts on the old settings); every save after it, queued already or asked for
     /// later, is refused here without touching the file, until a reload reads a valid file again.
     pub fn save(&mut self, request: SaveRequest) {
+        Self::prepare_save();
         let outcome = self.write_save(&request.basis, &request.next);
         self.take_outcome(request, outcome);
     }
 
-    fn write_save(&self, basis: &Disk, next: &Settings) -> SaveOutcome {
+    fn prepare_save() {
         if fault::take(Fault::SaveSlow) {
             // Self-test: a slow save, until the self-test lets it go.
             fault::pause_while_held(Fault::SaveSlow, Duration::from_secs(20));
         }
+        #[cfg(test)]
+        tests::BEFORE_SAVE.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook();
+            }
+        });
+    }
+
+    fn write_save(&self, basis: &Disk, next: &Settings) -> SaveOutcome {
         match &self.invalid {
             // The file is not known to be what was last read (or is not usable): nothing is
             // written over it.
@@ -651,6 +664,11 @@ pub(crate) mod tests {
     use crate::autostart::{Approval, RunRegistry};
     use std::fs;
     use std::sync::{Arc, Mutex as StdMutex};
+
+    thread_local! {
+        pub(crate) static BEFORE_SAVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     /// `Controller` needs `Send`; a registry shared with the test is wrapped in a mutex. Faults can
     /// be injected per operation: the Nth write (set or delete) fails, the Nth read lies.

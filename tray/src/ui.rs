@@ -120,8 +120,8 @@ use crate::fault::{self, Fault};
 use crate::i18n::{t, Key, Lang};
 use crate::manager::{finish_all, Incarnation, InstanceManager, Spawner, Status, SUPERVISORS_WAIT};
 use crate::quit::{
-    await_quit, close_operations, ended_receiver, serve, ControllerEnd, ControllerExit, Op,
-    QuitReport, ReportReceipt,
+    await_quit, close_operations, ended_receiver, serve, ControllerExit, Op, QuitReport,
+    ReportReceipt,
 };
 use crate::render::{Drawing, Renderer, Timer, TrayPort};
 use crate::settings::{self, Settings};
@@ -415,6 +415,7 @@ pub enum Scenario {
     /// late event of an older generation, an instance that left the saved settings.
     GuiAdminGuards,
     GuiDelete,
+    GuiDeleteSessionEnd,
     /// A grant changes the isolated marker, then the stand-in host loses its answer.
     GuiAdminUnknown,
     /// The operations thread ends in order while the dialog is shown (review round 1, S2C3-04).
@@ -457,6 +458,7 @@ impl Scenario {
             "gui-admin-confirm-end" => Some(Self::GuiAdminConfirmEnd),
             "gui-admin-guards" => Some(Self::GuiAdminGuards),
             "gui-delete" => Some(Self::GuiDelete),
+            "gui-delete-session-end" => Some(Self::GuiDeleteSessionEnd),
             "gui-admin-unknown" => Some(Self::GuiAdminUnknown),
             "controller-end" => Some(Self::ControllerEnd),
             "controller-panic" => Some(Self::ControllerPanic),
@@ -906,6 +908,7 @@ thread_local! {
     /// The gate of the window of this thread, reachable without borrowing `UI`: closed when the
     /// window is destroyed by whatever path (`WM_DESTROY`), a net under `Ui::finish`.
     static GATE: RefCell<Option<Arc<Gate>>> = const { RefCell::new(None) };
+    static CLOSE_ADMISSIONS: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -1091,6 +1094,11 @@ impl Ui {
                 // SAFETY: a message sent to our own window, from inside this handler: it finds the
                 // UI borrowed, as one sent by Windows meanwhile would.
                 unsafe { SendMessageW(self.hwnd, message, wparam, lparam) };
+                if message == WM_ENDSESSION && lparam == 1 {
+                    std::thread::sleep(Duration::from_millis(650));
+                    // SAFETY: repeat the synthetic notification while the same UI borrow is held.
+                    unsafe { SendMessageW(self.hwnd, message, wparam, 0) };
+                }
                 // An operation handled after it, in the same handler: refused once a quit was asked.
                 self.act(Action::StartAll);
             }
@@ -1230,16 +1238,15 @@ impl Ui {
     fn on_menu_close_deadline(&mut self) {
         self.stop_timer(MENU_CLOSE_TIMER);
         if let QuitStep::Abandon(report) = self.quit_gate.deadline() {
-            self.abandon(report, "menu_close_timeout");
+            self.abandon(Some(report), "menu_close_timeout");
         }
     }
 
-    /// The quit cannot remove the icon safely: a menu loop may still use the menu's handles. They
-    /// are not destroyed; the process ends as it is. The system frees its windows and menus, and
-    /// the job objects end any server still running (the supervisors were waited for already, up
-    /// to their own bound). Always an incomplete quit.
-    fn abandon(&mut self, report: QuitReport, why: &str) {
-        self.log(&format!("quit_done {}", report.describe()));
+    /// Ends an incomplete quit. Process exit releases the windows and jobs.
+    fn abandon(&mut self, report: Option<QuitReport>, why: &str) -> ! {
+        if let Some(report) = report {
+            self.log(&format!("quit_done {}", report.describe()));
+        }
         self.log(&format!(
             "quit_incomplete reason={why} since_quit_ms={}",
             self.quit_began
@@ -2690,6 +2697,8 @@ impl Ui {
         self.probes.quitting.store(true, Ordering::SeqCst);
         // From here no click or script is delivered to this thread any more (the sender refuses).
         self.wake.gate().quitting();
+        close_operations(&self.admin_cancel, &mut self.ops);
+        let supervisors = self.manager.begin_quit();
         // The settings dialog (Slice 2C-2): a request that waits is dropped, a dialog that is shown
         // goes (nothing of it is saved), and none is shown again. Its destruction is posted, so the
         // supervisors' stop below is not held up by it; `finish_now` destroys whatever is left.
@@ -2716,12 +2725,6 @@ impl Ui {
         self.stop_timer(RETRY_TIMER);
         self.stop_timer(SETTLE_TIMER);
         self.log("quit_begin");
-        // Slice 2C-5: no MCP administration request starts the Native Host from here on, and one
-        // that runs is ended (its result is then not known, and reported so); never retried.
-        // Then dropping the sender closes the queue: what is already in it is performed, nothing
-        // new can be put in, and the thread then ends and reports.
-        close_operations(&self.admin_cancel, &mut self.ops);
-        let supervisors = self.manager.begin_quit();
         self.log(&format!("quit_supervisors count={}", supervisors.len()));
         self.refresh();
         let done = match self.controller_ended.take() {
@@ -2735,9 +2738,15 @@ impl Ui {
         };
         let (wake, log) = (self.wake.clone(), self.log.clone());
         let receipt = Arc::clone(&self.quit_receipt);
+        // Keep ownership here until the helper exists. A failed spawn must not run Supervisor's
+        // joining Drop on the UI thread.
+        let (handoff, incoming) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("quit".into())
             .spawn(move || {
+                let Ok(supervisors) = incoming.recv() else {
+                    return;
+                };
                 let report = await_quit(
                     move || finish_all(supervisors, Instant::now() + SUPERVISORS_WAIT),
                     &done,
@@ -2780,12 +2789,10 @@ impl Ui {
                 });
             });
         if spawned.is_err() {
-            // The supervisors went down with the closure (each one's `Drop` stops it); the
-            // operations thread was not waited for, and that is said so.
-            self.finish(QuitReport {
-                supervisor_stopped: true,
-                controller: ControllerEnd::Lost,
-            });
+            self.abandon(None, "quit_helper_unavailable");
+        }
+        if let Err(_unsent) = handoff.send(supervisors) {
+            self.abandon(None, "quit_helper_unavailable");
         }
     }
 
@@ -2807,10 +2814,10 @@ impl Ui {
                 // R3-1: a wait no timer bounds would never end: abandoned at once instead.
                 let armed = self.start_timer(MENU_CLOSE_TIMER, MENU_CLOSE_WAIT_MS);
                 if let QuitStep::Abandon(report) = self.quit_gate.armed(armed) {
-                    self.abandon(report, "menu_close_timer_failed");
+                    self.abandon(Some(report), "menu_close_timer_failed");
                 }
             }
-            QuitStep::Abandon(report) => self.abandon(report, "menu_close_timeout"),
+            QuitStep::Abandon(report) => self.abandon(Some(report), "menu_close_timeout"),
             QuitStep::Nothing => self.log("quit_done_again ignored"),
         }
     }
@@ -2857,14 +2864,20 @@ impl Ui {
             // person must answer, ...) never holds the tray; it ends as an incomplete quit.
             let deadline = *self.picker_deadline.get_or_insert_with(Instant::now);
             if Instant::now() >= deadline {
-                self.abandon(report, "file_picker_open");
-            } else if !self.start_timer(PICKER_WAIT_TIMER, PICKER_RETRY_MS) {
-                self.abandon(report, "file_picker_timer_failed");
+                self.abandon(Some(report), "file_picker_open");
+            } else if !self.start_picker_timer(deadline) {
+                self.abandon(Some(report), "file_picker_timer_failed");
             }
             return;
         }
         // SAFETY: our own window, destroyed on our own thread.
         unsafe { DestroyWindow(self.hwnd) };
+    }
+
+    fn start_picker_timer(&self, deadline: Instant) -> bool {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let interval = left.as_millis().clamp(1, u128::from(PICKER_RETRY_MS)) as u32;
+        self.start_timer(PICKER_WAIT_TIMER, interval)
     }
 
     /// The quit (or the session's end) began while the dialog's file picker is open (review round
@@ -2880,7 +2893,7 @@ impl Ui {
             .picker_deadline
             .map_or(deadline, |earlier| earlier.min(deadline));
         self.picker_deadline = Some(deadline);
-        if !self.start_timer(PICKER_WAIT_TIMER, PICKER_RETRY_MS) {
+        if !self.start_picker_timer(deadline) {
             self.log("picker_timer_failed");
         }
     }
@@ -2896,11 +2909,13 @@ impl Ui {
             self.picker_deadline = None;
             return; // it returned: the window is going in order
         }
-        let passed = self
-            .picker_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline);
-        if let (true, Some(report)) = (passed, self.quit_report) {
-            self.abandon(report, "file_picker_open");
+        if let (Some(deadline), Some(report)) = (self.picker_deadline, self.quit_report) {
+            if Instant::now() >= deadline {
+                self.abandon(Some(report), "file_picker_open");
+            }
+            if !self.start_picker_timer(deadline) {
+                self.abandon(Some(report), "file_picker_timer_failed");
+            }
         }
     }
 
@@ -2912,14 +2927,19 @@ impl Ui {
             return;
         }
         self.session_ended = true;
+        let until = received + SESSION_END_WAIT;
         self.begin_quit();
         self.draining = "session_end";
-        let until = received + SESSION_END_WAIT;
         // A file picker is waited for within the session's own bound, never more (S2C4-07).
         self.watch_picker(until);
-        while self.tray.is_some() && Instant::now() < until {
-            if let Ok(msg) = self.rx.recv_timeout(Duration::from_millis(50)) {
-                self.handle(msg);
+        while self.tray.is_some() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match self.rx.recv_timeout(left) {
+                Ok(msg) if Instant::now() < until => self.handle(msg),
+                _ => break,
             }
         }
         self.log(&format!(
@@ -2929,7 +2949,10 @@ impl Ui {
         // Still waiting for a menu that was not seen to close: the session's bound is the
         // deadline (no further message pump here).
         if let QuitStep::Abandon(report) = self.quit_gate.deadline() {
-            self.abandon(report, "session_end_menu_open");
+            self.abandon(Some(report), "session_end_menu_open");
+        }
+        if self.tray.is_some() {
+            self.abandon(None, "session_end_deadline");
         }
     }
 
@@ -3279,6 +3302,24 @@ fn ask_quit_later(session_end: Option<Instant>) {
             }
         }
     });
+    CLOSE_ADMISSIONS.with(|close| {
+        if let Some(close) = close.borrow().as_ref() {
+            close();
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn a_deferred_session_end_closes_admission_and_keeps_its_first_deadline() {
+    let cancel = CancelToken::default();
+    let token = cancel.clone();
+    CLOSE_ADMISSIONS.with(|slot| *slot.borrow_mut() = Some(Box::new(move || token.cancel())));
+    let first = Instant::now();
+    ask_quit_later(Some(first));
+    assert!(cancel.is_cancelled());
+    ask_quit_later(Some(first + Duration::from_secs(1)));
+    assert_eq!(PENDING_SESSION_END.with(Cell::get), Some(first));
 }
 
 /// Tells the UI that nothing can confirm the latest menu loop's end: now, or (if the UI is
@@ -3888,6 +3929,14 @@ pub fn run(config: UiConfig) -> i32 {
         window: AtomicUsize::new(hwnd as usize),
         ..Probes::default()
     });
+    let close_launches = manager.launch_quit_gate();
+    let cancel_admin = admin_cancel.clone();
+    CLOSE_ADMISSIONS.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            cancel_admin.cancel();
+            close_launches();
+        }));
+    });
     let ui = Ui {
         hwnd,
         lang,
@@ -3987,7 +4036,10 @@ pub fn run(config: UiConfig) -> i32 {
                 gui_selftest::run_admin_confirm_end(wake, log, app_dir, probes)
             }
             Scenario::GuiAdminGuards => gui_selftest::run_admin_guards(wake, log, app_dir, probes),
-            Scenario::GuiDelete => gui_selftest::run_delete(wake, log, app_dir, probes),
+            Scenario::GuiDelete => gui_selftest::run_delete(wake, log, app_dir, probes, false),
+            Scenario::GuiDeleteSessionEnd => {
+                gui_selftest::run_delete(wake, log, app_dir, probes, true)
+            }
             Scenario::GuiAdminUnknown => {
                 gui_selftest::run_admin(wake, log, app_dir, probes, false, true)
             }

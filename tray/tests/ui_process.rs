@@ -182,6 +182,7 @@ fn tray(mode: &str, registry: &Isolated, extra: &[&str], app: Option<&Path>) -> 
                 | "gui-admin-confirm-end"
                 | "gui-admin-guards"
                 | "gui-delete"
+                | "gui-delete-session-end"
                 | "controller-end"
                 | "controller-panic"
                 | "edit"
@@ -1316,10 +1317,10 @@ fn the_access_tab_guards_hold_at_the_handlers_on_the_ui_thread() {
     feature = "no-desktop",
     ignore = "needs a desktop with a notification area"
 )]
-fn quit_cancels_a_gui_started_administration_process() {
+fn session_end_stops_servers_during_administration_and_deletion() {
     let registry = Isolated::new("dialog-admin-quit");
     let apps = Temp::new("dialog-admin-quit-app");
-    let app = app_with_two(&apps, false);
+    let app = app_with_two(&apps, true);
     let mut run = tray(
         "serve",
         &registry,
@@ -1335,6 +1336,69 @@ fn quit_cancels_a_gui_started_administration_process() {
         "{log}"
     );
     assert!(log.contains("exit=done"), "{log}");
+    assert!(log.contains("quit_supervisors count=2"), "{log}");
+    assert!(log.contains("quit_done_via=session_end"), "{log}");
+    let servers = server_pids(&run);
+    assert_eq!(servers.len(), 2, "{log}");
+    assert!(servers.into_iter().all(|pid| !alive(pid)), "{log}");
+    let admin = fs::read_to_string(run._dir.0.join("admin.jsonl")).unwrap();
+    let starts: Vec<_> = admin
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["event"] == "start")
+        .collect();
+    assert_eq!(starts.len(), 1, "{admin}");
+    assert!(
+        !alive(u32::try_from(starts[0]["pid"].as_u64().unwrap()).unwrap()),
+        "{admin}"
+    );
+    drop(run);
+    repeated_session_end_does_not_extend_the_deadline_during_deletion();
+}
+
+fn repeated_session_end_does_not_extend_the_deadline_during_deletion() {
+    let scenario = "gui-delete-session-end";
+    let registry = Isolated::new(scenario);
+    let apps = Temp::new(scenario);
+    let app = app_with_two(&apps, true);
+    let before = fs::read(settings::path(&app)).unwrap();
+    let mut run = tray(
+        "serve",
+        &registry,
+        &["--selftest", "--selftest-scenario", scenario],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 30);
+    let log = run.log();
+    assert_eq!(status.code(), Some(7), "{log}");
+    assert!(
+        log.contains("selftest step=delete_session_end_after_forget_before_save ok"),
+        "{log}"
+    );
+    assert!(log.contains("quit_supervisors count=2"), "{log}");
+    let elapsed = log
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("quit_incomplete reason=session_end_deadline since_quit_ms=")
+        })
+        .and_then(|ms| ms.trim().parse::<u128>().ok())
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(
+        elapsed < 2300,
+        "the duplicate consumed part of the original budget: {log}"
+    );
+    assert_eq!(fs::read(settings::path(&app)).unwrap(), before);
+    let intents: serde_json::Value =
+        serde_json::from_slice(&fs::read(app.join("tray-deletions.json")).unwrap()).unwrap();
+    assert_eq!(
+        intents["pending"],
+        serde_json::json!([{ "instance_id": A }])
+    );
+    assert!(
+        server_pids(&run).into_iter().all(|pid| !alive(pid)),
+        "{log}"
+    );
 }
 
 #[test]
