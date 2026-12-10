@@ -970,11 +970,18 @@ pub const ACCESS: [Row; 14] = [
     row(RowKind::Single, Key::FieldGenerationCheck),
 ];
 
-pub const CONNECT: [Row; 5] = [
+pub const CONNECT: [Row; 12] = [
     HEADER_SAVED,
     row(RowKind::Dual, Key::FieldEndpoint),
     row(RowKind::Single, Key::FieldInstanceId),
     row(RowKind::Single, Key::FieldConnectState),
+    row(RowKind::Single, Key::FieldRuntimeStatus),
+    row(RowKind::Single, Key::FieldPublication),
+    row(RowKind::Single, Key::FieldGenerationCheck),
+    row(RowKind::Actions, Key::FieldEndpoint),
+    row(RowKind::Note(NOTE_LINES), Key::BearerToken),
+    row(RowKind::Single, Key::TokenAvailability),
+    row(RowKind::Note(NOTE_LINES), Key::TokenClipboardNote),
     row(RowKind::Note(NOTE_LINES), Key::NoteConnectLoopback),
 ];
 
@@ -1241,8 +1248,25 @@ pub fn values(tab: Tab, instance: &InstanceSnapshot, lang: Lang) -> Vec<String> 
                 (Applied::Starting, _) => t(lang, Key::AppliedStarting),
                 (Applied::Stopping, _) => t(lang, Key::AppliedStopping),
             };
-            vec![saved.endpoint(), running, instance.status.id.clone(), state]
+            vec![
+                saved.endpoint(),
+                running,
+                instance.status.id.clone(),
+                state,
+                crate::view::instance_word(lang, &instance.status),
+                t(lang, Key::ValuePublicationUnknown),
+                t(lang, Key::ValueUnknown),
+                t(lang, Key::TokenUnverified),
+            ]
         }
+    }
+}
+
+pub fn connect_endpoint(instance: &InstanceSnapshot) -> Option<String> {
+    match applied(instance) {
+        Applied::Running(_) => instance.status.snapshot.port.map(endpoint),
+        Applied::None => Some(instance.status.saved.endpoint()),
+        Applied::Unknown | Applied::Starting | Applied::Stopping => None,
     }
 }
 
@@ -1862,6 +1886,10 @@ mod tests {
         assert_eq!(
             &connect[0..2],
             ["http://127.0.0.1:9100/mcp", "http://127.0.0.1:8765/mcp"]
+        );
+        assert_eq!(
+            connect_endpoint(&shot.instances[0]).as_deref(),
+            Some("http://127.0.0.1:8765/mcp")
         );
         assert_eq!(
             connect[3],

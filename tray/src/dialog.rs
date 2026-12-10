@@ -116,6 +116,7 @@ pub const IDCANCEL: usize = 2;
 pub const EVENT_SAVE: isize = 5;
 pub const EVENT_SELECTION: isize = 6;
 pub const EVENT_ADMIN: isize = 7;
+pub const EVENT_CONNECT: isize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminAction {
@@ -293,6 +294,195 @@ pub fn admin_selection(generation: u64) -> Option<AdminSelection> {
         })
     })
     .flatten()
+}
+
+const CONNECT_PAGE: usize = 2;
+const CONNECT_ACTIONS: usize = 7;
+const CONNECT_TOKEN: usize = 8;
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct ConnectContext {
+    pub selection: AdminSelection,
+    epoch: u64,
+    pub approval: Option<String>,
+    pub running: crate::state::RunningGeneration,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum ConnectAction {
+    Endpoint,
+    Show,
+    Copy,
+}
+
+thread_local! {
+    static CONNECT_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static CONNECT_ASK: RefCell<Option<(ConnectContext, ConnectAction)>> = const { RefCell::new(None) };
+    static TOKEN_DISPLAY: RefCell<Option<ConnectContext>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn connect_context(generation: u64) -> Option<ConnectContext> {
+    if CLOSING.load(Ordering::SeqCst) {
+        return None;
+    }
+    let selection = admin_selection(generation)?;
+    with_gui(|gui| {
+        let listed = gui.selected_listed()?;
+        if gui.page != CONNECT_PAGE || !gui.saved_in_basis(&selection.instance_id) {
+            return None;
+        }
+        let shot = gui.snapshot.as_ref()?;
+        let approval = match gui.admin_view().map(|view| &view.state) {
+            Some(model::ApprovalView::Known(report))
+                if report.approval == crate::admin::Relation::ThisTarget
+                    && shot.controller == model::ControllerHealth::Live
+                    && !shot.admin.changing
+                    && !shot.admin.controller_ended
+                    && shot.edit.writable == Writable::Yes
+                    && gui.saving.is_none()
+                    && listed.status.deletion_block.is_none() =>
+            {
+                report.generation.clone()
+            }
+            _ => None,
+        };
+        Some(ConnectContext {
+            selection,
+            epoch: CONNECT_EPOCH.with(Cell::get),
+            approval,
+            running: listed.status.snapshot.generation.clone(),
+        })
+    })
+    .flatten()
+}
+
+pub(crate) fn take_connect(generation: u64) -> Option<(ConnectContext, ConnectAction)> {
+    CONNECT_ASK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|(ctx, _)| ctx.selection.generation == generation)
+        {
+            slot.take()
+        } else {
+            None
+        }
+    })
+}
+
+fn token_text(value: Option<&str>, hiding: bool) {
+    if let Some((lang, label, button)) = with_gui(|gui| {
+        (
+            gui.lang,
+            gui.pages[CONNECT_PAGE][CONNECT_TOKEN].label,
+            gui.pages[CONNECT_PAGE][CONNECT_ACTIONS].values[0],
+        )
+    }) {
+        let mut text = value.map_or_else(|| wide(&t(lang, Key::BearerToken)), wide);
+        let action = wide(&t(
+            lang,
+            if hiding {
+                Key::HideToken
+            } else {
+                Key::ShowToken
+            },
+        ));
+        // SAFETY: both are controls of this dialog and the buffers outlive the calls.
+        unsafe {
+            SetWindowTextW(label, text.as_ptr());
+            SetWindowTextW(button, action.as_ptr());
+        }
+        text.fill(0);
+        std::hint::black_box(text);
+    }
+}
+
+pub(crate) fn clear_connect() {
+    CONNECT_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+    CONNECT_ASK.with(|slot| {
+        slot.take();
+    });
+    if TOKEN_DISPLAY.with(|slot| slot.take().is_some()) {
+        token_text(None, false);
+    }
+}
+
+pub(crate) fn show_token(context: ConnectContext, token: &crate::connect::Secret) {
+    token_text(Some(token.as_str()), true);
+    TOKEN_DISPLAY.with(|slot| *slot.borrow_mut() = Some(context));
+}
+
+pub(crate) fn connect_notice(key: Key) {
+    if let Some(plan) = with_gui(|gui| {
+        gui.message = Some(t(gui.lang, key));
+        let mut plan = Plan::default();
+        gui.refresh_plan(&mut plan);
+        plan
+    }) {
+        run(plan);
+    }
+}
+
+pub(crate) fn connect_result_current(
+    current: Option<&ConnectContext>,
+    request: &ConnectContext,
+) -> bool {
+    current == Some(request)
+}
+
+#[cfg(test)]
+#[test]
+fn expired_connection_result_cannot_drive_display_or_copy() {
+    let context = |epoch, selection_epoch, approval: &str| ConnectContext {
+        selection: AdminSelection {
+            generation: 1,
+            instance_id: "A".into(),
+            saved_target: "saved".into(),
+            revision: 2,
+            epoch: selection_epoch,
+        },
+        epoch,
+        approval: Some(approval.into()),
+        running: crate::state::RunningGeneration::None,
+    };
+    let original = context(1, 1, "generation");
+    assert!(connect_result_current(Some(&original), &original));
+    assert!(!connect_result_current(None, &original));
+    assert!(!connect_result_current(
+        Some(&context(2, 1, "generation")),
+        &original
+    ));
+    assert!(!connect_result_current(
+        Some(&context(1, 2, "generation")),
+        &original
+    ));
+    assert!(!connect_result_current(
+        Some(&context(1, 1, "new approval")),
+        &original
+    ));
+}
+
+fn on_connect_button(dialog: HWND, action: ConnectAction) {
+    let generation = generation_of(dialog);
+    let Some(context) = connect_context(generation) else {
+        return;
+    };
+    if action == ConnectAction::Show && TOKEN_DISPLAY.with(|slot| slot.borrow().is_some()) {
+        clear_connect();
+        return;
+    }
+    if CONNECT_ASK.with(|slot| slot.borrow().is_some()) {
+        return;
+    }
+    if action == ConnectAction::Show && context.approval.is_some() {
+        // Also acts as Hide while the result is still in flight.
+        token_text(None, true);
+        TOKEN_DISPLAY.with(|slot| *slot.borrow_mut() = connect_context(generation));
+    }
+    CONNECT_ASK.with(|slot| *slot.borrow_mut() = Some((context, action)));
+    if !post(dialog, EVENT_CONNECT) {
+        clear_connect();
+    }
 }
 
 pub fn admin_grant_target_matches(generation: u64, ask: &AdminAsk) -> bool {
@@ -696,6 +886,7 @@ pub fn offer(generation: u64, snapshot: DialogSnapshot) -> Option<u64> {
 /// Nothing is offered any more (the dialog is closing or closed): a notice that comes late finds
 /// nothing to put on a window.
 pub fn withdraw() {
+    clear_connect();
     CLOSING.store(true, Ordering::SeqCst);
     OFFER.with(|offer| *offer.borrow_mut() = None);
 }
@@ -1078,6 +1269,15 @@ unsafe extern "system" fn dialog_proc(
                     on_admin_button(dialog, (id - ids::page(1, 1, 0)) as usize)
                 }
                 (id, BN_CLICKED) if id == ids::page(1, 1, 4) => on_admin_button(dialog, 3),
+                (id, BN_CLICKED) if id == ids::page(CONNECT_PAGE, CONNECT_ACTIONS, 0) => {
+                    on_connect_button(dialog, ConnectAction::Endpoint)
+                }
+                (id, BN_CLICKED) if id == ids::page(CONNECT_PAGE, CONNECT_ACTIONS, 1) => {
+                    on_connect_button(dialog, ConnectAction::Show)
+                }
+                (id, BN_CLICKED) if id == ids::page(CONNECT_PAGE, CONNECT_ACTIONS, 2) => {
+                    on_connect_button(dialog, ConnectAction::Copy)
+                }
                 (id, BN_CLICKED) if is_browse(id) => on_browse(dialog),
                 (_, EN_CHANGE | BN_CLICKED) if lparam != 0 => on_field_changed(lparam as HWND),
                 // Enter (`IDOK`: no button has that id) and anything else: nothing.
@@ -1125,6 +1325,7 @@ unsafe extern "system" fn dialog_proc(
             1
         }
         WM_DESTROY => {
+            clear_connect();
             // Never while its file picker is open (review round 1, P1): counted if it is.
             note_destroy();
             // Its controls go now (the list tells of every item it drops): nothing of it is acted
@@ -1572,6 +1773,59 @@ impl Gui {
                     ));
                     wanted.push((self.pages[at][2].label, self.admin_confirmation_text()));
                 }
+                if *tab == model::Tab::Connect {
+                    if let Some(listed) = listed.as_ref().filter(|_| !is_new) {
+                        let admin = model::admin_values(
+                            &snapshot.admin,
+                            &id,
+                            &listed.status.saved.vault_path,
+                            snapshot.revision,
+                            self.selection_epoch,
+                            self.lang,
+                        );
+                        shown[5] = admin[0].clone();
+                        shown[6] = model::generation_values(
+                            listed,
+                            &snapshot.admin,
+                            &id,
+                            &listed.status.saved.vault_path,
+                            snapshot.revision,
+                            self.selection_epoch,
+                            self.lang,
+                        )[1]
+                        .clone();
+                        shown[7] = t(
+                            self.lang,
+                            if snapshot.admin.controller_ended {
+                                Key::DialogControllerEnded
+                            } else if listed.status.deletion_block
+                                == Some(crate::state::DeletionBlock::Pending)
+                            {
+                                Key::TokenPendingDeletion
+                            } else if listed.status.deletion_block.is_some()
+                                || snapshot.edit.writable != Writable::Yes
+                            {
+                                Key::TokenUnavailable
+                            } else {
+                                match self.admin_view().map(|view| &view.state) {
+                                    Some(model::ApprovalView::Known(report)) => match report
+                                        .approval
+                                    {
+                                        crate::admin::Relation::ThisTarget => Key::TokenCanRequest,
+                                        crate::admin::Relation::None => Key::TokenNotApproved,
+                                        crate::admin::Relation::OtherTarget => {
+                                            Key::TokenOtherTarget
+                                        }
+                                        crate::admin::Relation::TargetUnverified => {
+                                            Key::TokenUnverified
+                                        }
+                                    },
+                                    _ => Key::TokenUnverified,
+                                }
+                            },
+                        );
+                    }
+                }
                 let mut values = shown.into_iter();
                 for row in self.pages[at].iter().filter(|row| row.holds_values) {
                     for (part, hwnd) in row.values.iter().enumerate() {
@@ -1704,6 +1958,22 @@ impl Gui {
             ),
             (self.close, self.saving.is_none() && !self.admin_busy()),
         ]);
+        if let Some(actions) = self
+            .pages
+            .get(CONNECT_PAGE)
+            .and_then(|rows| rows.get(CONNECT_ACTIONS))
+        {
+            let saved = self
+                .selected_listed()
+                .filter(|row| self.saved_in_basis(&row.status.id));
+            wanted.push((
+                actions.label,
+                saved.and_then(model::connect_endpoint).is_some(),
+            ));
+            let token_controls = saved.is_some() && self.saving.is_none() && !locked;
+            wanted.push((actions.values[0], token_controls));
+            wanted.push((actions.values[1], token_controls));
+        }
         if let Some(actions) = self.pages.get(1).and_then(|rows| rows.get(1)) {
             let selected_saved = self
                 .selected_listed()
@@ -1948,6 +2218,14 @@ fn run(plan: Plan) {
         unsafe { SendMessageW(dialog, WM_NEXTDLGCTL, control as WPARAM, 1) };
     }
     drop(ours);
+    let expired = TOKEN_DISPLAY.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|shown| {
+            connect_context(shown.selection.generation).as_ref() != Some(shown)
+        })
+    });
+    if expired {
+        clear_connect();
+    }
 }
 
 fn set_cell(list: HWND, row: usize, column: i32, text: &str) {
@@ -2900,6 +3178,7 @@ fn on_page_change() {
             // A direct tab-control notification is refused too; the enabled state is only a hint.
             unsafe { SendMessageW(tab, TCM_SETCURSEL, page, 0) };
         } else {
+            clear_connect();
             run(plan);
         }
     }
@@ -3476,6 +3755,26 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
             let id = |part| ids::page(page_at, row_at, part);
             let text = row.label.map(|key| t(lang, key)).unwrap_or_default();
             let made_row = match row.kind {
+                RowKind::Actions if page_at == CONNECT_PAGE => {
+                    let make = |part, key| {
+                        made(child(
+                            tab,
+                            button,
+                            &t(lang, key),
+                            WS_TABSTOP | BS_PUSHBUTTON,
+                            0,
+                            id(part),
+                        ))
+                    };
+                    PageRow {
+                        label: make(0, Key::CopyConnectEndpoint)?,
+                        values: [make(1, Key::ShowToken)?, make(2, Key::CopyConnectToken)?],
+                        holds_values: false,
+                        second_name: null,
+                        edit: None,
+                        button: null,
+                    }
+                }
                 RowKind::Actions => PageRow {
                     label: made(child(
                         tab,

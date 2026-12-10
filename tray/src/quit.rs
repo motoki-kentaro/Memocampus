@@ -38,6 +38,12 @@ pub enum Op {
     Save(SaveRequest),
     Admin(AdminRequest, u64),
     Delete(DeleteRequest),
+    ReadToken(
+        AdminRequest,
+        u64,
+        crate::manager::DeletionGate,
+        Sender<crate::connect::TokenOutcome>,
+    ),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +83,9 @@ pub fn serve(
                 Op::Save(request) => controller.save(request),
                 Op::Admin(request, revision) => controller.admin_checked(request, revision),
                 Op::Delete(request) => controller.delete_instance(request),
+                Op::ReadToken(request, revision, gate, reply) => {
+                    let _ = reply.send(controller.read_token(&request, revision, &gate));
+                }
             }
             publish(controller.state());
         }

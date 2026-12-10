@@ -646,6 +646,44 @@ fn grant_records_a_new_generation_each_time_and_keeps_the_credential_only_for_th
 }
 
 #[test]
+fn token_export_observes_approval_instance_and_format_without_writing() {
+    let tmp = TempDir::new();
+    init_policy(&tmp);
+    let (x, y) = (vault(&tmp, "x.sqlite3"), vault(&tmp, "y.sqlite3"));
+    let env = env(&tmp);
+    let export = |id, target: &Path| send(&env, &request("read_token", id, Some(target)));
+    assert_eq!(export(A, &x)["error"], "not_approved");
+    assert!(!app(&tmp).join(mcp_publication::LOCK_NAME).exists());
+    let granted = send(&env, &request("grant", A, Some(&x)));
+    assert_eq!(granted["outcome"], "ok");
+    let before = ledger(&tmp);
+    let file = token_file(&tmp, A);
+    assert_eq!(export(A, &x)["error"], "not_issued");
+    assert!(!file.exists());
+    let material = "b".repeat(64);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, &material).unwrap();
+    let reply = export(A, &x);
+    assert!(reply["token"]["bearerToken"].as_str() == Some(material.as_str()));
+    assert_eq!(
+        reply["token"]["generation"],
+        granted["approval"]["generation"]
+    );
+    assert_eq!(export(A, &y)["error"], "target_mismatch");
+    assert_eq!(export(B, &x)["error"], "not_approved");
+    assert!(send(&env, &request("status", A, Some(&x)))
+        .get("token")
+        .is_none());
+    assert!(fs::read_to_string(&file).unwrap() == material);
+    assert_eq!(ledger(&tmp), before);
+    fs::write(&file, b"invalid").unwrap();
+    assert_eq!(export(A, &x)["error"], "token_file_invalid");
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert_eq!(export(A, &x)["error"], "token_io_failed");
+}
+
+#[test]
 fn grant_refusals_change_nothing_and_say_why() {
     let tmp = TempDir::new();
     let x = vault(&tmp, "x.sqlite3");

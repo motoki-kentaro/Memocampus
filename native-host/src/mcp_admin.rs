@@ -73,8 +73,8 @@
 //!
 //! # What a response never holds
 //!
-//! No vault token (the file identity), no HTTP token, no key, no Recovery Spell, no vault content,
-//! no path. The generation of an approval is administrative metadata, not a credential.
+//! No vault token (the file identity), key, Recovery Spell, vault content or path. Only the
+//! dedicated read_token operation can return an HTTP credential on its response pipe.
 
 use crate::manage::mcp_approve::{self, ApproveError, RevokeError};
 use crate::vault::Environment;
@@ -143,6 +143,7 @@ enum Op {
     Grant,
     Revoke,
     Forget,
+    ReadToken,
 }
 
 impl Op {
@@ -152,6 +153,7 @@ impl Op {
             "grant" => Some(Self::Grant),
             "revoke" => Some(Self::Revoke),
             "forget" => Some(Self::Forget),
+            "read_token" => Some(Self::ReadToken),
             _ => None,
         }
     }
@@ -162,11 +164,12 @@ impl Op {
             Self::Grant => "grant",
             Self::Revoke => "revoke",
             Self::Forget => "forget",
+            Self::ReadToken => "read_token",
         }
     }
 
     fn names_a_vault(self) -> bool {
-        matches!(self, Self::Status | Self::Grant)
+        matches!(self, Self::Status | Self::Grant | Self::ReadToken)
     }
 }
 
@@ -434,8 +437,30 @@ struct Granted {
     mode: VaultMode,
 }
 
-/// One response. Holds nothing but codes, ids, a generation and a mode.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TokenReply {
+    generation: String,
+    bearer_token: String,
+}
+
+impl std::fmt::Debug for TokenReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TokenReply(..)")
+    }
+}
+
+impl Drop for TokenReply {
+    fn drop(&mut self) {
+        // SAFETY: filling with ASCII NUL leaves the String valid UTF-8.
+        let bytes = unsafe { self.bearer_token.as_bytes_mut() };
+        bytes.fill(0);
+        std::hint::black_box(bytes);
+    }
+}
+
+/// One response. Credentials occur only in a successful read_token response.
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Response {
     version: u64,
@@ -451,6 +476,8 @@ pub struct Response {
     approval: Option<Granted>,
     #[serde(skip_serializing_if = "Option::is_none")]
     effects: Option<Effects>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<TokenReply>,
 }
 
 impl Response {
@@ -465,6 +492,7 @@ impl Response {
             status: None,
             approval: None,
             effects: None,
+            token: None,
         }
     }
 
@@ -745,8 +773,67 @@ fn withdrawal(result: Result<bool, RevokeError>, forget: bool) -> Response {
 }
 
 /// Does what `request` asks, in `env`.
+fn read_token(app: &Path, instance: &InstanceId, target: &Path) -> Response {
+    use mcp_publication::{GateError, ReadHold};
+    let read = || -> Result<TokenReply, &'static str> {
+        let gate_error = |error| match error {
+            GateError::NotApproved => "not_approved",
+            _ => "approval_unverified",
+        };
+        let hold = ReadHold::existing(app).map_err(gate_error)?;
+        let approval = hold
+            .approval(instance)
+            .map_err(gate_error)?
+            .ok_or("not_approved")?;
+        let (_, seen) = look_at(target);
+        match seen.map_or(Relation::TargetUnverified, |seen| relation(&approval, seen)) {
+            Relation::ThisTarget => {}
+            Relation::OtherTarget => return Err("target_mismatch"),
+            _ => return Err("approval_unverified"),
+        }
+        let mut file = std::fs::File::open(instance.token_path(app))
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    "not_issued"
+                } else {
+                    "token_io_failed"
+                }
+            })?
+            .take(mcp_publication::HTTP_TOKEN_FILE_LIMIT);
+        let mut bytes = Vec::new();
+        let token = match file.read_to_end(&mut bytes) {
+            Ok(_) => mcp_publication::http_token_text(&bytes)
+                .map(str::to_owned)
+                .ok_or("token_file_invalid"),
+            Err(_) => Err("token_io_failed"),
+        };
+        bytes.fill(0);
+        std::hint::black_box(bytes);
+        Ok(TokenReply {
+            generation: approval.generation,
+            bearer_token: token?,
+        })
+    };
+    match read() {
+        Ok(token) => Response {
+            token: Some(token),
+            ..Response::new(Echo::default(), Outcome::Ok)
+        },
+        Err(error) => Response {
+            error: Some(error),
+            ..Response::new(Echo::default(), Outcome::Rejected)
+        },
+    }
+}
+
 fn perform(env: &Environment, request: &Request) -> Response {
     let Some(app) = env.app_dir.as_deref() else {
+        if request.op == Op::ReadToken {
+            return Response {
+                error: Some("token_unavailable"),
+                ..Response::new(Echo::default(), Outcome::Rejected)
+            };
+        }
         return Response {
             error: Some(crate::vault::VaultError::AppDirUnavailable.code()),
             effects: Some(Effects {
@@ -763,6 +850,7 @@ fn perform(env: &Environment, request: &Request) -> Response {
         Op::Grant => grant(env, &request.instance, target()),
         Op::Revoke => withdrawal(mcp_approve::revoke(app, &request.instance), false),
         Op::Forget => withdrawal(mcp_approve::forget_instance(app, &request.instance), true),
+        Op::ReadToken => read_token(app, &request.instance, target()),
     }
 }
 
@@ -770,13 +858,14 @@ fn perform(env: &Environment, request: &Request) -> Response {
 pub fn run() -> i32 {
     let env = environment();
     let response = respond(&env, &mut io::stdin().lock());
-    let bytes = response.to_bytes();
+    let mut bytes = response.to_bytes();
     let mut stdout = io::stdout().lock();
-    if stdout
-        .write_all(&bytes)
-        .and_then(|()| stdout.flush())
-        .is_err()
-    {
+    let written = stdout.write_all(&bytes).and_then(|()| stdout.flush());
+    if response.token.is_some() {
+        bytes.fill(0);
+        std::hint::black_box(bytes);
+    }
+    if written.is_err() {
         return EXIT_OUTPUT_FAILED;
     }
     response.exit_code()

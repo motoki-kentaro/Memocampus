@@ -141,6 +141,10 @@ impl AdminRequest {
     /// The request's bytes on the host's stdin, after the same checks the host makes (so a request
     /// the host would refuse is not sent at all).
     pub fn encode(&self) -> Result<Vec<u8>, RequestError> {
+        self.encode_as(self.op.wire())
+    }
+
+    pub(crate) fn encode_as(&self, op: &'static str) -> Result<Vec<u8>, RequestError> {
         if !is_instance_id(&self.instance_id) {
             return Err(RequestError::InstanceId);
         }
@@ -160,7 +164,7 @@ impl AdminRequest {
         let bytes = serde_json::to_vec(&WireRequest {
             version: PROTOCOL_VERSION,
             request_id: self.id.to_string(),
-            op: self.op.wire(),
+            op,
             instance_id: &self.instance_id,
             vault_path: self.vault_path.as_deref(),
         })
@@ -357,7 +361,7 @@ pub struct AdminReport {
 }
 
 /// What the transport saw of one run of the host (`adminproc`). `classify` makes the outcome.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Exchange {
     NotStarted(NotStarted),
     /// The host ran, its stdout ended and it exited, all before the deadline.
@@ -370,6 +374,22 @@ pub enum Exchange {
     /// More than `MAX_RESPONSE_BYTES` on stdout.
     Overflow,
     Io,
+}
+
+impl std::fmt::Debug for Exchange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Finished { exit_code, .. } => f
+                .debug_struct("Finished")
+                .field("exit_code", exit_code)
+                .finish_non_exhaustive(),
+            Self::NotStarted(reason) => f.debug_tuple("NotStarted").field(reason).finish(),
+            Self::TimedOut => f.write_str("TimedOut"),
+            Self::Cancelled => f.write_str("Cancelled"),
+            Self::Overflow => f.write_str("Overflow"),
+            Self::Io => f.write_str("Io"),
+        }
+    }
 }
 
 // --- Validation ----------------------------------------------------------------------------------
@@ -718,6 +738,10 @@ impl CancelToken {
 /// Runs one request: at most one run of the host, never a retry.
 pub trait AdminRunner: Send {
     fn run(&mut self, request: &AdminRequest) -> AdminOutcome;
+
+    fn read_token(&mut self, _request: &AdminRequest) -> crate::connect::TokenOutcome {
+        crate::connect::TokenOutcome::Unavailable
+    }
 }
 
 // --- Correlation for the UI ------------------------------------------------------------------------

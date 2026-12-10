@@ -56,6 +56,21 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const INSTANCES_DIR: [&str; 2] = ["mcp", "instances"];
 /// The HTTP bearer token of one instance, in its directory.
 pub const TOKEN_FILE: &str = "http-token";
+pub const HTTP_TOKEN_CHARS: usize = 64;
+pub const HTTP_TOKEN_FILE_LIMIT: u64 = 128;
+
+/// The HTTP credential file admits one optional LF or CRLF after the lowercase hex.
+pub fn http_token_text(bytes: &[u8]) -> Option<&str> {
+    let bytes = bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(bytes);
+    (bytes.len() == HTTP_TOKEN_CHARS
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)))
+    .then(|| std::str::from_utf8(bytes).expect("ASCII token"))
+}
 /// What a token file is called while it is being written (`http-token.<random>.tmp`), before it is
 /// put in place; a writer of the approvals removes these with the token.
 pub const TOKEN_TEMP_PREFIX: &str = "http-token.";
@@ -346,6 +361,45 @@ pub struct ReadHold {
 }
 
 impl ReadHold {
+    /// Read-only acquisition for exporting credentials. A valid writer creates this lock
+    /// before publishing an approval. An orphaned ledger cannot authorize export.
+    pub fn existing(app_dir: &Path) -> Result<Self, GateError> {
+        if !app_dir.is_absolute() {
+            return Err(GateError::Unavailable);
+        }
+        let path = app_dir.join(LOCK_NAME);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(GateError::Invalid),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return if load(app_dir)
+                    .map_err(gate_error)?
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    Err(GateError::NotApproved)
+                } else {
+                    Err(GateError::Unavailable)
+                };
+            }
+            Err(_) => return Err(GateError::Unavailable),
+        }
+        let file = File::open(path).map_err(|_| GateError::Unavailable)?;
+        lock_until(&file, true).map_err(gate_error)?;
+        Ok(Self {
+            _file: file,
+            app_dir: app_dir.to_path_buf(),
+        })
+    }
+
+    pub fn approval(&self, instance: &InstanceId) -> Result<Option<Approval>, GateError> {
+        Ok(load(&self.app_dir)
+            .map_err(gate_error)?
+            .unwrap_or_default()
+            .into_iter()
+            .find(|approval| approval.instance_id == instance.as_str()))
+    }
+
     /// Takes the lock shared. In an application directory that does not exist nothing is approved
     /// and nothing is created; otherwise only the lock file is created if it is missing.
     pub fn acquire(app_dir: &Path) -> Result<Self, GateError> {

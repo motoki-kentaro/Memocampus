@@ -1528,6 +1528,36 @@ fn deletion_fixture(dir: &Path, saved: &Settings) -> Rig {
     rig
 }
 
+#[test]
+fn token_read_is_refused_for_a_persistently_blocked_instance() {
+    use crate::connect::TokenOutcome;
+
+    let dir = deletions::tests::Dir::new();
+    let rig = deletion_fixture(&dir.0, &two());
+    let mut controller = crate::controller::tests::controller_at(&dir.0);
+    let revision = controller.state().revision;
+    let gate = rig.manager.deletion_gate();
+    let request_for = |id: &str| AdminRequest {
+        id: 1,
+        origin: 1,
+        op: AdminOp::Status,
+        instance_id: id.into(),
+        vault_path: Some(status_of(&rig.manager, id).saved.vault_path),
+    };
+    assert!(matches!(
+        controller.read_token(&request_for(A), revision, &gate),
+        TokenOutcome::Unavailable
+    ));
+    assert_eq!(gate.record(&dir.0, A), RecordOutcome::Recorded);
+    assert!(matches!(
+        controller.read_token(&request_for(A), revision, &gate),
+        TokenOutcome::DeletionBlocked
+    ));
+    assert!(matches!(
+        controller.read_token(&request_for(B), revision, &gate),
+        TokenOutcome::Unavailable
+    ));
+}
 fn intents(dir: &Path) -> Pending {
     deletions::read(dir).unwrap().unwrap_or_default()
 }

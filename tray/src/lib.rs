@@ -19,6 +19,7 @@
 pub mod admin;
 pub mod autostart;
 pub mod classify;
+pub mod connect;
 pub mod controller;
 pub mod deletions;
 pub mod dialog_layout;

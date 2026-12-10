@@ -86,6 +86,8 @@ pub enum Fault {
     /// The page key the self-test posts is taken as pressed with Ctrl (a posted key carries no
     /// keyboard state; review round 2, R2-05).
     PageKeyCtrlHeld,
+    /// The isolated Connect clipboard sink refuses a write.
+    ConnectCopyFailed,
     /// The Access confirmation's note cannot be measured (as without a DC; R2-01).
     ConfirmNoteUnmeasured,
 }
@@ -93,7 +95,7 @@ pub enum Fault {
 /// How many wake-ups `QuitDoneWakeLost` loses: the report's own and the first nudges.
 pub const QUIT_WAKES_LOST: u32 = 5;
 
-const COUNT: usize = 34;
+const COUNT: usize = 35;
 /// `arm` with this many: the fault stays until `clear`.
 pub const ALWAYS: u32 = u32::MAX;
 

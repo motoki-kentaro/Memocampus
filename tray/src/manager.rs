@@ -246,6 +246,19 @@ pub struct DeletionGate {
 }
 
 impl DeletionGate {
+    pub(crate) fn token_allowed(&self, id: &str) -> bool {
+        self.token_block(id).is_none()
+    }
+
+    pub(crate) fn token_block(&self, id: &str) -> Option<DeletionBlock> {
+        let board = lock(&self.board);
+        if board.quitting {
+            Some(DeletionBlock::Unavailable)
+        } else {
+            board.deletion_block(id)
+        }
+    }
+
     pub(crate) fn record(&self, app_dir: &Path, id: &str) -> RecordOutcome {
         if app_dir != self.app_dir {
             return RecordOutcome::Unavailable;

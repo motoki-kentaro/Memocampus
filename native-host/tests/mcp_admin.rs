@@ -132,6 +132,22 @@ fn the_administration_mode_answers_one_request_and_exits_with_its_outcome() {
     assert_eq!(code, 0);
     assert_eq!(status["status"]["approval"], "this_target");
     assert_eq!(status["status"]["generation"], generation);
+    let credential = InstanceId::parse(A).unwrap().token_path(&tmp.app());
+    let (code, missing) = admin(&tmp, &request("read_token", Some(&x)));
+    assert_eq!(code, 11);
+    assert_eq!(missing["error"], "not_issued");
+    assert!(!credential.exists());
+    let material = "b".repeat(64);
+    std::fs::create_dir_all(credential.parent().unwrap()).unwrap();
+    std::fs::write(&credential, &material).unwrap();
+    let (code, exported) = admin(&tmp, &request("read_token", Some(&x)));
+    assert_eq!(code, 0);
+    assert_eq!(exported["instanceId"], A);
+    assert_eq!(exported["token"]["generation"], generation);
+    assert!(exported["token"]["bearerToken"].as_str() == Some(material.as_str()));
+    let (_, status) = admin(&tmp, &request("status", Some(&x)));
+    assert!(!status.to_string().contains(&material));
+    assert!(std::fs::read_to_string(&credential).unwrap() == material);
     // Each outcome has its exit code.
     let (code, reply) = admin(&tmp, &json!({ "version": 2 }));
     assert_eq!((code, reply["outcome"].as_str()), (10, Some("invalid")));

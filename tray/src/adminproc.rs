@@ -147,6 +147,14 @@ impl AdminRunner for ProcessAdmin {
         let exchange = exchange(self, &bytes, deadline);
         classify(request, exchange)
     }
+
+    fn read_token(&mut self, request: &AdminRequest) -> crate::connect::TokenOutcome {
+        let deadline = Instant::now() + self.timeout;
+        let Ok(bytes) = request.encode_as("read_token") else {
+            return crate::connect::TokenOutcome::Expired;
+        };
+        crate::connect::classify(request, exchange(self, &bytes, deadline))
+    }
 }
 
 /// The child, until it is reaped. Field order is drop order: the thread and process handles, then
@@ -178,9 +186,20 @@ impl Child {
 
 /// What the reader saw.
 enum Output {
-    Done(Vec<u8>),
+    Done(OutputBytes),
     Overflow,
     Failed,
+}
+
+/// Covers the reader's buffer even when a timeout drops a reply without classifying it.
+#[derive(Default)]
+struct OutputBytes(Vec<u8>);
+
+impl Drop for OutputBytes {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
+    }
 }
 
 /// The tray's ends of the child's stdin and stdout, and the child.
@@ -401,7 +420,7 @@ fn exchange(admin: &mut ProcessAdmin, request: &[u8], deadline: Instant) -> Exch
         return Exchange::NotStarted(reason);
     }
     // Sent. From here on the result is never `NotStarted`.
-    let mut output: Option<Vec<u8>> = None;
+    let mut output: Option<OutputBytes> = None;
     let mut exit_code: Option<i32> = None;
     let mut arrived: Option<Output> = None;
     let seen = loop {
@@ -425,7 +444,7 @@ fn exchange(admin: &mut ProcessAdmin, request: &[u8], deadline: Instant) -> Exch
         }
         if let (Some(_), Some(code)) = (&output, exit_code) {
             break Exchange::Finished {
-                stdout: output.take().unwrap_or_default(),
+                stdout: std::mem::take(&mut output.take().unwrap_or_default().0),
                 exit_code: code,
             };
         }
@@ -455,12 +474,12 @@ fn exchange(admin: &mut ProcessAdmin, request: &[u8], deadline: Instant) -> Exch
 
 /// Reads `stdout` to its end, at most one byte beyond `MAX_RESPONSE_BYTES`.
 fn read_bounded(stdout: File) -> Output {
-    let mut bytes = Vec::new();
+    let mut bytes = OutputBytes::default();
     match stdout
         .take(MAX_RESPONSE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
+        .read_to_end(&mut bytes.0)
     {
-        Ok(_) if bytes.len() > MAX_RESPONSE_BYTES => Output::Overflow,
+        Ok(_) if bytes.0.len() > MAX_RESPONSE_BYTES => Output::Overflow,
         Ok(_) => Output::Done(bytes),
         Err(_) => Output::Failed,
     }

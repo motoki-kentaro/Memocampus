@@ -393,6 +393,24 @@ catalog! {
     AdminSaveTargetFirst { ja: "DraftのTargetが保存済みTargetと異なります。先に設定を保存してください。", en: "The draft target differs from the saved target. Save settings first." }
     FieldLastRefusal { ja: "直近の起動時の拒否", en: "Refusal at the last start" }
     FieldEndpoint { ja: "HTTPエンドポイント", en: "HTTP endpoint" }
+    CopyConnectEndpoint { ja: "接続先をコピー", en: "Copy endpoint" }
+    BearerToken { ja: "Bearer Token（非表示）", en: "Bearer token (hidden)" }
+    ShowToken { ja: "Tokenを表示", en: "Show token" }
+    HideToken { ja: "Tokenを隠す", en: "Hide token" }
+    CopyConnectToken { ja: "Tokenをコピー", en: "Copy token" }
+    ConnectCopied { ja: "コピーしました。", en: "Copied to the clipboard." }
+    TokenClipboardNote { ja: "コピーしたTokenはクリップボードの履歴や同期に残る場合があります。", en: "A copied token may remain in clipboard history or sync." }
+    TokenNotIssued { ja: "Tokenはまだ発行されていません。", en: "A token has not been issued yet." }
+    TokenNotApproved { ja: "公開承認がありません。", en: "Publication has not been approved." }
+    TokenOtherTarget { ja: "別のVaultが承認されています。", en: "A different vault is approved." }
+    TokenUnverified { ja: "公開承認を確認できません。", en: "Publication approval is unverified." }
+    TokenPendingDeletion { ja: "削除保留中はTokenを取得できません。", en: "Token retrieval is unavailable while deletion is pending." }
+    TokenUnavailable { ja: "現在Tokenを取得できません。", en: "Token retrieval is unavailable." }
+    TokenInvalid { ja: "Tokenファイルまたは応答の形式が不正です。", en: "The token file or reply is invalid." }
+    TokenIo { ja: "Tokenファイルを読み取れませんでした。", en: "The token file could not be read." }
+    TokenExpired { ja: "Token取得要求は失効しました。", en: "The token request expired." }
+    TokenAvailability { ja: "認証情報", en: "Credentials" }
+    TokenCanRequest { ja: "既存Tokenを表示・コピーできます。", en: "You can request the existing token." }
     FieldConnectState { ja: "接続情報の適用状態", en: "Connection details applied" }
     NoteAllowHostsMeaning {
         ja: "許可Hostは、HTTPリクエストのHostヘッダーとして受け付けるホスト名とポートです。接続元IPアドレスの許可リストではありません。1行に1つ「名前:ポート」で入力します。",

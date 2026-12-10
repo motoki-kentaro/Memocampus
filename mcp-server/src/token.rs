@@ -35,13 +35,16 @@
 //! The token never appears in a log, on stdout or stderr, or in a URL; it is accepted only in an
 //! `Authorization: Bearer` header and compared in constant time.
 
-use memocampus_native_host::mcp_publication::{ReadHold, TOKEN_TEMP_PREFIX, TOKEN_TEMP_SUFFIX};
+use memocampus_native_host::mcp_publication::{
+    http_token_text, ReadHold, HTTP_TOKEN_CHARS, HTTP_TOKEN_FILE_LIMIT, TOKEN_TEMP_PREFIX,
+    TOKEN_TEMP_SUFFIX,
+};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const TOKEN_BYTES: usize = 32;
-pub const TOKEN_CHARS: usize = TOKEN_BYTES * 2;
+const TOKEN_BYTES: usize = HTTP_TOKEN_CHARS / 2;
+pub const TOKEN_CHARS: usize = HTTP_TOKEN_CHARS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenError {
@@ -75,37 +78,25 @@ impl std::fmt::Debug for Token {
     }
 }
 
-/// A token file is 64 characters and at most a line break; anything much larger is not one.
-const MAX_FILE_BYTES: u64 = 128;
-
 fn read_file(file: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
     fs::File::open(file)?
-        .take(MAX_FILE_BYTES)
+        .take(HTTP_TOKEN_FILE_LIMIT)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn is_token(text: &[u8]) -> bool {
-    text.len() == TOKEN_CHARS
-        && text
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    http_token_text(text).is_some_and(|token| token.len() == text.len())
 }
 
 impl Token {
     fn parse(text: &[u8]) -> Result<Self, TokenError> {
-        // A trailing line break (an editor, `Set-Content`) is tolerated; nothing else is.
-        let text = text
-            .strip_suffix(b"\r\n")
-            .or_else(|| text.strip_suffix(b"\n"))
-            .unwrap_or(text);
-        if !is_token(text) {
-            return Err(TokenError::Invalid);
-        }
+        let text = http_token_text(text).ok_or(TokenError::Invalid)?;
         let mut token = [0u8; TOKEN_CHARS];
-        token.copy_from_slice(text);
+        token.copy_from_slice(text.as_bytes());
         Ok(Self {
             value: token,
             file: None,

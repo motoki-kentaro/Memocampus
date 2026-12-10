@@ -155,6 +155,12 @@ fn main() {
                 "approval": if approved() { "removed" } else { "none" }, "instanceDir": "removed",
             });
         }
+        "read_token" if approved() => {
+            std::thread::sleep(Duration::from_millis(350));
+            answer["token"] = serde_json::json!({
+                "generation": GEN, "bearerToken": "a".repeat(64)
+            });
+        }
         _ => {
             answer = serde_json::json!({
                 "version": 1, "requestId": id, "op": null, "instanceId": null,

@@ -1184,6 +1184,11 @@ fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
         "admin_gui_confirmation_precedes_grant",
         "admin_gui_confirmation_note_does_not_overlap",
         "admin_gui_grant_and_status",
+        "connect_token_is_hidden_until_explicitly_requested",
+        "connect_token_can_be_copied_without_display",
+        "connect_copy_failure_is_reported",
+        "connect_tab_departure_expires_a_pending_display",
+        "connect_late_result_does_not_return_on_reopening_the_tab",
         "admin_gui_explicit_regrant",
         "admin_gui_revoke_without_stopping",
     ] {
@@ -1193,6 +1198,11 @@ fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
         );
     }
     assert!(!log.contains("FAIL"), "{log}");
+    let fixture = "a".repeat(64);
+    let requests = fs::read_to_string(run._dir.0.join("admin.jsonl")).unwrap();
+    assert!(!log.contains(&fixture));
+    assert!(!requests.contains(&fixture));
+    assert_eq!(requests.matches("\"op\":\"read_token\"").count(), 3);
     assert_eq!(fs::read(settings::path(&app)).unwrap(), original);
     assert!(!app.join(format!("stub-approved-{A}")).exists());
     assert!(!app.join(format!("stub-approved-{B}")).exists());

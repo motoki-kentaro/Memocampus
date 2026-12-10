@@ -281,6 +281,39 @@ impl Controller {
         }
     }
 
+    pub(crate) fn read_token(
+        &mut self,
+        request: &AdminRequest,
+        revision: u64,
+        gate: &crate::manager::DeletionGate,
+    ) -> crate::connect::TokenOutcome {
+        use crate::connect::TokenOutcome;
+        if let Some(block) = gate.token_block(&request.instance_id) {
+            return match block {
+                crate::state::DeletionBlock::Pending => TokenOutcome::DeletionBlocked,
+                crate::state::DeletionBlock::Unavailable => TokenOutcome::Unavailable,
+            };
+        }
+        if self.revision != revision
+            || self.invalid.is_some()
+            || !self.settings.as_ref().is_some_and(|saved| {
+                saved
+                    .instance(&request.instance_id)
+                    .is_some_and(|instance| {
+                        request.vault_path.as_deref() == Some(&instance.vault_path)
+                    })
+                    && matches!(settings::read(&self.app_dir), Ok(Disk::Present(now)) if &now == saved)
+            })
+        {
+            return TokenOutcome::Expired;
+        }
+        self.admin_runner
+            .as_mut()
+            .map_or(TokenOutcome::Unavailable, |runner| {
+                runner.read_token(request)
+            })
+    }
+
     /// Each accepted deletion occupies exactly one item in the operations queue. No report or
     /// UI callback can resume part of it. Quit can cancel it between stages and in the host runner.
     pub(crate) fn delete_instance(&mut self, mut request: DeleteRequest) {

@@ -1102,6 +1102,62 @@ pub(super) fn run_admin(
                 10,
             ),
     );
+    let connect_button = |part| {
+        post(
+            dialog::current(),
+            WM_COMMAND,
+            ids::page(2, 7, part) as usize,
+            0,
+        )
+    };
+    let token_field = || text_of(dialog::control(ids::page(2, 8, 0)));
+    let hidden = || token_field() == t(lang, Key::BearerToken);
+    let retrieved = || token_field() == "a".repeat(64);
+    let copied = || text_of(dialog::control(ids::NOTICE)) == t(lang, Key::ConnectCopied);
+    ok &= step(
+        "connect_token_is_hidden_until_explicitly_requested",
+        post(tab, WM_KEYDOWN, VK_RIGHT, 0)
+            && wait_until(&|| page_of(tab) == 2 && hidden(), 5)
+            && connect_button(1)
+            && wait_until(&retrieved, 8)
+            && connect_button(1)
+            && wait_until(&hidden, 5),
+    );
+    ok &= step(
+        "connect_token_can_be_copied_without_display",
+        connect_button(2) && wait_until(&copied, 8) && hidden(),
+    );
+    fault::arm(Fault::ConnectCopyFailed, 1);
+    ok &= step(
+        "connect_copy_failure_is_reported",
+        connect_button(0)
+            && wait_until(
+                &|| text_of(dialog::control(ids::NOTICE)) == t(lang, Key::OpCopyFailed),
+                5,
+            ),
+    );
+    let reads = || {
+        admin_record_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map_or(0, |text| text.matches("\"op\":\"read_token\"").count())
+    };
+    let previous = reads();
+    ok &= step(
+        "connect_tab_departure_expires_a_pending_display",
+        connect_button(1)
+            && wait_until(&|| reads() > previous, 5)
+            && post(tab, WM_KEYDOWN, VK_LEFT, 0)
+            && wait_until(&|| page_of(tab) == 1 && hidden(), 5),
+    );
+    std::thread::sleep(Duration::from_millis(600));
+    ok &= step(
+        "connect_late_result_does_not_return_on_reopening_the_tab",
+        post(tab, WM_KEYDOWN, VK_RIGHT, 0)
+            && wait_until(&|| page_of(tab) == 2 && hidden(), 5)
+            && post(tab, WM_KEYDOWN, VK_LEFT, 0)
+            && wait_until(&|| page_of(tab) == 1, 5),
+    );
     ok &= step(
         "admin_gui_explicit_regrant",
         cmd(1)

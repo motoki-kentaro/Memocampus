@@ -704,6 +704,7 @@ struct Ui {
     admin_tracker: AdminTracker,
     admin_selection: Option<AdminSelection>,
     admin_flight: Option<AdminSelection>,
+    token_flight: Option<TokenFlight>,
     admin_state: ApprovalView,
     admin_recheck: bool,
     admin_last: HashMap<String, AdminSlot>,
@@ -737,6 +738,12 @@ struct Ui {
 
 /// A save of the settings dialog handed to the operations thread (Slice 2C-4): the dialog's
 /// generation, the request's id, and whether the dialog closes once it took (OK).
+struct TokenFlight {
+    context: dialog::ConnectContext,
+    action: dialog::ConnectAction,
+    result: Receiver<crate::connect::TokenOutcome>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InFlight {
     generation: u64,
@@ -1043,6 +1050,7 @@ impl Ui {
             Msg::Controller(state, done) => {
                 self.ops_done = self.ops_done.max(done);
                 self.on_controller(state);
+                self.settle_connect();
                 // An operation that held back the settings dialog may have finished.
                 self.try_open_dialog();
             }
@@ -1449,6 +1457,10 @@ impl Ui {
             Err(TryRecvError::Empty) => return,
         };
         self.controller_ended = Some(ended);
+        if self.token_flight.take().is_some() {
+            dialog::connect_notice(Key::DialogControllerEnded);
+        }
+        dialog::clear_connect();
         // Its one report is read (review round 2, R2-03): the receiver says no more than that it
         // was disconnected, so it is let go. The quit is handed `controller_ended` as it is; were
         // the receiver kept, a reading after the quit took that would log an end "lost".
@@ -1643,6 +1655,7 @@ impl Ui {
             }
             EVENT_SAVE => self.take_dialog_save(generation),
             EVENT_ADMIN => self.take_dialog_admin(generation),
+            dialog::EVENT_CONNECT => self.take_connect(generation),
             EVENT_SELECTION => self.on_admin_selection(generation),
             EVENT_CLOSE
                 if self
@@ -1718,6 +1731,7 @@ impl Ui {
                 .is_ok()
             });
         if sent {
+            dialog::clear_connect();
             self.ops_sent += 1;
             self.saving = Some(InFlight {
                 generation,
@@ -1760,6 +1774,195 @@ impl Ui {
                 .as_ref()
                 .and_then(|settings| settings.instance(&selection.instance_id))
                 .is_some_and(|saved| saved.vault_path == selection.saved_target)
+    }
+
+    fn take_connect(&mut self, generation: u64) {
+        use dialog::ConnectAction;
+        let Some((context, action)) = dialog::take_connect(generation) else {
+            return;
+        };
+        let selection = &context.selection;
+        self.take_controller_end();
+        if self.quit_asked()
+            || self.dialog.phase() != (DialogPhase::Open { generation })
+            || dialog::connect_context(generation).as_ref() != Some(&context)
+        {
+            dialog::clear_connect();
+            return;
+        }
+        if action == ConnectAction::Endpoint {
+            let endpoint = self
+                .dialog_snapshot(self.manager.statuses(), generation)
+                .instances
+                .into_iter()
+                .find(|s| s.status.id == selection.instance_id)
+                .and_then(|s| crate::dialog_model::connect_endpoint(&s));
+            if let Some(endpoint) = endpoint {
+                self.copy_connect(&endpoint);
+            } else {
+                dialog::connect_notice(Key::ValueUnknown);
+            }
+            return;
+        }
+        let gate = self.manager.deletion_gate();
+        let denied = if self.controller_ended.is_some() {
+            Some(Key::DialogControllerEnded)
+        } else if self.manager.deletions_unavailable() {
+            Some(Key::TokenUnavailable)
+        } else if !gate.token_allowed(&selection.instance_id) {
+            Some(Key::TokenPendingDeletion)
+        } else if self.token_flight.is_some()
+            || !self.admin_target_valid(selection)
+            || self.ops_sent != self.ops_done
+            || self.admin_tracker.pending().is_some()
+            || self.delete_flight.is_some()
+        {
+            Some(Key::TokenUnavailable)
+        } else if context.approval.is_none() {
+            Some(match &self.admin_state {
+                ApprovalView::Known(report) if report.approval == crate::admin::Relation::None => {
+                    Key::TokenNotApproved
+                }
+                ApprovalView::Known(report)
+                    if report.approval == crate::admin::Relation::OtherTarget =>
+                {
+                    Key::TokenOtherTarget
+                }
+                _ => Key::TokenUnverified,
+            })
+        } else {
+            None
+        };
+        if let Some(key) = denied {
+            if action == ConnectAction::Show {
+                dialog::clear_connect();
+            }
+            dialog::connect_notice(key);
+            return;
+        }
+        let Some(id) = self.ops_sent.checked_add(1) else {
+            dialog::clear_connect();
+            dialog::connect_notice(Key::TokenUnavailable);
+            return;
+        };
+        let request = AdminRequest {
+            id,
+            origin: generation,
+            op: AdminOp::Status,
+            instance_id: selection.instance_id.clone(),
+            vault_path: Some(selection.saved_target.clone()),
+        };
+        let (tx, result) = mpsc::channel();
+        let op = Op::ReadToken(request, selection.revision, gate, tx);
+        if self.ops.as_ref().is_some_and(|ops| ops.send(op).is_ok()) {
+            self.ops_sent = id;
+            self.token_flight = Some(TokenFlight {
+                context,
+                action,
+                result,
+            });
+        } else {
+            dialog::clear_connect();
+            dialog::connect_notice(Key::DialogControllerEnded);
+        }
+    }
+
+    fn copy_connect(&mut self, text: &str) {
+        // The isolated scenario has no access to the user's clipboard.
+        let success = if fault::enabled() {
+            !fault::take(Fault::ConnectCopyFailed)
+                && (text == "a".repeat(64) || text.starts_with("http://127.0.0.1:"))
+        } else {
+            copy_text(self.hwnd, text).is_ok()
+        };
+        dialog::connect_notice(if success {
+            Key::ConnectCopied
+        } else {
+            Key::OpCopyFailed
+        });
+    }
+
+    fn settle_connect(&mut self) {
+        use crate::connect::TokenOutcome;
+        use dialog::ConnectAction;
+        if self.token_flight.is_none() {
+            return;
+        }
+        self.take_controller_end();
+        let Some(flight) = &self.token_flight else {
+            return;
+        };
+        let result = match flight.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => TokenOutcome::ControllerEnded,
+            Err(TryRecvError::Empty) => return,
+        };
+        let Some(TokenFlight {
+            context, action, ..
+        }) = self.token_flight.take()
+        else {
+            return;
+        };
+        let selection = &context.selection;
+        let generation = selection.generation;
+        if self.dialog.phase() != (DialogPhase::Open { generation })
+            || !dialog::connect_result_current(
+                dialog::connect_context(generation).as_ref(),
+                &context,
+            )
+            || !self.admin_target_valid(selection)
+            || self.ops_sent != self.ops_done
+            || self.admin_tracker.pending().is_some()
+            || self.delete_flight.is_some()
+            || !self
+                .manager
+                .deletion_gate()
+                .token_allowed(&selection.instance_id)
+            || !self
+                .manager
+                .statuses()
+                .iter()
+                .any(|s| s.id == selection.instance_id && s.snapshot.generation == context.running)
+        {
+            if dialog::connect_context(generation).as_ref() == Some(&context) {
+                dialog::clear_connect();
+                dialog::connect_notice(Key::TokenExpired);
+            }
+            return;
+        }
+        let current_approval = match &self.admin_state {
+            ApprovalView::Known(report)
+                if report.approval == crate::admin::Relation::ThisTarget =>
+            {
+                report.generation.as_deref()
+            }
+            _ => None,
+        };
+        let key = match result {
+            TokenOutcome::Found { generation, token }
+                if Some(generation.as_str()) == context.approval.as_deref()
+                    && Some(generation.as_str()) == current_approval =>
+            {
+                if action == ConnectAction::Show {
+                    dialog::show_token(context, &token);
+                } else {
+                    self.copy_connect(token.as_str());
+                }
+                return;
+            }
+            TokenOutcome::Found { .. } | TokenOutcome::Expired => Key::TokenExpired,
+            TokenOutcome::NotIssued => Key::TokenNotIssued,
+            TokenOutcome::NotApproved => Key::TokenNotApproved,
+            TokenOutcome::TargetMismatch => Key::TokenOtherTarget,
+            TokenOutcome::ApprovalUnverified => Key::TokenUnverified,
+            TokenOutcome::DeletionBlocked => Key::TokenPendingDeletion,
+            TokenOutcome::Unavailable => Key::TokenUnavailable,
+            TokenOutcome::Invalid => Key::TokenInvalid,
+            TokenOutcome::Io => Key::TokenIo,
+            TokenOutcome::ControllerEnded => Key::DialogControllerEnded,
+        };
+        dialog::clear_connect();
+        dialog::connect_notice(key);
     }
 
     /// A selection carries its own monotonically changing epoch from the dialog, so A-B-A never
@@ -1859,6 +2062,9 @@ impl Ui {
     }
 
     fn send_admin(&mut self, selection: AdminSelection, op: AdminOp) {
+        if op.changes_state() {
+            dialog::clear_connect();
+        }
         let vault = op.names_a_vault().then(|| selection.saved_target.clone());
         let request = match self.admin_tracker.begin(
             selection.generation,
@@ -2116,6 +2322,7 @@ impl Ui {
     /// may not come. A posted destruction that is lost, or a `DestroyWindow` that fails, is seen by
     /// the watch timer (the window still there while closing) and done again.
     fn destroy_dialog(&mut self, generation: u64) {
+        dialog::clear_connect();
         if self.post_destroy(generation) {
             return;
         }
@@ -2693,6 +2900,7 @@ impl Ui {
             return;
         }
         self.quitting = true;
+        self.token_flight = None;
         self.quit_began = Some(Instant::now());
         self.probes.quitting.store(true, Ordering::SeqCst);
         // From here no click or script is delivered to this thread any more (the sender refuses).
@@ -3035,44 +3243,48 @@ impl Ui {
 
 /// Puts `text` on the clipboard as Unicode text. Plain text only: an endpoint, an id or a path.
 fn copy_text(hwnd: HWND, text: &str) -> io::Result<()> {
-    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let mut units: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let bytes = units.len() * std::mem::size_of::<u16>();
     // SAFETY: the clipboard is opened for our own window and closed on every path; the memory is
     // allocated movable, filled while locked, and either handed to the clipboard (which then owns
     // it) or freed here.
-    unsafe {
+    let outcome = unsafe {
         if OpenClipboard(hwnd) == 0 {
-            return Err(io::Error::last_os_error());
+            Err(io::Error::last_os_error())
+        } else {
+            let result = (|| {
+                if EmptyClipboard() == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                if memory.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                // The error of the failed call is read before anything else can overwrite it (the
+                // `GlobalFree` that follows sets its own).
+                let target = GlobalLock(memory) as *mut u16;
+                if target.is_null() {
+                    let error = GetLastError();
+                    GlobalFree(memory);
+                    return Err(io::Error::from_raw_os_error(error as i32));
+                }
+                std::ptr::copy_nonoverlapping(units.as_ptr(), target, units.len());
+                GlobalUnlock(memory);
+                // CF_UNICODETEXT
+                if SetClipboardData(13, memory).is_null() {
+                    let error = GetLastError();
+                    GlobalFree(memory);
+                    return Err(io::Error::from_raw_os_error(error as i32));
+                }
+                Ok(())
+            })();
+            CloseClipboard();
+            result
         }
-        let result = (|| {
-            if EmptyClipboard() == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if memory.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            // The error of the failed call is read before anything else can overwrite it (the
-            // `GlobalFree` that follows sets its own).
-            let target = GlobalLock(memory) as *mut u16;
-            if target.is_null() {
-                let error = GetLastError();
-                GlobalFree(memory);
-                return Err(io::Error::from_raw_os_error(error as i32));
-            }
-            std::ptr::copy_nonoverlapping(units.as_ptr(), target, units.len());
-            GlobalUnlock(memory);
-            // CF_UNICODETEXT
-            if SetClipboardData(13, memory).is_null() {
-                let error = GetLastError();
-                GlobalFree(memory);
-                return Err(io::Error::from_raw_os_error(error as i32));
-            }
-            Ok(())
-        })();
-        CloseClipboard();
-        result
-    }
+    };
+    units.fill(0);
+    std::hint::black_box(units);
+    outcome
 }
 
 /// The real icon behind the `TrayPort` the renderer draws through.
@@ -3973,6 +4185,7 @@ pub fn run(config: UiConfig) -> i32 {
         admin_tracker: AdminTracker::default(),
         admin_selection: None,
         admin_flight: None,
+        token_flight: None,
         admin_state: ApprovalView::Unchecked,
         admin_recheck: false,
         admin_last: HashMap::new(),
