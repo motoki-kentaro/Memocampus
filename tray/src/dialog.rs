@@ -68,6 +68,7 @@ use std::rc::Rc;
 use std::sync::atomic::{
     AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
+use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontIndirectW, DeleteObject, DrawTextW, GetDC, GetDeviceCaps, GetMonitorInfoW,
@@ -117,6 +118,7 @@ pub const EVENT_SAVE: isize = 5;
 pub const EVENT_SELECTION: isize = 6;
 pub const EVENT_ADMIN: isize = 7;
 pub const EVENT_CONNECT: isize = 8;
+pub const EVENT_ORPHAN_RECOVERY: isize = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminAction {
@@ -163,6 +165,7 @@ pub mod ids {
     pub const ADD: i32 = 107;
     pub const DISCARD: i32 = 108;
     pub const NOTICE: i32 = 109;
+    pub const RECOVER: i32 = 110;
     /// Page `page`'s row `row`: its label (a note's text) is part 0, its values (the header's two
     /// titles) parts 1 and 2 (an editable row's draft is part 1), the name of a two-value row's
     /// second value (for screen readers) part 3, and a row's button (the target's Browse) part 4.
@@ -177,7 +180,7 @@ pub mod ids {
     /// Every id the dialog uses.
     pub fn all() -> Vec<i32> {
         let mut all = vec![
-            CLOSE, LIST_LABEL, LIST, TAB, STATUS, EMPTY, OK, APPLY, ADD, DISCARD, NOTICE,
+            CLOSE, LIST_LABEL, LIST, TAB, STATUS, EMPTY, OK, APPLY, ADD, DISCARD, NOTICE, RECOVER,
         ];
         for (page_at, (tab, _)) in crate::dialog_model::TABS.iter().enumerate() {
             for row in 0..crate::dialog_model::rows(*tab).len() {
@@ -195,6 +198,7 @@ static OWNER: AtomicUsize = AtomicUsize::new(0);
 /// The dialog's window while it exists, and its generation.
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_GENERATION: AtomicU64 = AtomicU64::new(0);
+static ORPHAN_RECOVERY_ASK: Mutex<Option<OrphanRecoveryAsk>> = Mutex::new(None);
 /// How many dialog windows were made, and how many exist now (for the self-test and the exit log:
 /// never more than one, none left at the end).
 static MADE: AtomicU64 = AtomicU64::new(0);
@@ -247,6 +251,49 @@ thread_local! {
     static ADMIN_ASK: RefCell<Option<AdminAsk>> = const { RefCell::new(None) };
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OrphanRecoveryAsk {
+    pub(crate) generation: u64,
+    pub(crate) instance_id: String,
+}
+
+pub(crate) fn take_orphan_recovery(generation: u64) -> Option<OrphanRecoveryAsk> {
+    let mut slot = ORPHAN_RECOVERY_ASK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot
+        .as_ref()
+        .is_some_and(|ask| ask.generation == generation)
+    {
+        slot.take()
+    } else {
+        None
+    }
+}
+
+fn clear_orphan_recovery(generation: u64) {
+    let mut slot = ORPHAN_RECOVERY_ASK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot
+        .as_ref()
+        .is_some_and(|ask| ask.generation == generation)
+    {
+        *slot = None;
+    }
+}
+
+fn store_orphan_recovery(ask: OrphanRecoveryAsk) -> bool {
+    let mut slot = ORPHAN_RECOVERY_ASK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_some() {
+        return false;
+    }
+    *slot = Some(ask);
+    true
+}
+
 pub fn take_admin(generation: u64) -> Option<AdminAsk> {
     // R2-04: only a request of this generation is taken; one of another generation stays where
     // it is (an old generation's late event never drops a newer request, its lock or its ack).
@@ -295,6 +342,84 @@ pub fn admin_selection(generation: u64) -> Option<AdminSelection> {
         })
     })
     .flatten()
+}
+
+pub(crate) fn orphan_recovery_matches_current(generation: u64, id: &str) -> bool {
+    if !is_alive(generation) {
+        return false;
+    }
+    with_gui(|gui| {
+        let Some(shot) = gui.snapshot.as_ref() else {
+            return false;
+        };
+        let displayed = displayed_orphan_target_for_generation(
+            generation,
+            CURRENT_GENERATION.load(Ordering::SeqCst),
+            shot,
+        );
+        let allowed = shot.controller == model::ControllerHealth::Live
+            && shot.edit.writable == Writable::Yes
+            && !shot.admin.busy
+            && !shot.deleting
+            && shot.deletions_available
+            && !gui.draft.as_ref().is_some_and(Draft::dirty)
+            && gui.confirm.is_none()
+            && !gui.admin_requesting
+            && gui.saving.is_none();
+        allowed && model::orphan_recovery_target_matches(shot, id) && displayed == Some(id)
+    })
+    .unwrap_or(false)
+}
+
+fn capture_orphan_recovery(dialog: HWND) {
+    let generation = generation_of(dialog);
+    if generation == 0 || !is_alive(generation) {
+        return;
+    }
+    let ask = with_gui(|gui| {
+        let shot = gui.snapshot.as_ref()?;
+        let id = displayed_orphan_target_for_generation(
+            generation,
+            CURRENT_GENERATION.load(Ordering::SeqCst),
+            shot,
+        )?;
+        let allowed = shot.controller == model::ControllerHealth::Live
+            && shot.edit.writable == Writable::Yes
+            && !shot.admin.busy
+            && !shot.deleting
+            && shot.deletions_available
+            && !gui.draft.as_ref().is_some_and(Draft::dirty)
+            && gui.confirm.is_none()
+            && !gui.admin_requesting
+            && gui.saving.is_none();
+        allowed.then(|| OrphanRecoveryAsk {
+            generation,
+            instance_id: id.to_owned(),
+        })
+    })
+    .flatten();
+    let Some(ask) = ask else { return };
+    if !store_orphan_recovery(ask.clone()) {
+        return;
+    }
+    if !post(dialog, EVENT_ORPHAN_RECOVERY) {
+        let mut slot = ORPHAN_RECOVERY_ASK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref() == Some(&ask) {
+            *slot = None;
+        }
+    }
+}
+
+fn displayed_orphan_target_for_generation(
+    requested: u64,
+    current: u64,
+    snapshot: &DialogSnapshot,
+) -> Option<&str> {
+    (requested == current)
+        .then(|| model::displayed_orphan_target(snapshot))
+        .flatten()
 }
 
 const CONNECT_PAGE: usize = 2;
@@ -1364,6 +1489,9 @@ unsafe extern "system" fn dialog_proc(
                 (ids::APPLY, BN_CLICKED) => on_save(dialog, false),
                 (ids::ADD, BN_CLICKED) => on_add(),
                 (ids::DISCARD, BN_CLICKED) => on_discard(),
+                (ids::RECOVER, BN_CLICKED) => {
+                    capture_orphan_recovery(dialog);
+                }
                 (id, BN_CLICKED) if (ids::page(1, 1, 0)..=ids::page(1, 1, 2)).contains(&id) => {
                     on_admin_button(dialog, (id - ids::page(1, 1, 0)) as usize)
                 }
@@ -1480,6 +1608,7 @@ unsafe extern "system" fn dialog_proc(
             SAVE_ASK.with(|ask| ask.borrow_mut().take());
             if generation != 0 {
                 clear_admin_ask(generation);
+                clear_orphan_recovery(generation);
             }
             *DRAFT_PROBE
                 .lock()
@@ -1558,6 +1687,7 @@ struct Gui {
     list: HWND,
     add: HWND,
     discard: HWND,
+    recover: HWND,
     tab: HWND,
     notice: HWND,
     status: HWND,
@@ -1622,6 +1752,7 @@ impl Gui {
             self.list,
             self.add,
             self.discard,
+            self.recover,
             self.tab,
             self.notice,
             self.status,
@@ -1724,6 +1855,7 @@ impl Gui {
             && self.selected_listed().is_some_and(|selected| {
                 self.saved_in_basis(&selected.status.id) && selected.status.deletion_block.is_none()
                     && selected.status.previous == crate::manager::Previous::Ended
+                    && !matches!(selected.status.regeneration, Some(crate::manager::RegenerationStatus::Running | crate::manager::RegenerationStatus::AwaitingExit))
                     && selected.status.hold.is_none()
                     && matches!(selected.status.snapshot.state, crate::state::ServerState::Running | crate::state::ServerState::Stopped)
             })
@@ -1781,13 +1913,26 @@ impl Gui {
 
     fn notice_text(&self) -> String {
         if let Some(notice) = self.snapshot.as_ref().and_then(|shot| {
-            if shot.deleting
-                || (self.message.is_none() && self.saving.is_none() && self.confirm.is_none())
+            shot.deleting
+                .then(|| model::deletion_notice(shot, self.lang))
+                .flatten()
+        }) {
+            return notice;
+        }
+        let idle = self.message.is_none() && self.saving.is_none() && self.confirm.is_none();
+        if idle {
+            if let Some(notice) = self
+                .snapshot
+                .as_ref()
+                .and_then(|shot| model::orphan_notice(shot, self.lang))
             {
-                model::deletion_notice(shot, self.lang)
-            } else {
-                None
+                return notice;
             }
+        }
+        if let Some(notice) = self.snapshot.as_ref().and_then(|shot| {
+            (shot.deleting || idle)
+                .then(|| model::deletion_notice(shot, self.lang))
+                .flatten()
         }) {
             return notice;
         }
@@ -2052,7 +2197,15 @@ impl Gui {
     /// selected, else the empty page's text.
     fn changed_visibility(&mut self) -> Vec<(HWND, bool)> {
         let has = self.has_selection();
-        let mut wanted = vec![(self.empty, !has)];
+        let mut wanted = vec![
+            (self.empty, !has),
+            (
+                self.recover,
+                self.snapshot
+                    .as_ref()
+                    .is_some_and(|shot| !shot.orphan_ids.is_empty()),
+            ),
+        ];
         for (at, rows) in self.pages.iter().enumerate() {
             for (row_at, row) in rows.iter().enumerate() {
                 for hwnd in std::iter::once(row.label)
@@ -2111,6 +2264,21 @@ impl Gui {
                 can_save && self.draft.is_some() && count < crate::settings::MAX_INSTANCES,
             ),
             (self.discard, can_save && selected_new),
+            (
+                self.recover,
+                self.snapshot.as_ref().is_some_and(|shot| {
+                    !shot.orphan_ids.is_empty()
+                        && !shot.orphan_recovery_busy
+                        && shot.controller == model::ControllerHealth::Live
+                        && shot.edit.writable == Writable::Yes
+                        && !shot.admin.busy
+                        && !shot.deleting
+                        && shot.deletions_available
+                }) && !dirty
+                    && !self.admin_requesting
+                    && self.saving.is_none()
+                    && self.confirm.is_none(),
+            ),
             (self.apply, can_save && dirty),
             (
                 self.ok,
@@ -2131,7 +2299,14 @@ impl Gui {
                 actions.label,
                 confirming || saved.and_then(model::connect_endpoint).is_some() && !locked,
             ));
-            let token_controls = saved.is_some() && self.saving.is_none() && !locked;
+            let regeneration_recovered = saved.is_some_and(|row| {
+                matches!(
+                    row.status.regeneration,
+                    None | Some(crate::manager::RegenerationStatus::Recovered)
+                )
+            });
+            let token_controls =
+                saved.is_some() && regeneration_recovered && self.saving.is_none() && !locked;
             wanted.push((actions.values[0], token_controls));
             wanted.push((actions.values[1], token_controls));
             wanted.push((
@@ -2157,6 +2332,12 @@ impl Gui {
                 )
             });
             let ordinary = selected_saved
+                && self.selected_listed().is_some_and(|listed| {
+                    matches!(
+                        listed.status.regeneration,
+                        None | Some(crate::manager::RegenerationStatus::Recovered)
+                    )
+                })
                 && healthy
                 && self.saving.is_none()
                 && !self.admin_requesting
@@ -3713,6 +3894,7 @@ fn build(dialog: HWND, lang: Lang) -> Result<(), ()> {
         list: made.list,
         add: made.add,
         discard: made.discard,
+        recover: made.recover,
         tab: made.tab,
         notice: made.notice,
         status: made.status,
@@ -3779,6 +3961,7 @@ struct Made {
     list: HWND,
     add: HWND,
     discard: HWND,
+    recover: HWND,
     tab: HWND,
     empty: HWND,
     pages: Vec<Vec<PageRow>>,
@@ -4106,6 +4289,7 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
     // taking back (under the list), the draft's line, the status line, OK, Cancel and Apply.
     let add = push(dialog, &t(lang, Key::DialogAdd), ids::ADD)?;
     let discard = push(dialog, &t(lang, Key::DialogDiscardNew), ids::DISCARD)?;
+    let recover = push(dialog, &t(lang, Key::OrphanRecover), ids::RECOVER)?;
     let notice = value(dialog, ids::NOTICE, WS_VISIBLE)?;
     let status = value(dialog, ids::STATUS, WS_VISIBLE)?;
     let ok = push(dialog, &t(lang, Key::DialogOk), ids::OK)?;
@@ -4120,6 +4304,7 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
         list,
         add,
         discard,
+        recover,
         tab,
         empty,
         pages,
@@ -4148,6 +4333,7 @@ fn relayout(dialog: HWND) {
                 gui.list,
                 gui.add,
                 gui.discard,
+                gui.recover,
                 gui.tab,
                 gui.notice,
                 gui.status,
@@ -4170,6 +4356,7 @@ fn relayout(dialog: HWND) {
         frame.list,
         frame.add,
         frame.discard,
+        frame.recover,
         frame.tab,
         frame.notice,
         frame.status,
@@ -4538,6 +4725,105 @@ pub fn template(title: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicked_orphan_request_keeps_its_id_across_snapshot_update_and_is_one_shot() {
+        let mut snapshot = model::snapshot(
+            Vec::new(),
+            crate::view::SettingsNote::InForce,
+            model::ControllerHealth::Live,
+            true,
+        );
+        snapshot.orphan_ids = vec![
+            "0f8fad5b-d9cb-469f-a165-70867728950e".into(),
+            "7c9e6679-7425-40de-944b-e07fc1f90ae7".into(),
+        ];
+        let first = snapshot.orphan_ids[0].clone();
+        let ask = OrphanRecoveryAsk {
+            generation: 8,
+            instance_id: first.clone(),
+        };
+        assert_eq!(
+            displayed_orphan_target_for_generation(8, 8, &snapshot),
+            Some(first.as_str())
+        );
+        assert_eq!(
+            displayed_orphan_target_for_generation(7, 8, &snapshot),
+            None,
+            "an old dialog generation cannot issue a recovery"
+        );
+
+        clear_orphan_recovery(8);
+        assert!(store_orphan_recovery(ask.clone()));
+        assert!(
+            !store_orphan_recovery(OrphanRecoveryAsk {
+                generation: 8,
+                instance_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7".into(),
+            }),
+            "a second click cannot overwrite the pending target"
+        );
+
+        snapshot.orphan_ids.remove(0);
+        assert_eq!(
+            displayed_orphan_target_for_generation(8, 8, &snapshot),
+            Some("7c9e6679-7425-40de-944b-e07fc1f90ae7"),
+            "the newly displayed target is B"
+        );
+        assert_eq!(
+            take_orphan_recovery(7),
+            None,
+            "old generation event is rejected"
+        );
+        assert_eq!(
+            take_orphan_recovery(8),
+            Some(ask),
+            "queued click still names A"
+        );
+        assert_eq!(
+            take_orphan_recovery(8),
+            None,
+            "duplicate event cannot reuse the ask"
+        );
+        assert!(
+            !model::orphan_recovery_target_matches(
+                &snapshot,
+                "0f8fad5b-d9cb-469f-a165-70867728950e"
+            ),
+            "A's delayed request cannot be read as B"
+        );
+        assert!(
+            model::orphan_recovery_target_matches(
+                &snapshot,
+                "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+            ),
+            "a new explicit B request can match the updated display"
+        );
+        snapshot.orphan_ids.clear();
+        assert_eq!(
+            displayed_orphan_target_for_generation(8, 8, &snapshot),
+            None
+        );
+        assert!(
+            !model::orphan_recovery_target_matches(
+                &snapshot,
+                "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+            ),
+            "a disappeared target is rejected"
+        );
+
+        clear_orphan_recovery(8);
+        assert!(store_orphan_recovery(OrphanRecoveryAsk {
+            generation: 9,
+            instance_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7".into(),
+        }));
+        assert_eq!(
+            take_orphan_recovery(8),
+            None,
+            "old dialog generation cannot consume it"
+        );
+        assert_eq!(take_orphan_recovery(9).unwrap().generation, 9);
+        clear_orphan_recovery(9);
+    }
 
     /// Review round 2 (R2-04): an event of another generation never takes, nor drops, the request
     /// waiting for its own generation; that generation's event takes it once.

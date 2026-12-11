@@ -155,7 +155,8 @@ pub(crate) fn add(app_dir: &Path, id: &str, required: &Pending) -> Update {
     })
 }
 
-/// After exit, forget and settings removal are confirmed. Preserve every other required intent.
+/// Clear one completed deletion or explicitly recovered orphan after its required confirmations.
+/// Preserve every other required intent.
 pub(crate) fn clear(app_dir: &Path, id: &str, required: &Pending) -> Update {
     update(app_dir, id, required, |pending, id| pending.remove(id))
 }

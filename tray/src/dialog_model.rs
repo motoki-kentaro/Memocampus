@@ -71,6 +71,10 @@ pub struct DialogSnapshot {
     pub deletions_available: bool,
     pub deleting: bool,
     pub deletion: Option<crate::controller::DeleteReport>,
+    pub orphan_ids: Vec<String>,
+    pub orphan_recovery: Option<crate::controller::OrphanRecoveryReport>,
+    pub orphan_recovery_busy: bool,
+    pub orphan_recovery_id: Option<String>,
 }
 
 /// The selected saved instance's publication state, supplied only by a correlated Native Host
@@ -275,6 +279,10 @@ pub fn snapshot(
         deletions_available: true,
         deleting: false,
         deletion: None,
+        orphan_ids: Vec::new(),
+        orphan_recovery: None,
+        orphan_recovery_busy: false,
+        orphan_recovery_id: None,
     }
 }
 
@@ -300,6 +308,56 @@ pub fn deletion_notice(snapshot: &DialogSnapshot, lang: Lang) -> Option<String> 
         DeleteOutcome::Save(_) => Key::DeleteSaveFailed,
     };
     Some(fill(lang, key, &[("id", &report.request.instance_id)]))
+}
+
+pub fn orphan_notice(snapshot: &DialogSnapshot, lang: Lang) -> Option<String> {
+    if snapshot.orphan_recovery_busy {
+        let id = snapshot.orphan_recovery_id.as_deref()?;
+        return Some(fill(lang, Key::OrphanRecovering, &[("id", id)]));
+    }
+    if let Some(report) = snapshot.orphan_recovery.as_ref().filter(|report| {
+        snapshot
+            .orphan_ids
+            .first()
+            .is_none_or(|id| id == &report.instance_id)
+    }) {
+        let key = orphan_outcome_key(&report.outcome);
+        return Some(fill(lang, key, &[("id", &report.instance_id)]));
+    }
+    let id = displayed_orphan_target(snapshot)?;
+    let count = snapshot.orphan_ids.len().saturating_sub(1).to_string();
+    Some(fill(
+        lang,
+        Key::OrphanSummary,
+        &[("id", id), ("count", &count)],
+    ))
+}
+
+/// The one ID named by the current orphan summary. UI actions must carry this value and let the
+/// manager reject it if it disappeared; they must never replace it with a newer first ID.
+pub fn displayed_orphan_target(snapshot: &DialogSnapshot) -> Option<&str> {
+    if snapshot.orphan_recovery_busy {
+        None
+    } else {
+        snapshot.orphan_ids.first().map(String::as_str)
+    }
+}
+
+pub(crate) fn orphan_recovery_target_matches(snapshot: &DialogSnapshot, expected: &str) -> bool {
+    displayed_orphan_target(snapshot) == Some(expected)
+}
+
+fn orphan_outcome_key(outcome: &crate::controller::OrphanRecoveryOutcome) -> Key {
+    use crate::controller::OrphanRecoveryOutcome as Outcome;
+    use crate::deletions::RecordOutcome;
+    match outcome {
+        Outcome::Done => Key::OrphanRecovered,
+        Outcome::ExitUnconfirmed => Key::OrphanExitUnconfirmed,
+        Outcome::Unknown | Outcome::Intent(RecordOutcome::Unknown | RecordOutcome::Unavailable) => {
+            Key::OrphanStateUnconfirmed
+        }
+        _ => Key::OrphanRecoveryFailed,
+    }
 }
 
 /// Whether a save may be asked for, from what the UI thread knows (in this order: the quit, the
@@ -1323,6 +1381,7 @@ mod tests {
             },
             hold: None,
             deletion_block: None,
+            regeneration: None,
             applied: AppliedSettings::NotRunning,
             restart_needed: false,
             hosts_changed: false,
@@ -1370,6 +1429,110 @@ mod tests {
             shot.deletion.as_mut().unwrap().outcome = DeleteOutcome::Done;
             assert_eq!(deletion_notice(&shot, lang), rendered(Key::DeleteDone));
         }
+    }
+
+    #[test]
+    fn orphan_recovery_notice_identifies_one_id_and_never_calls_it_a_saved_instance() {
+        let mut shot = snapshot(
+            Vec::new(),
+            SettingsNote::InForce,
+            ControllerHealth::Live,
+            true,
+        );
+        shot.orphan_ids = vec![A.into(), B.into()];
+        for lang in [Lang::Ja, Lang::En] {
+            let notice = orphan_notice(&shot, lang).unwrap();
+            assert!(notice.contains(A));
+            assert!(notice.contains(if lang == Lang::Ja {
+                "保存済みInstanceではありません"
+            } else {
+                "not a saved instance"
+            }));
+        }
+        shot.orphan_ids.remove(0);
+        assert_eq!(
+            shot.instances.len(),
+            0,
+            "orphan IDs never become editable instance rows"
+        );
+        assert!(orphan_notice(&shot, Lang::En).unwrap().contains(B));
+    }
+
+    #[test]
+    fn orphan_recovery_unknown_intent_state_is_not_reported_as_retained_or_cleared() {
+        use crate::controller::{OrphanRecoveryOutcome as Outcome, OrphanRecoveryReport};
+        use crate::deletions::RecordOutcome;
+
+        let mut shot = snapshot(
+            Vec::new(),
+            SettingsNote::InForce,
+            ControllerHealth::Live,
+            true,
+        );
+        shot.orphan_ids = vec![A.into()];
+        shot.orphan_recovery = Some(OrphanRecoveryReport {
+            origin: 1,
+            instance_id: A.into(),
+            outcome: Outcome::Intent(RecordOutcome::Failed),
+        });
+        for lang in [Lang::Ja, Lang::En] {
+            let retained = orphan_notice(&shot, lang).unwrap();
+            assert!(retained.contains(if lang == Lang::Ja {
+                "保持"
+            } else {
+                "remains"
+            }));
+
+            for outcome in [
+                Outcome::Unknown,
+                Outcome::Intent(RecordOutcome::Unknown),
+                Outcome::Intent(RecordOutcome::Unavailable),
+            ] {
+                shot.orphan_recovery.as_mut().unwrap().outcome = outcome;
+                let unknown = orphan_notice(&shot, lang).unwrap();
+                assert_eq!(
+                    unknown,
+                    fill(lang, Key::OrphanStateUnconfirmed, &[("id", A)])
+                );
+                assert!(!unknown.contains(if lang == Lang::Ja {
+                    "Intentは保持"
+                } else {
+                    "intent remains"
+                }));
+                assert!(!unknown.contains(if lang == Lang::Ja {
+                    "復旧しました"
+                } else {
+                    "was recovered"
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn orphan_recovery_click_target_does_not_follow_a_later_summary_update() {
+        let mut shot = snapshot(
+            Vec::new(),
+            SettingsNote::InForce,
+            ControllerHealth::Live,
+            true,
+        );
+        shot.orphan_ids = vec![A.into(), B.into()];
+        let clicked_target = displayed_orphan_target(&shot).unwrap().to_owned();
+        assert_eq!(clicked_target, A);
+        assert!(orphan_recovery_target_matches(&shot, &clicked_target));
+        shot.orphan_ids.remove(0); // A disappeared before the queued click event was handled.
+        assert_eq!(displayed_orphan_target(&shot), Some(B));
+        assert!(!orphan_recovery_target_matches(&shot, &clicked_target));
+        assert!(
+            orphan_recovery_target_matches(&shot, B),
+            "a new explicit B action is valid"
+        );
+        shot.orphan_ids.clear(); // The displayed target was invalidated.
+        assert_eq!(displayed_orphan_target(&shot), None);
+        assert!(!orphan_recovery_target_matches(&shot, &clicked_target));
+        shot.orphan_ids = vec![A.into()];
+        shot.orphan_recovery_busy = true;
+        assert_eq!(displayed_orphan_target(&shot), None);
     }
 
     #[test]

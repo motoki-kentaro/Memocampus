@@ -1808,6 +1808,19 @@ pub(super) fn run_delete(
             .as_ref()
             .and_then(|state| state.deletion.clone())
     };
+    let orphan_outcome = || {
+        probes
+            .controller
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|state| {
+                state
+                    .orphan_recovery
+                    .as_ref()
+                    .map(|report| report.outcome.clone())
+            })
+    };
     let command = |id| {
         let window = dialog::current();
         if window.is_null() {
@@ -2013,6 +2026,63 @@ pub(super) fn run_delete(
                 &|| notice() == fill(lang, Key::DeleteUnknown, &[("id", &b.id)]),
                 5,
             ),
+    );
+    let closed = command(dialog::IDCANCEL)
+        && wait_until(
+            &|| probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_CLOSED,
+            8,
+        );
+    let revision = probes
+        .controller
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or(0, |state| state.revision);
+    let reloaded = closed
+        && {
+            wake.send(Msg::Act(Action::Reload));
+            true
+        }
+        && wait_until(
+            &|| {
+                probes
+                    .controller
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|state| {
+                        state.revision > revision && state.settings_invalid.is_none()
+                    })
+            },
+            10,
+        )
+        && {
+            wake.send(Msg::Act(Action::OpenSettingsDialog));
+            true
+        }
+        && wait_until(
+            &|| {
+                probes.dialog_phase.load(Ordering::SeqCst) == DIALOG_OPEN
+                    && !dialog::current().is_null()
+            },
+            10,
+        );
+    let expected_orphan = fill(lang, Key::OrphanSummary, &[("id", &b.id), ("count", "0")]);
+    let recovered = reloaded
+        && wait_until(
+            &|| notice() == expected_orphan && enabled(dialog::control(ids::RECOVER)),
+            10,
+        )
+        && command(ids::RECOVER as usize)
+        && wait_until(
+            &|| orphan_outcome() == Some(crate::controller::OrphanRecoveryOutcome::Done),
+            20,
+        )
+        && intent().is_empty()
+        && settings().instances.is_empty();
+    ok &= step(
+        "orphan_intent_requires_explicit_recovery_and_keeps_empty_settings",
+        recovered,
     );
     // No additional stage or retry on quit.
     wake.send(Msg::Quit);

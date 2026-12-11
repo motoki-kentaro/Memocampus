@@ -118,6 +118,7 @@ pub struct Frame {
     pub list: Rect,
     pub add: Rect,
     pub discard: Rect,
+    pub recover: Rect,
     pub tab: Rect,
     pub notice: Rect,
     pub status: Rect,
@@ -199,9 +200,16 @@ pub fn frame(width: i32, height: i32, dpi: u32, line_px: i32) -> Frame {
     let list_label = Rect::new(margin, margin, list_w, label_h);
     let list_top = margin + label_h + s(3);
     let half = ((list_w - gap) / 2).max(0);
-    let buttons_y = body_bottom - button_h;
+    let recover_y = body_bottom - button_h;
+    let buttons_y = recover_y - gap - button_h;
     let add = Rect::new(margin, buttons_y, half, button_h);
-    let discard = Rect::new(margin + half + gap, buttons_y, half, button_h);
+    let discard = Rect::new(
+        margin + half + gap,
+        buttons_y,
+        list_w - half - gap,
+        button_h,
+    );
+    let recover = Rect::new(margin, recover_y, list_w, button_h);
     let list = Rect::new(margin, list_top, list_w, buttons_y - gap - list_top);
     let tab_x = margin + list_w + gap;
     let tab = Rect::new(tab_x, margin, width - margin - tab_x, body_bottom - margin);
@@ -210,6 +218,7 @@ pub fn frame(width: i32, height: i32, dpi: u32, line_px: i32) -> Frame {
         list,
         add,
         discard,
+        recover,
         tab,
         notice,
         status,
@@ -408,12 +417,13 @@ mod tests {
         Rect::new(border, header, tab.w - 2 * border, tab.h - header - border)
     }
 
-    fn all(frame: &Frame) -> [Rect; 10] {
+    fn all(frame: &Frame) -> [Rect; 11] {
         [
             frame.list_label,
             frame.list,
             frame.add,
             frame.discard,
+            frame.recover,
             frame.tab,
             frame.notice,
             frame.status,
@@ -495,9 +505,12 @@ mod tests {
                 assert_eq!((f.notice.x, f.notice.right()), (m, w - m));
                 assert!(f.notice.bottom() < f.status.y && f.notice.bottom() < f.ok.y);
                 assert!(f.tab.bottom() < f.notice.y && f.add.bottom() < f.notice.y);
-                // Add and the taking back under the list, side by side, as wide as it.
+                // Add and discard share a row; orphan recovery gets the full list width below.
                 assert_eq!(f.add.x, f.list.x);
-                assert_eq!(f.discard.right(), f.list.right() - (f.list.w - g) % 2);
+                assert_eq!(f.discard.x, f.add.right() + g);
+                assert_eq!(f.recover.x, f.list.x);
+                assert_eq!(f.recover.right(), f.list.right());
+                assert_eq!(f.recover.y, f.discard.bottom() + g);
                 assert!(f.list.bottom() < f.add.y);
                 assert!(f.add.w >= scale(BUTTON_WIDTH, dpi), "{dpi}: {:?}", f.add);
             }

@@ -713,6 +713,7 @@ struct Ui {
     admin_dispatch_ack: u64,
     delete_flight: Option<AdminRequest>,
     delete_last: Option<DeleteReport>,
+    orphan_recovery_flight: Option<(u64, String)>,
     deleted_ids: HashSet<String>,
     /// The session's end was handled (once only, R2-F3).
     session_ended: bool,
@@ -1353,6 +1354,18 @@ impl Ui {
         let report = state.save.clone();
         let admin_report = state.admin.clone();
         let delete_report = state.deletion.clone();
+        if self
+            .orphan_recovery_flight
+            .as_ref()
+            .is_some_and(|(origin, id)| {
+                state
+                    .orphan_recovery
+                    .as_ref()
+                    .is_some_and(|report| report.origin == *origin && report.instance_id == *id)
+            })
+        {
+            self.orphan_recovery_flight = None;
+        }
         *self.probes.controller.lock().expect("controller") = Some(state.clone());
         self.controller = Some(state);
         if let Some(report) = report {
@@ -1675,6 +1688,7 @@ impl Ui {
                 }
             }
             EVENT_SAVE => self.take_dialog_save(generation),
+            dialog::EVENT_ORPHAN_RECOVERY => self.recover_orphan_intent(generation),
             EVENT_ADMIN => self.take_dialog_admin(generation),
             dialog::EVENT_CONNECT => self.take_connect(generation),
             EVENT_SELECTION => self.on_admin_selection(generation),
@@ -1994,7 +2008,9 @@ impl Ui {
                 }
                 Outcome::Updated if prior => Key::RegenerateRestartSkipped,
                 Outcome::Updated => Key::RegenerateUpdated,
-                Outcome::Rejected | Outcome::NotStarted => Key::RegenerateRejected,
+                Outcome::Rejected => Key::RegenerateRejected,
+                Outcome::NotStarted if prior => Key::RegenerateStoppedNotRun,
+                Outcome::NotStarted => Key::RegenerateRejected,
                 Outcome::Failed => Key::RegenerateFailed,
                 Outcome::Unknown => Key::RegenerateUnknown,
                 Outcome::StopUnconfirmed => Key::RegenerateStopUnconfirmed,
@@ -2196,6 +2212,63 @@ impl Ui {
         }
         self.admin_recheck = false;
         self.send_admin(selection, AdminOp::Status);
+    }
+
+    fn recover_orphan_intent(&mut self, generation: u64) {
+        let Some(ask) = dialog::take_orphan_recovery(generation) else {
+            return;
+        };
+        if self.quit_asked()
+            || self.dialog.phase() != (DialogPhase::Open { generation })
+            || self.ops_sent != self.ops_done
+            || self.admin_change_in_progress()
+            || self.orphan_recovery_flight.is_some()
+        {
+            return;
+        }
+        if !dialog::orphan_recovery_matches_current(generation, &ask.instance_id) {
+            self.refresh();
+            return;
+        }
+        let id = ask.instance_id;
+        let Some(controller) = self.controller.as_ref().filter(|state| {
+            state.settings_invalid.is_none() && state.present && state.settings.is_some()
+        }) else {
+            return;
+        };
+        let Some(target) = self.manager.begin_orphan_recovery(&id) else {
+            self.refresh();
+            return;
+        };
+        let Some(request_id) = self.ops_sent.checked_add(1) else {
+            return;
+        };
+        let request = AdminRequest {
+            id: request_id,
+            origin: generation,
+            op: AdminOp::Forget,
+            instance_id: id.clone(),
+            vault_path: None,
+        };
+        let request = crate::controller::OrphanRecoveryRequest {
+            forget: request,
+            revision: controller.revision,
+            target,
+            cancel: self.admin_cancel.clone(),
+        };
+        if self
+            .ops
+            .as_ref()
+            .is_some_and(|ops| ops.send(Op::RecoverOrphan(request)).is_ok())
+        {
+            self.ops_sent = request_id;
+            self.orphan_recovery_flight = Some((generation, id));
+            self.log(&format!(
+                "orphan_recovery_started instance={}",
+                self.orphan_recovery_flight.as_ref().unwrap().1
+            ));
+        }
+        self.refresh();
     }
 
     fn take_dialog_admin(&mut self, generation: u64) {
@@ -2764,6 +2837,28 @@ impl Ui {
             .as_ref()
             .filter(|report| report.request.origin == generation)
             .cloned();
+        let settings_usable = self.controller.as_ref().is_some_and(|state| {
+            state.settings_invalid.is_none() && state.present && state.settings.is_some()
+        }) && self.manager.settings_error().is_none();
+        snapshot.orphan_ids = if settings_usable {
+            self.manager.orphan_intents()
+        } else {
+            Vec::new()
+        };
+        snapshot.orphan_recovery = self
+            .controller
+            .as_ref()
+            .and_then(|state| state.orphan_recovery.clone().map(|report| *report))
+            .filter(|report| report.origin == generation);
+        snapshot.orphan_recovery_busy = self
+            .orphan_recovery_flight
+            .as_ref()
+            .is_some_and(|(origin, _)| *origin == generation);
+        snapshot.orphan_recovery_id = self
+            .orphan_recovery_flight
+            .as_ref()
+            .filter(|(origin, _)| *origin == generation)
+            .map(|(_, id)| id.clone());
         let shown = self
             .admin_selection
             .as_ref()
@@ -3096,6 +3191,7 @@ impl Ui {
         self.token_flight = None;
         self.regeneration_flight = None;
         self.regeneration_restart = None;
+        self.orphan_recovery_flight = None;
         self.quit_began = Some(Instant::now());
         self.probes.quitting.store(true, Ordering::SeqCst);
         // From here no click or script is delivered to this thread any more (the sender refuses).
@@ -4389,6 +4485,7 @@ pub fn run(config: UiConfig) -> i32 {
         admin_dispatch_ack: 0,
         delete_flight: None,
         delete_last: None,
+        orphan_recovery_flight: None,
         deleted_ids: HashSet::new(),
         session_ended: false,
         quit_report: None,

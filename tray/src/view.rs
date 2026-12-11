@@ -354,7 +354,20 @@ pub fn instance_note(lang: Lang, status: &Status) -> String {
         (None, Previous::Ended) if status.applied == AppliedSettings::Unconfirmed => {
             t(lang, Key::NoteAppliedUnconfirmed)
         }
-        (None, Previous::Ended) => t(lang, Key::NoteInForce),
+        (None, Previous::Ended) => match status.regeneration {
+            Some(crate::manager::RegenerationStatus::Running) => t(lang, Key::RegenerateWorking),
+            Some(crate::manager::RegenerationStatus::AwaitingExit) => {
+                t(lang, Key::RegenerateAwaitingExit)
+            }
+            // Recovery is a transient notice while stopped. Once Start is accepted and the
+            // instance leaves Stopped, normal state and configuration warnings take precedence.
+            Some(crate::manager::RegenerationStatus::Recovered)
+                if status.snapshot.state == ServerState::Stopped =>
+            {
+                t(lang, Key::RegenerateRecovered)
+            }
+            Some(crate::manager::RegenerationStatus::Recovered) | None => t(lang, Key::NoteInForce),
+        },
     }
 }
 
@@ -444,6 +457,13 @@ fn instance_view(status: &Status, inputs: &Inputs, lang: Lang, usable: bool) -> 
     let startable = live
         && usable
         && status.deletion_block.is_none()
+        && !matches!(
+            status.regeneration,
+            Some(
+                crate::manager::RegenerationStatus::Running
+                    | crate::manager::RegenerationStatus::AwaitingExit
+            )
+        )
         && status.hold.is_none()
         && status.previous == Previous::Ended;
     InstanceView {

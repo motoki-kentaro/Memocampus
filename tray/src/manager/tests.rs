@@ -1802,6 +1802,405 @@ fn regeneration_revokes_a_prepared_start_without_releasing_a_deletion_gate() {
         Err(Refusal::DeletionBlocked(DeletionBlock::Pending))
     );
 }
+
+#[test]
+fn an_abandoned_regeneration_gate_recovers_only_after_child_exit_is_confirmed() {
+    let dir = deletions::tests::Dir::new();
+    let mut rig = deletion_fixture(&dir.0, &two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |manager| is(manager, A, ServerState::Running));
+    let saved = status_of(&rig.manager, A).saved;
+    let mut target = rig
+        .manager
+        .begin_regeneration(A, &saved.vault_path)
+        .unwrap();
+    let current_tracker = rig
+        .manager
+        .entry(A)
+        .unwrap()
+        .supervisor
+        .as_ref()
+        .unwrap()
+        .tracker();
+    target.release = false; // Simulate the completed controller job whose stop receipt timed out.
+    drop(target);
+    let gate = lock(&rig.manager.board);
+    let RegenerationGate::AwaitingExit { trackers, .. } = &gate.regenerating[A] else {
+        panic!("the abandoned stop keeps an exit gate");
+    };
+    assert!(Arc::ptr_eq(&trackers[0], &current_tracker));
+    drop(gate);
+    assert_eq!(rig.manager.start(A), Err(Refusal::RegeneratingToken));
+    assert_eq!(
+        status_of(&rig.manager, A).regeneration,
+        Some(RegenerationStatus::AwaitingExit)
+    );
+    rig.manager.stop(A).unwrap();
+    rig.until("child exit confirmed", |manager| {
+        manager
+            .entry(A)
+            .unwrap()
+            .supervisor
+            .as_ref()
+            .unwrap()
+            .tracker()
+            .child_exit_confirmed()
+    });
+    assert_eq!(
+        status_of(&rig.manager, A).regeneration,
+        Some(RegenerationStatus::Recovered)
+    );
+    assert!(
+        rig.manager.start(A).is_ok(),
+        "a fresh explicit start is accepted"
+    );
+}
+
+#[test]
+fn regeneration_recovery_waits_for_the_predecessor_but_not_the_current_thread() {
+    let dir = deletions::tests::Dir::new();
+    let mut rig = deletion_fixture(&dir.0, &two());
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |manager| is(manager, A, ServerState::Running));
+    let current = rig
+        .manager
+        .entry(A)
+        .unwrap()
+        .supervisor
+        .as_ref()
+        .unwrap()
+        .tracker();
+
+    // A live, stopped supervisor with the same Instance ID models a predecessor whose thread has
+    // not settled yet. It owns no child, while the current server below can exit independently.
+    let predecessor =
+        rig.manager
+            .spawner
+            .spawn(A, 10_000, Box::new(|| Ok(LaunchSpec { args: Vec::new() })));
+    let previous = predecessor.tracker();
+    assert!(previous.child_exit_confirmed());
+    assert!(!previous.settled());
+    let saved = status_of(&rig.manager, A).saved;
+    let mut regeneration = rig
+        .manager
+        .begin_regeneration(A, &saved.vault_path)
+        .unwrap();
+    // The normal begin guard admits only already-settled predecessors. Inject a still-live prior
+    // tracker at the target boundary to cover the late-unsettled interleaving under review.
+    regeneration.target.predecessors.push(Arc::clone(&previous));
+    regeneration.release = false;
+    drop(regeneration);
+
+    assert_eq!(rig.manager.start(A), Err(Refusal::RegeneratingToken));
+    assert_eq!(
+        status_of(&rig.manager, A).regeneration,
+        Some(RegenerationStatus::AwaitingExit)
+    );
+    assert!(
+        !current.child_exit_confirmed(),
+        "the current child is still live"
+    );
+
+    rig.manager.stop(A).unwrap();
+    rig.until("current child exit confirmed", |_| {
+        current.child_exit_confirmed()
+    });
+    assert!(
+        !current.settled(),
+        "the current supervisor remains available"
+    );
+    assert!(!previous.settled(), "the predecessor has not settled");
+    assert_eq!(
+        status_of(&rig.manager, A).regeneration,
+        Some(RegenerationStatus::AwaitingExit)
+    );
+
+    let launches = rig.launches_of(A).len();
+    assert_eq!(
+        rig.manager.deletion_gate().record(&dir.0, A),
+        RecordOutcome::Recorded
+    );
+    assert_eq!(
+        predecessor.finish_by(Instant::now() + Duration::from_secs(2)),
+        Finish::Clean
+    );
+    assert!(previous.settled());
+    assert!(
+        !current.settled(),
+        "recovery must not wait for the current thread to end"
+    );
+    assert_eq!(
+        status_of(&rig.manager, A).regeneration,
+        Some(RegenerationStatus::Recovered)
+    );
+    assert_eq!(
+        rig.manager.start(A),
+        Err(Refusal::DeletionBlocked(DeletionBlock::Pending))
+    );
+    rig.settle(50);
+    assert_eq!(
+        rig.launches_of(A).len(),
+        launches,
+        "recovery never starts a server"
+    );
+}
+
+#[test]
+fn orphan_recovery_forgets_and_clears_only_the_confirmed_intent() {
+    use crate::controller::{OrphanRecoveryOutcome, OrphanRecoveryRequest};
+
+    let dir = deletions::tests::Dir::new();
+    let saved = two();
+    crate::settings::save(&dir.0, &saved).unwrap();
+    assert_eq!(
+        deletions::add(&dir.0, A, &Pending::new()).outcome,
+        RecordOutcome::Recorded
+    );
+    assert_eq!(
+        deletions::add(&dir.0, C, &[A.to_owned()].into()).outcome,
+        RecordOutcome::Recorded
+    );
+    let mut rig = rig_in(&dir.0);
+    rig.manager.apply(&saved);
+    assert_eq!(rig.manager.orphan_intents(), vec![C.to_owned()]);
+    let target = rig.manager.begin_orphan_recovery(C).unwrap();
+    assert!(rig.manager.begin_orphan_recovery(C).is_none());
+    let mut controller = crate::controller::tests::controller_at(&dir.0).with_admin(Box::new(
+        ForgetStub(|request: &AdminRequest| {
+            assert_eq!(request.op, AdminOp::Forget);
+            assert_eq!(request.instance_id, C);
+            forgotten(request)
+        }),
+    ));
+    let revision = controller.state().revision;
+    controller.recover_orphan(OrphanRecoveryRequest {
+        forget: AdminRequest {
+            id: 1,
+            origin: 7,
+            op: AdminOp::Forget,
+            instance_id: C.into(),
+            vault_path: None,
+        },
+        revision,
+        target,
+        cancel: CancelToken::default(),
+    });
+    assert_eq!(
+        controller.state().orphan_recovery.unwrap().outcome,
+        OrphanRecoveryOutcome::Done
+    );
+    assert_eq!(intents(&dir.0), [A.to_owned()].into());
+    assert_eq!(crate::settings::load(&dir.0).unwrap(), saved);
+    assert!(rig.manager.orphan_intents().is_empty());
+}
+
+#[test]
+fn orphan_recovery_rejects_a_stale_displayed_id_without_retargeting() {
+    let dir = deletions::tests::Dir::new();
+    let rig = deletion_fixture(&dir.0, &settings(Vec::new()));
+    let gate = rig.manager.deletion_gate();
+    assert_eq!(gate.record(&dir.0, A), RecordOutcome::Recorded);
+    assert_eq!(gate.record(&dir.0, B), RecordOutcome::Recorded);
+    assert_eq!(
+        rig.manager.orphan_intents(),
+        vec![A.to_owned(), B.to_owned()]
+    );
+
+    // The user still has A's old summary visible, but A disappears before the click is handled.
+    assert_eq!(gate.clear_completed(A), RecordOutcome::Recorded);
+    assert_eq!(rig.manager.orphan_intents(), vec![B.to_owned()]);
+    assert!(rig.manager.begin_orphan_recovery(A).is_none());
+    assert_eq!(
+        rig.manager.orphan_intents(),
+        vec![B.to_owned()],
+        "A was not replaced by B"
+    );
+    assert!(rig.manager.begin_orphan_recovery(B).is_some());
+}
+
+#[test]
+fn orphan_recovery_keeps_intent_when_forget_is_unknown() {
+    use crate::admin::Unknown;
+    use crate::controller::{OrphanRecoveryOutcome, OrphanRecoveryRequest};
+
+    let dir = deletions::tests::Dir::new();
+    crate::settings::save(&dir.0, &Settings::default()).unwrap();
+    assert_eq!(
+        deletions::add(&dir.0, A, &Pending::new()).outcome,
+        RecordOutcome::Recorded
+    );
+    let mut rig = rig_in(&dir.0);
+    rig.manager.apply(&Settings::default());
+    let target = rig.manager.begin_orphan_recovery(A).unwrap();
+    let mut controller = crate::controller::tests::controller_at(&dir.0).with_admin(Box::new(
+        ForgetStub(|_request: &AdminRequest| AdminOutcome::Unknown(Unknown::TimedOut)),
+    ));
+    let revision = controller.state().revision;
+    controller.recover_orphan(OrphanRecoveryRequest {
+        forget: AdminRequest {
+            id: 1,
+            origin: 8,
+            op: AdminOp::Forget,
+            instance_id: A.into(),
+            vault_path: None,
+        },
+        revision,
+        target,
+        cancel: CancelToken::default(),
+    });
+    assert_eq!(
+        controller.state().orphan_recovery.unwrap().outcome,
+        OrphanRecoveryOutcome::Forget
+    );
+    assert_eq!(intents(&dir.0), [A.to_owned()].into());
+}
+
+#[test]
+fn orphan_detection_fails_closed_when_settings_become_unusable() {
+    let dir = deletions::tests::Dir::new();
+    assert_eq!(
+        deletions::add(&dir.0, A, &Pending::new()).outcome,
+        RecordOutcome::Recorded
+    );
+    let mut rig = rig_in(&dir.0);
+    rig.manager.apply(&Settings::default());
+    assert_eq!(rig.manager.orphan_intents(), vec![A.to_owned()]);
+    rig.manager.load_failed("settings_invalid_json");
+    assert!(rig.manager.orphan_intents().is_empty());
+    assert!(rig.manager.begin_orphan_recovery(A).is_none());
+}
+
+#[test]
+fn orphan_recovery_waits_for_a_retired_server_exit_before_forget() {
+    use crate::controller::{OrphanRecoveryOutcome, OrphanRecoveryRequest};
+    use std::sync::atomic::AtomicUsize;
+    let dir = deletions::tests::Dir::new();
+    let mut saved = two();
+    crate::settings::save(&dir.0, &saved).unwrap();
+    let mut rig = rig_in(&dir.0);
+    rig.mode(A, Mode::Unkillable);
+    rig.manager.apply(&saved);
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |manager| is(manager, A, ServerState::Running));
+    assert_eq!(
+        rig.manager.deletion_gate().record(&dir.0, A),
+        RecordOutcome::Recorded
+    );
+    saved.instances.retain(|instance| instance.id != A);
+    crate::settings::save(&dir.0, &saved).unwrap();
+    rig.manager.apply(&saved);
+    let target = rig.manager.begin_orphan_recovery(A).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut controller = crate::controller::tests::controller_at(&dir.0).with_admin(Box::new({
+        let calls = Arc::clone(&calls);
+        ForgetStub(move |request: &AdminRequest| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            forgotten(request)
+        })
+    }));
+    let revision = controller.state().revision;
+    controller.recover_orphan(OrphanRecoveryRequest {
+        forget: AdminRequest {
+            id: 1,
+            origin: 9,
+            op: AdminOp::Forget,
+            instance_id: A.into(),
+            vault_path: None,
+        },
+        revision,
+        target,
+        cancel: CancelToken::default(),
+    });
+    assert_eq!(
+        controller.state().orphan_recovery.unwrap().outcome,
+        OrphanRecoveryOutcome::ExitUnconfirmed
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(intents(&dir.0), [A.to_owned()].into());
+    assert_eq!(crate::settings::load(&dir.0).unwrap(), saved);
+    assert!(!finish_all(
+        rig.manager.begin_quit(),
+        Instant::now() + Duration::from_secs(2)
+    ));
+}
+
+#[test]
+fn regeneration_retains_confirmed_stop_when_settings_change_before_host_operation() {
+    use crate::connect::{RegenerationOutcome as Outcome, RegenerationRequest};
+    use std::sync::atomic::AtomicUsize;
+
+    const GENERATION: &str = "14835d3f-2432-4353-bd07-d25ee0efa139";
+    struct Runner(Arc<AtomicUsize>);
+    impl AdminRunner for Runner {
+        fn run(&mut self, _: &AdminRequest) -> AdminOutcome {
+            AdminOutcome::Answered(AdminResult::Status(crate::admin::StatusReport {
+                approval: crate::admin::Relation::ThisTarget,
+                generation: Some(GENERATION.into()),
+                mode: Some(crate::admin::VaultMode::Plain),
+                target: crate::admin::TargetState::Present,
+            }))
+        }
+        fn regenerate_token(&mut self, _: &AdminRequest, _: &str) -> Outcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Outcome::Updated
+        }
+    }
+
+    let dir = deletions::tests::Dir::new();
+    let mut rig = deletion_fixture(&dir.0, &two());
+    rig.mode(A, Mode::Meet);
+    rig.manager.start(A).unwrap();
+    rig.until("A running", |manager| is(manager, A, ServerState::Running));
+    rig.meeting.count.lock().unwrap().1 = 2;
+    let saved = status_of(&rig.manager, A).saved;
+    let target = rig
+        .manager
+        .begin_regeneration(A, &saved.vault_path)
+        .unwrap();
+    let updates = Arc::new(AtomicUsize::new(0));
+    let mut controller = crate::controller::tests::controller_at(&dir.0)
+        .with_admin(Box::new(Runner(Arc::clone(&updates))));
+    let revision = controller.state().revision;
+    let cancel = CancelToken::default();
+    let worker = thread::spawn(move || {
+        controller.regenerate_token(RegenerationRequest {
+            request: AdminRequest {
+                id: 1,
+                origin: 1,
+                op: AdminOp::Status,
+                instance_id: A.into(),
+                vault_path: Some(saved.vault_path),
+            },
+            revision,
+            generation: GENERATION.into(),
+            cancel,
+            target,
+        })
+    });
+    let (count, timed_out) = rig
+        .meeting
+        .all_here
+        .wait_timeout_while(
+            rig.meeting.count.lock().unwrap(),
+            Duration::from_secs(2),
+            |(entered, _)| *entered == 0,
+        )
+        .unwrap();
+    assert!(!timed_out.timed_out());
+    drop(count);
+    let mut changed = two();
+    changed.autostart = false;
+    crate::settings::save(&dir.0, &changed).unwrap();
+    rig.meeting.count.lock().unwrap().1 = 1;
+    rig.meeting.all_here.notify_all();
+    let completion = worker.join().unwrap();
+    assert_eq!(completion.outcome, Outcome::NotStarted);
+    assert!(completion.was_running);
+    assert!(!completion.restart);
+    assert_eq!(updates.load(Ordering::SeqCst), 0);
+    drop(completion.target);
+    rig.until("A stopped", |manager| is(manager, A, ServerState::Stopped));
+}
 fn intents(dir: &Path) -> Pending {
     deletions::read(dir).unwrap().unwrap_or_default()
 }

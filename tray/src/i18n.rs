@@ -328,6 +328,13 @@ catalog! {
     AdminRevoke { ja: "承認を失効(&R)", en: "&Revoke" }
     DeleteInstance { ja: "削除(&D)", en: "&Delete" }
     DeleteRetry { ja: "削除を再試行(&D)", en: "Retry &deletion" }
+    OrphanRecover { ja: "復旧(&O)", en: "&Recover" }
+    OrphanSummary { ja: "保存済みInstanceのない削除Intentがあります。今回の対象ID: {id}（保存済みInstanceではありません。他に{count}件）。承認と資格情報のforgetを確認し、Intentだけを解除します。Vault本体は変更せず、Serverは起動しません。", en: "Deletion intents exist without saved instances. Current target ID: {id} (not a saved instance; {count} other intents). This confirms forget of approval and credentials, then clears only the intent. The vault is unchanged and no server is started." }
+    OrphanRecovering { ja: "孤立Intent {id} を復旧しています。", en: "Recovering orphan intent {id}." }
+    OrphanRecovered { ja: "孤立Intent {id} を復旧しました。", en: "Orphan intent {id} was recovered." }
+    OrphanRecoveryFailed { ja: "孤立Intent {id} は保持されています。終了確認、forget、設定またはIntent状態を確認してください。", en: "Orphan intent {id} remains. Check exit confirmation, forget, settings or intent state." }
+    OrphanStateUnconfirmed { ja: "削除保留情報 {id} の状態を確認できません。安全のため起動を制限しています。", en: "The deletion hold state for {id} cannot be confirmed. Starting remains restricted for safety." }
+    OrphanExitUnconfirmed { ja: "対象 {id} のServer終了を確認できません。Intentを保持し、復旧しませんでした。終了が確認できた後に再試行してください。", en: "Server exit for {id} could not be confirmed. The intent remains and recovery did not proceed. Retry after exit is confirmed." }
     DeleteConfirm {
         ja: "削除確認：{name}（ID {id}）\n保存済みVault：{target}\nServerが稼働中なら停止し、公開承認とMCP接続資格情報を削除してから、Tray設定からこのインスタンスを削除します。Vaultと保存データは保持します。途中で失敗すると削除は保留となります。開始後は取消できません。",
         en: "Confirm deletion of {name} (ID {id})\nSaved vault: {target}\nThe tray stops the server if running, deletes its approval and MCP credentials, and removes the instance from Tray settings. The vault and saved data are kept. A failure leaves deletion pending. Once started, deletion cannot be cancelled.",
@@ -416,9 +423,12 @@ catalog! {
     RegenerateWorking { ja: "Tokenを再発行しています。", en: "Regenerating the token." }
     RegenerateUpdated { ja: "Tokenを再発行しました。既存クライアントのTokenを更新してください。", en: "Token regenerated. Update the token in existing clients." }
     RegenerateRejected { ja: "Token再発行は拒否されました。", en: "Token regeneration was refused." }
+    RegenerateStoppedNotRun { ja: "MCPサーバーを停止しましたが、設定または承認状態が変更されたためToken再発行は実行されませんでした。サーバーは自動再起動されていません。", en: "The MCP server was stopped, but token regeneration did not run because the settings or approval state changed. The server was not restarted automatically." }
     RegenerateFailed { ja: "Token再発行に失敗しました。Tokenは変更されていません。", en: "Token regeneration failed. The token is unchanged." }
     RegenerateUnknown { ja: "Token再発行の結果は不明です。Serverは自動起動しません。", en: "Token regeneration could not be confirmed. The server will not start automatically." }
     RegenerateStopUnconfirmed { ja: "Serverの終了を確認できません。Token再発行と起動を停止しました。", en: "Server exit could not be confirmed. Regeneration and starting are blocked." }
+    RegenerateAwaitingExit { ja: "Serverの終了確認待ちです。起動は禁止されています。終了確認ができない場合はTrayを再起動して状態を再確認してください。", en: "Waiting to confirm server exit. Starting is blocked. Restart the tray to recheck if exit cannot be confirmed." }
+    RegenerateRecovered { ja: "Serverの終了を確認し、再発行用の起動禁止を解除しました。他の禁止状態がなければ、明示的に起動できます。", en: "Server exit was confirmed and the regeneration start block was cleared. You may explicitly start it if no other block remains." }
     RegenerateRestarting { ja: "Tokenを再発行しました。Serverの起動を待っています。既存クライアントのTokenを更新してください。", en: "Token regenerated. Waiting for the server to start. Update existing clients." }
     RegenerateRestartFailed { ja: "Tokenを再発行しましたが、Serverを起動できませんでした。既存クライアントのTokenを更新してください。", en: "Token regenerated, but the server could not start. Update existing clients." }
     RegenerateRestarted { ja: "Tokenを再発行し、Serverを再起動しました。既存クライアントのTokenを更新してください。", en: "Token regenerated and the server restarted. Update existing clients." }

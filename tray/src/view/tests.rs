@@ -40,6 +40,7 @@ fn status(id: &str, name: &str, port: u16, state: ServerState) -> Status {
         snapshot,
         hold: None,
         deletion_block: None,
+        regeneration: None,
         applied,
         restart_needed: false,
         hosts_changed: false,
@@ -1075,7 +1076,7 @@ fn every_ampersand_of_a_user_text_is_shown_as_itself_in_a_menu() {
     // No catalog text carries a mnemonic of its own, so doubling a whole line never breaks one.
     // The settings dialog's own buttons (Slice 2C-4) are the exception: each carries one mnemonic
     // (Alt + its letter), and none of them is ever a menu's text (the menu's code names none).
-    const DIALOG_BUTTONS: [Key; 12] = [
+    const DIALOG_BUTTONS: [Key; 13] = [
         Key::DialogApply,
         Key::DialogAdd,
         Key::DialogDiscardNew,
@@ -1088,6 +1089,7 @@ fn every_ampersand_of_a_user_text_is_shown_as_itself_in_a_menu() {
         Key::DeleteRetry,
         Key::AdminConfirm,
         Key::AdminBack,
+        Key::OrphanRecover,
     ];
     for lang in [Lang::Ja, Lang::En] {
         for &key in Key::ALL {
@@ -1122,6 +1124,122 @@ fn changed_host_names_have_their_own_warning_while_the_server_runs() {
     // Another change only: the general notice, not the Host warning.
     i.instances[0].hosts_changed = false;
     assert_eq!(ja(&i).instances[0].note, "設定: 変更あり（再起動で反映）");
+}
+
+#[test]
+fn regeneration_notes_never_hide_existing_attention_and_recovered_is_stopped_only() {
+    use crate::manager::RegenerationStatus as Regen;
+
+    let warnings = [
+        (
+            "TargetChanged",
+            Some(Hold::TargetChanged),
+            Previous::Ended,
+            false,
+            false,
+            AppliedSettings::NotRunning,
+            Key::NoteTargetChanged,
+        ),
+        (
+            "Removed",
+            Some(Hold::Removed),
+            Previous::Ended,
+            false,
+            false,
+            AppliedSettings::NotRunning,
+            Key::NoteRemoved,
+        ),
+        (
+            "PreviousUnconfirmed",
+            None,
+            Previous::Unconfirmed,
+            false,
+            false,
+            AppliedSettings::NotRunning,
+            Key::NotePreviousUnconfirmed,
+        ),
+        (
+            "PreviousStopping",
+            None,
+            Previous::Stopping,
+            false,
+            false,
+            AppliedSettings::NotRunning,
+            Key::NotePreviousStopping,
+        ),
+        (
+            "HostsChanged",
+            None,
+            Previous::Ended,
+            true,
+            false,
+            AppliedSettings::NotRunning,
+            Key::NoteHostsChanged,
+        ),
+        (
+            "RestartNeeded",
+            None,
+            Previous::Ended,
+            false,
+            true,
+            AppliedSettings::NotRunning,
+            Key::NoteRestartNeeded,
+        ),
+        (
+            "AppliedUnconfirmed",
+            None,
+            Previous::Ended,
+            false,
+            false,
+            AppliedSettings::Unconfirmed,
+            Key::NoteAppliedUnconfirmed,
+        ),
+    ];
+    let regenerations = [Regen::Running, Regen::AwaitingExit, Regen::Recovered];
+    for (name, hold, previous, hosts_changed, restart_needed, applied, expected) in warnings {
+        for regeneration in regenerations {
+            let mut status = status(A, "Personal", 8765, ServerState::Stopped);
+            status.hold = hold;
+            status.previous = previous;
+            status.hosts_changed = hosts_changed;
+            status.restart_needed = restart_needed;
+            status.applied = applied.clone();
+            status.regeneration = Some(regeneration);
+            assert_eq!(
+                instance_note(Lang::Ja, &status),
+                t(Lang::Ja, expected),
+                "{name} / {regeneration:?}"
+            );
+            assert_eq!(
+                instance_note(Lang::En, &status),
+                t(Lang::En, expected),
+                "{name} / {regeneration:?}"
+            );
+        }
+    }
+
+    for (regeneration, expected) in [
+        (Regen::Running, Key::RegenerateWorking),
+        (Regen::AwaitingExit, Key::RegenerateAwaitingExit),
+        (Regen::Recovered, Key::RegenerateRecovered),
+    ] {
+        let mut stopped = status(A, "Personal", 8765, ServerState::Stopped);
+        stopped.regeneration = Some(regeneration);
+        assert_eq!(instance_note(Lang::Ja, &stopped), t(Lang::Ja, expected));
+        assert_eq!(instance_note(Lang::En, &stopped), t(Lang::En, expected));
+    }
+
+    let mut running = status(A, "Personal", 8765, ServerState::Running);
+    running.regeneration = Some(Regen::Recovered);
+    assert_eq!(
+        instance_note(Lang::Ja, &running),
+        t(Lang::Ja, Key::NoteInForce)
+    );
+    running.hosts_changed = true;
+    assert_eq!(
+        instance_note(Lang::Ja, &running),
+        t(Lang::Ja, Key::NoteHostsChanged)
+    );
 }
 
 #[test]

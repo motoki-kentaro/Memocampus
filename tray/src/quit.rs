@@ -15,7 +15,9 @@
 //! of either side, a lost thread and a timeout are reported as what they are, never as done.
 
 use crate::admin::{AdminRequest, CancelToken};
-use crate::controller::{Controller, ControllerState, DeleteRequest, SaveRequest};
+use crate::controller::{
+    Controller, ControllerState, DeleteRequest, OrphanRecoveryRequest, SaveRequest,
+};
 use crate::view::Action;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -38,6 +40,7 @@ pub enum Op {
     Save(SaveRequest),
     Admin(AdminRequest, u64),
     Delete(DeleteRequest),
+    RecoverOrphan(OrphanRecoveryRequest),
     ReadToken(
         AdminRequest,
         u64,
@@ -87,6 +90,7 @@ pub fn serve(
                 Op::Save(request) => controller.save(request),
                 Op::Admin(request, revision) => controller.admin_checked(request, revision),
                 Op::Delete(request) => controller.delete_instance(request),
+                Op::RecoverOrphan(request) => controller.recover_orphan(request),
                 Op::ReadToken(request, revision, gate, reply) => {
                     let _ = reply.send(controller.read_token(&request, revision, &gate));
                 }

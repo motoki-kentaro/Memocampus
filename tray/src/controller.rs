@@ -28,7 +28,7 @@ use crate::admin::{
 use crate::autostart::{self, Autostart, RunRegistry};
 use crate::deletions::RecordOutcome;
 use crate::fault::{self, Fault};
-use crate::manager::{DeletionStopError, DeletionTarget};
+use crate::manager::{DeletionStopError, DeletionTarget, OrphanRecoveryTarget};
 use crate::settings::{self, Disk, SaveOutcome, Settings};
 use crate::view::Action;
 use std::io;
@@ -89,6 +89,31 @@ pub struct DeleteReport {
     pub outcome: DeleteOutcome,
 }
 
+pub struct OrphanRecoveryRequest {
+    pub(crate) forget: AdminRequest,
+    pub(crate) revision: u64,
+    pub(crate) target: OrphanRecoveryTarget,
+    pub(crate) cancel: CancelToken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrphanRecoveryOutcome {
+    Done,
+    SettingsChanged,
+    ExitUnconfirmed,
+    Forget,
+    Intent(RecordOutcome),
+    Cancelled,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanRecoveryReport {
+    pub origin: u64,
+    pub instance_id: String,
+    pub outcome: OrphanRecoveryOutcome,
+}
+
 /// Opens a file or folder with its default application (Explorer, the user's editor).
 pub trait Opener: Send {
     fn open(&mut self, path: &Path) -> io::Result<()>;
@@ -142,6 +167,7 @@ pub struct ControllerState {
     /// The last MCP administration request, and what became of it (Slice 2C-5).
     pub admin: Option<AdminReport>,
     pub deletion: Option<DeleteReport>,
+    pub orphan_recovery: Option<Box<OrphanRecoveryReport>>,
 }
 
 pub struct Controller {
@@ -163,6 +189,7 @@ pub struct Controller {
     admin_runner: Option<Box<dyn AdminRunner>>,
     admin: Option<AdminReport>,
     deletion: Option<DeleteReport>,
+    orphan_recovery: Option<Box<OrphanRecoveryReport>>,
 }
 
 impl Controller {
@@ -199,6 +226,7 @@ impl Controller {
             admin_runner: None,
             admin: None,
             deletion: None,
+            orphan_recovery: None,
         };
         controller.load();
         controller.autostart = autostart::status(controller.registry.as_ref(), &controller.exe);
@@ -234,6 +262,7 @@ impl Controller {
             save: self.save.clone(),
             admin: self.admin.clone(),
             deletion: self.deletion.clone(),
+            orphan_recovery: self.orphan_recovery.clone(),
         }
     }
 
@@ -343,22 +372,25 @@ impl Controller {
             match job.target.stop(&job.cancel) {
                 Err(crate::manager::DeletionStopError::Cancelled) => Result::NotStarted,
                 Err(_) => Result::StopUnconfirmed,
-                Ok(running) if current(self, &job) => {
+                Ok(running) => {
                     was_running = running;
-                    let result = self
-                        .admin_runner
-                        .as_mut()
-                        .map_or(Result::NotStarted, |runner| {
-                            runner.regenerate_token(&job.request, &job.generation)
-                        });
-                    restart = result == Result::Updated
-                        && was_running
-                        && current(self, &job)
-                        && approved(self, &job)
-                        && current(self, &job);
-                    result
+                    if current(self, &job) {
+                        let result = self
+                            .admin_runner
+                            .as_mut()
+                            .map_or(Result::NotStarted, |runner| {
+                                runner.regenerate_token(&job.request, &job.generation)
+                            });
+                        restart = result == Result::Updated
+                            && was_running
+                            && current(self, &job)
+                            && approved(self, &job)
+                            && current(self, &job);
+                        result
+                    } else {
+                        Result::NotStarted
+                    }
                 }
-                Ok(_) => Result::NotStarted,
             }
         };
         RegenerationCompletion {
@@ -381,6 +413,85 @@ impl Controller {
             request: request.forget,
             outcome,
         });
+    }
+
+    pub(crate) fn recover_orphan(&mut self, mut request: OrphanRecoveryRequest) {
+        let id = request.forget.instance_id.clone();
+        let outcome = self.recover_orphan_steps(&mut request);
+        self.orphan_recovery = Some(Box::new(OrphanRecoveryReport {
+            origin: request.forget.origin,
+            instance_id: id,
+            outcome,
+        }));
+    }
+
+    fn recover_orphan_steps(
+        &mut self,
+        request: &mut OrphanRecoveryRequest,
+    ) -> OrphanRecoveryOutcome {
+        let Some(saved) = self.settings.clone() else {
+            return OrphanRecoveryOutcome::SettingsChanged;
+        };
+        let basis = Disk::Present(saved.clone());
+        if request.forget.op != AdminOp::Forget
+            || request.forget.encode().is_err()
+            || !self.orphan_recovery_current(request, &saved, &basis)
+        {
+            return if request.cancel.is_cancelled() {
+                OrphanRecoveryOutcome::Cancelled
+            } else {
+                OrphanRecoveryOutcome::SettingsChanged
+            };
+        }
+        if !request.target.exit_confirmed() {
+            return OrphanRecoveryOutcome::ExitUnconfirmed;
+        }
+        if request.cancel.is_cancelled() {
+            return OrphanRecoveryOutcome::Cancelled;
+        }
+        self.admin(request.forget.clone());
+        if !self.admin.as_ref().is_some_and(|report| {
+            report.request == request.forget
+                && matches!(
+                    report.outcome,
+                    AdminOutcome::Answered(AdminResult::Forgotten { .. })
+                )
+        }) {
+            return if request.cancel.is_cancelled() {
+                OrphanRecoveryOutcome::Cancelled
+            } else {
+                OrphanRecoveryOutcome::Forget
+            };
+        }
+        if !self.orphan_recovery_current(request, &saved, &basis)
+            || !request.target.exit_confirmed()
+        {
+            return if request.cancel.is_cancelled() {
+                OrphanRecoveryOutcome::Cancelled
+            } else {
+                OrphanRecoveryOutcome::SettingsChanged
+            };
+        }
+        match request.target.clear() {
+            RecordOutcome::Recorded => OrphanRecoveryOutcome::Done,
+            outcome => OrphanRecoveryOutcome::Intent(outcome),
+        }
+    }
+
+    fn orphan_recovery_current(
+        &self,
+        request: &OrphanRecoveryRequest,
+        saved: &Settings,
+        basis: &Disk,
+    ) -> bool {
+        let id = &request.forget.instance_id;
+        !request.cancel.is_cancelled()
+            && self.revision == request.revision
+            && self.invalid.is_none()
+            && self.present
+            && !saved.instances.iter().any(|instance| instance.id == *id)
+            && settings::read(&self.app_dir) == Ok(basis.clone())
+            && request.target.matches(id)
     }
 
     fn delete_steps(&mut self, request: &mut DeleteRequest) -> DeleteOutcome {

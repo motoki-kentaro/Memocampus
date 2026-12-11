@@ -1232,6 +1232,7 @@ fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
         "delete_failed_save_keeps_intent_and_exposes_retry",
         "delete_retry_converges_and_selects_the_remaining_instance",
         "delete_unknown_save_keeps_orphan_and_never_shows_success",
+        "orphan_intent_requires_explicit_recovery_and_keeps_empty_settings",
     ] {
         assert!(
             log.contains(&format!("selftest step={name} ok")),
@@ -1241,7 +1242,7 @@ fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
     assert!(!log.contains("FAIL"), "{log}");
     assert!(settings::load(&app).unwrap().instances.is_empty());
     let disk = fs::read_to_string(app.join("tray-deletions.json")).unwrap();
-    assert!(!disk.contains(A) && disk.contains(B), "{disk}");
+    assert!(!disk.contains(A) && !disk.contains(B), "{disk}");
     let admin = fs::read_to_string(deletion._dir.0.join("admin.jsonl")).unwrap();
     let forget_count = |id| {
         admin
@@ -1250,7 +1251,7 @@ fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
             .count()
     };
     assert_eq!(forget_count(A), 2, "{admin}");
-    assert_eq!(forget_count(B), 1, "{admin}");
+    assert_eq!(forget_count(B), 2, "{admin}");
 }
 
 /// Review round 2 (R2-01, R2-04, R2-05, R2-06, and the Access actions while a save's result is not

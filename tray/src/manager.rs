@@ -181,8 +181,34 @@ struct Board {
     recording: Pending,
     /// Completed deletions still block same-session ID reuse.
     deleted: Pending,
-    regenerating: HashMap<String, bool>,
+    orphan_recovering: Pending,
+    regenerating: HashMap<String, RegenerationGate>,
     slots: HashMap<Incarnation, Slot>,
+}
+
+#[derive(Debug, Clone)]
+enum RegenerationGate {
+    Active {
+        restart: bool,
+    },
+    AwaitingExit {
+        incarnation: Incarnation,
+        trackers: Vec<Arc<Tracker>>,
+    },
+    Recovered,
+}
+
+impl RegenerationGate {
+    fn blocks_start(&self) -> bool {
+        !matches!(self, Self::Recovered)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegenerationStatus {
+    Running,
+    AwaitingExit,
+    Recovered,
 }
 
 impl Board {
@@ -216,7 +242,11 @@ impl Board {
         if slot.retired {
             return Err(removed());
         }
-        if self.regenerating.contains_key(&slot.instance.id) {
+        if self
+            .regenerating
+            .get(&slot.instance.id)
+            .is_some_and(RegenerationGate::blocks_start)
+        {
             return Err(Discard::Superseded);
         }
         if let Some(code) = &self.unusable {
@@ -245,9 +275,42 @@ fn lock(board: &SharedBoard) -> MutexGuard<'_, Board> {
 }
 
 /// Shared with the operations thread for 2C-6D. Record before any deletion side effects.
+#[derive(Clone)]
 pub struct DeletionGate {
     board: SharedBoard,
     app_dir: PathBuf,
+}
+
+pub(crate) struct OrphanRecoveryTarget {
+    gate: DeletionGate,
+    id: String,
+    trackers: Vec<Arc<Tracker>>,
+}
+
+impl OrphanRecoveryTarget {
+    pub(crate) fn matches(&self, id: &str) -> bool {
+        let board = lock(&self.gate.board);
+        id == self.id
+            && !board.quitting
+            && board.unusable.is_none()
+            && !board.deletions_unavailable
+            && board.deletions.contains(id)
+            && board.orphan_recovering.contains(id)
+    }
+
+    pub(crate) fn exit_confirmed(&self) -> bool {
+        self.trackers.iter().all(|tracker| tracker.settled())
+    }
+
+    pub(crate) fn clear(&self) -> RecordOutcome {
+        self.gate.clear_completed(&self.id)
+    }
+}
+
+impl Drop for OrphanRecoveryTarget {
+    fn drop(&mut self) {
+        lock(&self.gate.board).orphan_recovering.remove(&self.id);
+    }
 }
 
 impl DeletionGate {
@@ -339,6 +402,44 @@ impl DeletionGate {
         }
         update.outcome
     }
+
+    pub(crate) fn orphan_ids(&self, saved_ids: &Pending) -> Vec<String> {
+        let board = lock(&self.board);
+        if board.quitting || board.deletions_unavailable || board.unusable.is_some() {
+            return Vec::new();
+        }
+        board.deletions.difference(saved_ids).cloned().collect()
+    }
+
+    pub(crate) fn begin_orphan_recovery(
+        &self,
+        id: &str,
+        saved_ids: &Pending,
+        trackers: Vec<Arc<Tracker>>,
+    ) -> Option<OrphanRecoveryTarget> {
+        if !is_instance_id(id) || saved_ids.contains(id) {
+            return None;
+        }
+        let mut board = lock(&self.board);
+        if board.quitting
+            || board.unusable.is_some()
+            || board.deletions_unavailable
+            || !board.deletions.contains(id)
+            || board.orphan_recovering.contains(id)
+            || board
+                .regenerating
+                .get(id)
+                .is_some_and(RegenerationGate::blocks_start)
+        {
+            return None;
+        }
+        board.orphan_recovering.insert(id.to_owned());
+        Some(OrphanRecoveryTarget {
+            gate: self.clone(),
+            id: id.to_owned(),
+            trackers,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,6 +455,7 @@ pub(crate) struct DeletionTarget {
     id: String,
     incarnation: Incarnation,
     stop: Option<StopReceipt>,
+    current: Arc<Tracker>,
     predecessors: Vec<Arc<Tracker>>,
 }
 
@@ -443,16 +545,26 @@ impl RegenerationTarget {
         lock(&self.target.gate.board)
             .regenerating
             .get(&self.target.id)
-            == Some(&true)
+            .is_some_and(|gate| matches!(gate, RegenerationGate::Active { restart: true }))
     }
 }
 
 impl Drop for RegenerationTarget {
     fn drop(&mut self) {
+        let mut board = lock(&self.target.gate.board);
         if self.release {
-            lock(&self.target.gate.board)
-                .regenerating
-                .remove(&self.target.id);
+            board.regenerating.remove(&self.target.id);
+        } else if !board.quitting {
+            let mut trackers = Vec::with_capacity(1 + self.target.predecessors.len());
+            trackers.push(Arc::clone(&self.target.current));
+            trackers.extend(self.target.predecessors.iter().cloned());
+            board.regenerating.insert(
+                self.target.id.clone(),
+                RegenerationGate::AwaitingExit {
+                    incarnation: self.target.incarnation,
+                    trackers,
+                },
+            );
         }
     }
 }
@@ -541,6 +653,7 @@ pub struct Status {
     pub snapshot: Snapshot,
     pub hold: Option<Hold>,
     pub deletion_block: Option<DeletionBlock>,
+    pub regeneration: Option<RegenerationStatus>,
     /// What its running server was started with, as far as it is known (Slice 2C-3, review round
     /// 1): decided under the board's lock, from the start the supervisor's report names.
     pub applied: AppliedSettings,
@@ -713,6 +826,39 @@ impl InstanceManager {
         lock(&self.board).deletions_unavailable
     }
 
+    pub(crate) fn orphan_intents(&self) -> Vec<String> {
+        if !self.loaded || self.quitting {
+            return Vec::new();
+        }
+        let saved_ids = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.removed)
+            .map(|entry| entry.saved.id.clone())
+            .collect::<Pending>();
+        self.deletion_gate().orphan_ids(&saved_ids)
+    }
+
+    pub(crate) fn begin_orphan_recovery(&self, id: &str) -> Option<OrphanRecoveryTarget> {
+        if !self.loaded || self.quitting || self.entry(id).is_some_and(|entry| !entry.removed) {
+            return None;
+        }
+        let trackers = self
+            .retiring
+            .iter()
+            .filter(|r| r.id == id)
+            .map(|r| Arc::clone(&r.tracker))
+            .collect::<Vec<_>>();
+        let saved_ids = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.removed)
+            .map(|entry| entry.saved.id.clone())
+            .collect::<Pending>();
+        self.deletion_gate()
+            .begin_orphan_recovery(id, &saved_ids, trackers)
+    }
+
     pub(crate) fn deletion_target(&self, id: &str) -> Option<DeletionTarget> {
         let entry = self.entry(id)?;
         if self.quitting || entry.removed || self.deletions_unavailable() {
@@ -722,6 +868,7 @@ impl InstanceManager {
             gate: self.deletion_gate(),
             id: id.into(),
             incarnation: entry.incarnation,
+            current: entry.supervisor.as_ref()?.tracker(),
             stop: Some(entry.supervisor.as_ref()?.stop_receipt()),
             predecessors: self.predecessors(id),
         })
@@ -743,11 +890,16 @@ impl InstanceManager {
         if board.quitting
             || board.unusable.is_some()
             || board.deletion_block(id).is_some()
-            || board.regenerating.contains_key(id)
+            || board
+                .regenerating
+                .get(id)
+                .is_some_and(RegenerationGate::blocks_start)
         {
             return None;
         }
-        board.regenerating.insert(id.into(), true);
+        board
+            .regenerating
+            .insert(id.into(), RegenerationGate::Active { restart: true });
         board
             .slots
             .get_mut(&entry.incarnation)
@@ -1108,7 +1260,11 @@ impl InstanceManager {
         if let Some(reason) = board.deletion_block(id) {
             return Err(Refusal::DeletionBlocked(reason));
         }
-        if board.regenerating.contains_key(id) {
+        if board
+            .regenerating
+            .get(id)
+            .is_some_and(RegenerationGate::blocks_start)
+        {
             return Err(Refusal::RegeneratingToken);
         }
         if let Some(hold) = entry.hold {
@@ -1157,7 +1313,9 @@ impl InstanceManager {
             return Err(Refusal::Quitting);
         }
         let entry = self.entry(id).ok_or(Refusal::UnknownInstance)?;
-        if let Some(restart) = lock(&self.board).regenerating.get_mut(id) {
+        if let Some(RegenerationGate::Active { restart }) =
+            lock(&self.board).regenerating.get_mut(id)
+        {
             *restart = false;
         }
         match (&entry.supervisor, entry.removed) {
@@ -1178,7 +1336,10 @@ impl InstanceManager {
             .filter(|entry| {
                 !entry.removed
                     && board.deletion_block(&entry.saved.id).is_none()
-                    && !board.regenerating.contains_key(&entry.saved.id)
+                    && !board
+                        .regenerating
+                        .get(&entry.saved.id)
+                        .is_some_and(RegenerationGate::blocks_start)
                     && entry.hold.is_none()
                     && entry.supervisor.is_some()
                     && !board
@@ -1214,7 +1375,11 @@ impl InstanceManager {
         lock(&self.board)
             .regenerating
             .values_mut()
-            .for_each(|restart| *restart = false);
+            .for_each(|gate| {
+                if let RegenerationGate::Active { restart } = gate {
+                    *restart = false;
+                }
+            });
         let mut asked = Vec::new();
         for entry in self.entries.iter().filter(|e| !e.removed) {
             if let Some(supervisor) = &entry.supervisor {
@@ -1265,6 +1430,7 @@ impl InstanceManager {
     /// never joined with the record of another. Nothing else is done under the lock: no Windows
     /// call, no message, no command, no file.
     pub fn statuses(&self) -> Vec<Status> {
+        self.reconcile_regeneration_recovery();
         let board = lock(&self.board);
         self.entries
             .iter()
@@ -1285,6 +1451,16 @@ impl InstanceManager {
                     snapshot: entry.snapshot.clone(),
                     hold: entry.hold,
                     deletion_block: board.deletion_block(&entry.saved.id),
+                    regeneration: board
+                        .regenerating
+                        .get(&entry.saved.id)
+                        .map(|gate| match gate {
+                            RegenerationGate::Active { .. } => RegenerationStatus::Running,
+                            RegenerationGate::AwaitingExit { .. } => {
+                                RegenerationStatus::AwaitingExit
+                            }
+                            RegenerationGate::Recovered => RegenerationStatus::Recovered,
+                        }),
                     applied,
                     restart_needed,
                     hosts_changed,
@@ -1296,6 +1472,39 @@ impl InstanceManager {
                 }
             })
             .collect()
+    }
+
+    fn reconcile_regeneration_recovery(&self) {
+        let mut board = lock(&self.board);
+        if board.quitting {
+            return;
+        }
+        let recovered = board
+            .regenerating
+            .iter()
+            .filter_map(|(id, gate)| {
+                let RegenerationGate::AwaitingExit {
+                    incarnation,
+                    trackers,
+                } = gate
+                else {
+                    return None;
+                };
+                let current_slot_matches = board
+                    .slots
+                    .get(incarnation)
+                    .is_some_and(|slot| slot.instance.id == *id);
+                let current_confirmed = trackers
+                    .first()
+                    .is_some_and(|tracker| tracker.child_exit_confirmed());
+                let predecessors_settled = trackers.iter().skip(1).all(|tracker| tracker.settled());
+                (current_slot_matches && current_confirmed && predecessors_settled)
+                    .then(|| id.clone())
+            })
+            .collect::<Vec<_>>();
+        for id in recovered {
+            board.regenerating.insert(id, RegenerationGate::Recovered);
+        }
     }
 
     pub fn is_quitting(&self) -> bool {

@@ -75,6 +75,7 @@ mod preview {
             snapshot,
             hold,
             deletion_block: None,
+            regeneration: None,
             applied,
             restart_needed: false,
             hosts_changed: false,
