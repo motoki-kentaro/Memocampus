@@ -742,10 +742,11 @@ async function startWorker({ host = swHost(), session = new Map(), local = new M
       await fire("committed", commit(tabId, documentId, url, options));
       await fire("completed", { tabId, frameId: 0, documentId, url, timeStamp: at(options.seconds ?? 0) + 500 });
     },
-    commitOnly: (tabId, documentId, url, options = {}) => {
+    commitOnly: async (tabId, documentId, url, options = {}) => {
       tabOf(tabId, options.incognito);
       frames[tabId] = documentId;
-      return fire("committed", commit(tabId, documentId, url, options));
+      if (starts) await fire("before", { tabId, frameId: 0, url, timeStamp: at(options.seconds ?? 0) + 100 });
+      await fire("committed", commit(tabId, documentId, url, options));
     },
     complete: (tabId, documentId, url) => fire("completed", { tabId, frameId: 0, documentId, url, timeStamp: at(1) }),
     history: (tabId, documentId, url, options = {}) => fire("historyState", history(tabId, documentId, url, options)),
@@ -799,7 +800,7 @@ test("end to end with the real host: navigations stored in a fresh schema 10 vau
   const os = await import("node:os");
   const { DatabaseSync } = await import("node:sqlite");
   const appDir = mkdtempSync(path.join(os.tmpdir(), "memocampus-nav-e2e-"));
-  const env = { ...process.env, MEMOCAMPUS_APP_DIR: appDir };
+  const env = { ...process.env, MEMOCAMPUS_APP_DIR: appDir, LOCALAPPDATA: path.join(appDir, "localappdata") };
   delete env.MEMOCAMPUS_DB;
   const call = (message) =>
     new Promise((resolve, reject) => {
@@ -1301,7 +1302,7 @@ test("end to end without SPA visits: no private title or page in the vault or MC
   const os = await import("node:os");
   const { DatabaseSync } = await import("node:sqlite");
   const appDir = mkdtempSync(path.join(os.tmpdir(), "memocampus-audit-e2e-"));
-  const env = { ...process.env, MEMOCAMPUS_APP_DIR: appDir };
+  const env = { ...process.env, MEMOCAMPUS_APP_DIR: appDir, LOCALAPPDATA: path.join(appDir, "localappdata") };
   delete env.MEMOCAMPUS_DB;
   // The worker keeps delivering in the background; at the end no new host is started and the running
   // ones are awaited, so the temporary directory (their working directory) can be removed.
@@ -1344,7 +1345,7 @@ test("end to end without SPA visits: no private title or page in the vault or MC
       }
       return [{ documentId: options.target.documentIds[0], frameId: 0, result: rawPage(A, abaWhileReading ? PRIVATE_TITLE : "Public A") }];
     };
-    worker = await startWorker({ transport: call, readPage });
+    worker = await startWorker({ transport: call, local: new Map([["profileScope", REAL_SCOPE]]), readPage, starts: true });
     // Tab 1: a pristine document (title and page kept), then the same URL read during an ABA.
     await worker.document(1, "a1", A, { transitionType: "typed" });
     abaWhileReading = true;
@@ -1354,7 +1355,8 @@ test("end to end without SPA visits: no private title or page in the vault or MC
     await worker.document(2, "b1", A, { transitionType: "typed", seconds: 2 });
     await worker.history(2, "b1", NEVER, { seconds: 3 });
     await worker.document(2, "b2", C, { seconds: 4 });
-    // Tab 3: committed at D, moved to C by pushState before completing (audit F-3).
+    // Tab 3: onBeforeNavigate/commit at D, then pushState to C before onCompleted (audit F-3).
+    // The completed visit is retained at C, but its stale D navigation and title are omitted.
     await worker.document(3, "c0", B, { transitionType: "typed", seconds: 5 });
     await worker.commitOnly(3, "c1", D, { seconds: 6 });
     await worker.history(3, "c1", C, { seconds: 7 });
@@ -1384,6 +1386,7 @@ test("end to end without SPA visits: no private title or page in the vault or MC
           [B, "Title 3", "document", null],
           [C, "", null, null],
         ],
+        "F-3 keeps the moved document visit but omits the stale navigation and title",
       );
       assert.equal(rows[1].page, 0, "the read during the ABA is not stored");
       assert.deepEqual({ ...db.prepare("SELECT title, og_title FROM page_metadata WHERE url = ?").get(A) }, { title: "Public A", og_title: "Public A og" }, "A's stored page is a pristine read");
@@ -1397,8 +1400,8 @@ test("end to end without SPA visits: no private title or page in the vault or MC
     }
 
     // Issue #51: a new vault is pending; MCP reads it only after the side panel's confirmation.
-    await confirmPublication(call);
-    const mcp = startMcp(MCP_BIN, ["--vault", vault], { env });
+    const args = await confirmPublication(call, HOST_BIN, env);
+    const mcp = startMcp(MCP_BIN, args, { env });
     const { rpc } = mcp;
     try {
       await mcp.initialize("audit-e2e");

@@ -118,6 +118,7 @@ const REVIEWED = [
   ["native-host/src/mcp_publication.rs", "dotdot-literal", "../x", "a hostile instance id in an approvals file, refused"],
   ["native-host/src/mcp_publication.rs", "dotdot-literal", "..", "a hostile instance id the parser must refuse"],
   ["native-host/src/mcp_publication.rs", "dotdot-literal", "0f8fad5b-d9cb-469f-a165-70867728950e\\..", "a hostile instance id the parser must refuse"],
+  ["native-host/src/mcp_admin_tests.rs", "dotdot-literal", "..", "an invalid instance id the management parser must refuse"],
   ["page-extract/tests/integration.rs", "manifest-dir-dynamic", "page-extract/tests/fixtures/chrome then .join(name)", "fixture(name): names are literals in this crate (checked below)"],
   ["page-extract/tests/quality.rs", "manifest-dir-dynamic", "page-extract/tests/fixtures/chrome then .join(name)", "fixture(name): names are literals in this crate (checked below)"],
   ["page-extract/tests/tokenizer.rs", "manifest-dir-dynamic", "page-extract/tests/fixtures/chrome then .join(name)", "fixture(name): names are literals in this crate (checked below)"],

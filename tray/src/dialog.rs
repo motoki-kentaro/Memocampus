@@ -366,7 +366,10 @@ pub(crate) fn orphan_recovery_matches_current(generation: u64, id: &str) -> bool
             && gui.confirm.is_none()
             && !gui.admin_requesting
             && gui.saving.is_none();
-        allowed && model::orphan_recovery_target_matches(shot, id) && displayed == Some(id)
+        allowed
+            && model::orphan_recovery_target_matches(shot, id)
+            && displayed == Some(id)
+            && gui.orphan_recovery_target_if_notice_visible() == Some(id)
     })
     .unwrap_or(false)
 }
@@ -378,11 +381,15 @@ fn capture_orphan_recovery(dialog: HWND) {
     }
     let ask = with_gui(|gui| {
         let shot = gui.snapshot.as_ref()?;
-        let id = displayed_orphan_target_for_generation(
+        let displayed = displayed_orphan_target_for_generation(
             generation,
             CURRENT_GENERATION.load(Ordering::SeqCst),
             shot,
         )?;
+        let id = gui.orphan_recovery_target_if_notice_visible()?;
+        if displayed != id {
+            return None;
+        }
         let allowed = shot.controller == model::ControllerHealth::Live
             && shot.edit.writable == Writable::Yes
             && !shot.admin.busy
@@ -1921,11 +1928,7 @@ impl Gui {
         }
         let idle = self.message.is_none() && self.saving.is_none() && self.confirm.is_none();
         if idle {
-            if let Some(notice) = self
-                .snapshot
-                .as_ref()
-                .and_then(|shot| model::orphan_notice(shot, self.lang))
-            {
+            if let Some(notice) = self.orphan_notice_if_visible() {
                 return notice;
             }
         }
@@ -1943,6 +1946,22 @@ impl Gui {
             self.writable,
             self.draft.as_ref(),
         )
+    }
+
+    /// The orphan notice and its target are a single UI contract: actions are available only
+    /// while this exact notice wins the notice area's existing priority rules.
+    fn orphan_notice_if_visible(&self) -> Option<String> {
+        let shot = self.snapshot.as_ref()?;
+        let idle = self.message.is_none() && self.saving.is_none() && self.confirm.is_none();
+        orphan_notice_has_priority(shot, self.lang, idle)
+            .then(|| model::orphan_notice(shot, self.lang))
+            .flatten()
+    }
+
+    fn orphan_recovery_target_if_notice_visible(&self) -> Option<&str> {
+        let shot = self.snapshot.as_ref()?;
+        let idle = self.message.is_none() && self.saving.is_none() && self.confirm.is_none();
+        orphan_recovery_target_if_notice_visible(shot, self.lang, idle)
     }
 
     /// The texts that changed: the status line, the empty page's text, the draft's line, and the
@@ -2201,9 +2220,7 @@ impl Gui {
             (self.empty, !has),
             (
                 self.recover,
-                self.snapshot
-                    .as_ref()
-                    .is_some_and(|shot| !shot.orphan_ids.is_empty()),
+                self.orphan_recovery_target_if_notice_visible().is_some(),
             ),
         ];
         for (at, rows) in self.pages.iter().enumerate() {
@@ -2266,15 +2283,15 @@ impl Gui {
             (self.discard, can_save && selected_new),
             (
                 self.recover,
-                self.snapshot.as_ref().is_some_and(|shot| {
-                    !shot.orphan_ids.is_empty()
-                        && !shot.orphan_recovery_busy
-                        && shot.controller == model::ControllerHealth::Live
-                        && shot.edit.writable == Writable::Yes
-                        && !shot.admin.busy
-                        && !shot.deleting
-                        && shot.deletions_available
-                }) && !dirty
+                self.orphan_recovery_target_if_notice_visible().is_some()
+                    && self.snapshot.as_ref().is_some_and(|shot| {
+                        shot.controller == model::ControllerHealth::Live
+                            && shot.edit.writable == Writable::Yes
+                            && !shot.admin.busy
+                            && !shot.deleting
+                            && shot.deletions_available
+                    })
+                    && !dirty
                     && !self.admin_requesting
                     && self.saving.is_none()
                     && self.confirm.is_none(),
@@ -2416,6 +2433,22 @@ impl Gui {
         plan.enables.extend(self.changed_enables());
         publish_probe(self);
     }
+}
+
+fn orphan_notice_has_priority(snapshot: &DialogSnapshot, lang: Lang, idle: bool) -> bool {
+    !(snapshot.deleting && model::deletion_notice(snapshot, lang).is_some())
+        && idle
+        && model::orphan_notice(snapshot, lang).is_some()
+}
+
+fn orphan_recovery_target_if_notice_visible(
+    snapshot: &DialogSnapshot,
+    lang: Lang,
+    idle: bool,
+) -> Option<&str> {
+    orphan_notice_has_priority(snapshot, lang, idle)
+        .then(|| model::displayed_orphan_target(snapshot))
+        .flatten()
 }
 
 /// Runs `f` on the window's state, unless it is borrowed now (then this is a call from inside one
@@ -4823,6 +4856,35 @@ mod tests {
         );
         assert_eq!(take_orphan_recovery(9).unwrap().generation, 9);
         clear_orphan_recovery(9);
+    }
+
+    #[test]
+    fn hidden_orphan_notice_does_not_capture_recovery_even_if_id_remains_in_snapshot() {
+        let mut snapshot = model::snapshot(
+            Vec::new(),
+            crate::view::SettingsNote::InForce,
+            model::ControllerHealth::Live,
+            true,
+        );
+        snapshot.orphan_ids = vec!["0f8fad5b-d9cb-469f-a165-70867728950e".into()];
+        assert!(orphan_notice_has_priority(&snapshot, Lang::En, true));
+        assert!(!orphan_notice_has_priority(&snapshot, Lang::En, false));
+        assert_eq!(
+            orphan_recovery_target_if_notice_visible(&snapshot, Lang::En, true),
+            Some("0f8fad5b-d9cb-469f-a165-70867728950e")
+        );
+        assert_eq!(
+            orphan_recovery_target_if_notice_visible(&snapshot, Lang::En, false),
+            None,
+            "a direct WM_COMMAND cannot capture an ID hidden by another notice"
+        );
+        assert_eq!(
+            model::displayed_orphan_target(&snapshot),
+            Some("0f8fad5b-d9cb-469f-a165-70867728950e"),
+            "an ID in the model is not actionable while a different notice is visible"
+        );
+        snapshot.orphan_recovery_busy = true;
+        assert!(!orphan_notice_has_priority(&snapshot, Lang::En, true));
     }
 
     /// Review round 2 (R2-04): an event of another generation never takes, nor drops, the request

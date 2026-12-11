@@ -8,7 +8,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { confirmPublication, startMcp } from "./real-processes.js";
+import { confirmPublication, scopedForHost, startMcp } from "./real-processes.js";
 
 const HOST_BIN = process.env.MEMOCAMPUS_TEST_HOST;
 const MCP_BIN = process.env.MEMOCAMPUS_TEST_MCP;
@@ -26,7 +26,7 @@ test("end to end with the real host and MCP: a URL hidden, published, deleted; a
   const os = await import("node:os");
   const { DatabaseSync } = await import("node:sqlite");
   const appDir = mkdtempSync(path.join(os.tmpdir(), "memocampus-items-e2e-"));
-  const env = { ...process.env, MEMOCAMPUS_APP_DIR: appDir };
+  const env = { ...process.env, MEMOCAMPUS_APP_DIR: appDir, LOCALAPPDATA: path.join(appDir, "localappdata") };
   delete env.MEMOCAMPUS_DB;
   const call = (message) =>
     new Promise((resolve, reject) => {
@@ -39,7 +39,7 @@ test("end to end with the real host and MCP: a URL hidden, published, deleted; a
         if (out.length < 4) return reject(new Error("no answer"));
         resolve(JSON.parse(out.subarray(4, 4 + out.readUInt32LE(0)).toString("utf8")));
       });
-      const body = Buffer.from(JSON.stringify(message), "utf8");
+      const body = Buffer.from(JSON.stringify(scopedForHost(message)), "utf8");
       const length = Buffer.alloc(4);
       length.writeUInt32LE(body.length);
       child.stdin.end(Buffer.concat([length, body]));
@@ -63,7 +63,7 @@ test("end to end with the real host and MCP: a URL hidden, published, deleted; a
     return {
       send: (message) => new Promise((resolve) => {
         waiting.push(resolve);
-        const body = Buffer.from(JSON.stringify(message), "utf8");
+        const body = Buffer.from(JSON.stringify(scopedForHost(message)), "utf8");
         const length = Buffer.alloc(4);
         length.writeUInt32LE(body.length);
         child.stdin.write(Buffer.concat([length, body]));
@@ -71,7 +71,7 @@ test("end to end with the real host and MCP: a URL hidden, published, deleted; a
       close: () => child.kill(),
     };
   };
-  const vault = path.join(appDir, "memocampus.sqlite3");
+  const vault = path.join(appDir, "profiles", "7d444840-9dc0-41f1-8f2a-1c4a3d5b6e7f", "memocampus.sqlite3");
   let mcp;
   let port;
   try {
@@ -92,8 +92,8 @@ test("end to end with the real host and MCP: a URL hidden, published, deleted; a
     }
 
     // Issue #51: a new vault is pending; MCP reads it only after the side panel's confirmation.
-    await confirmPublication(call);
-    mcp = startMcp(MCP_BIN, ["--vault", vault], { env });
+    const args = await confirmPublication(call, HOST_BIN, env);
+    mcp = startMcp(MCP_BIN, args, { env });
     const { rpc } = mcp;
     await mcp.initialize("items-e2e");
     const visible = async () => {

@@ -2017,6 +2017,10 @@ fn every_instance_has_its_own_token_and_port_and_none_is_taken_over() {
         assert_eq!(post(&second, &second_token, &stats).status, 200);
         assert_eq!(post(&second, &renewed, &stats).status, 401);
         assert!(restarted.stop().0.success());
+    } else {
+        eprintln!(
+            "SKIP native-host token regeneration integration: set MEMOCAMPUS_TEST_NATIVE_HOST"
+        );
     }
     let (status, _) = second.stop();
     assert!(status.success());

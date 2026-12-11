@@ -172,6 +172,64 @@ header, in the query), Origin and Host refusals, loopback-only listening and a u
 requests during host writes, Ctrl+Break and restart on the same port. Unit tests for the token and the listen address.
 Mutation run: 15 of 16 security mutants killed; the survivor removes rmcp's own Origin check, which the gate makes redundant.
 
+### 8.1 Cross-crate verification for a published Instance
+
+The HTTP token rotation regression in `tests/http_mcp.rs` is opt-in for the real Native Host. Its
+ordinary HTTP checks still run without a Host; the cross-crate token rotation portion prints an
+explicit `SKIP` line when `MEMOCAMPUS_TEST_NATIVE_HOST` is unset. When set, an unusable executable
+path fails the test at process start and is never treated as a skip.
+
+For a Windows PowerShell verification, build the Host and MCP Server in both profiles, then run the
+HTTP integration test with the matching Host executable:
+
+```powershell
+cargo build --locked --manifest-path native-host/Cargo.toml
+cargo build --locked --manifest-path mcp-server/Cargo.toml
+$env:MEMOCAMPUS_TEST_NATIVE_HOST = (Resolve-Path native-host/target/debug/memocampus-native-host.exe).Path
+cargo test --locked --manifest-path mcp-server/Cargo.toml --test http_mcp every_instance_has_its_own_token_and_port_and_none_is_taken_over -- --exact --nocapture
+cargo build --locked --release --manifest-path native-host/Cargo.toml
+cargo build --locked --release --manifest-path mcp-server/Cargo.toml
+$env:MEMOCAMPUS_TEST_NATIVE_HOST = (Resolve-Path native-host/target/release/memocampus-native-host.exe).Path
+cargo test --locked --release --manifest-path mcp-server/Cargo.toml --test http_mcp every_instance_has_its_own_token_and_port_and_none_is_taken_over -- --exact --nocapture
+Remove-Item Env:MEMOCAMPUS_TEST_NATIVE_HOST
+```
+
+The successful test output includes the full test name; the variable must be set for each run and
+the test must not print its `SKIP` line. To verify the negative case, set it to a nonexistent path:
+the same named test must fail (not skip). The Rust test uses only its isolated temporary app
+directory, synthetic vaults and loopback server.
+
+For the existing Extension-to-Host and MCP process tests, set `MEMOCAMPUS_TEST_HOST` and
+`MEMOCAMPUS_TEST_MCP` to the matching built executables and run the explicitly listed tracked test
+files (the opt-in Node tests print their names and Node reports skip reasons when either variable
+is absent). These tests create a temporary `MEMOCAMPUS_APP_DIR`, matching isolated
+`LOCALAPPDATA`, Profile scope and synthetic Vault; the fixed MCP launch includes the Instance ID
+and Vault target, and approval is granted through `--mcp-admin`.
+
+Run the regular tracked Node tests without including an untracked installer test, then run the
+existing opt-in integration files with the Debug executables:
+
+```powershell
+$tracked = @(git ls-files 'tests/**/*.test.js')
+$tracked = @($tracked | Where-Object { $_ -ne 'tests/installer/e2e-harness.test.js' })
+node --import ./tests/extension/i18n-setup.js --test $tracked
+$env:MEMOCAMPUS_TEST_HOST = (Resolve-Path native-host/target/debug/memocampus-native-host.exe).Path
+$env:MEMOCAMPUS_TEST_MCP = (Resolve-Path mcp-server/target/debug/memocampus-mcp.exe).Path
+node --import ./tests/extension/i18n-setup.js --test --test-concurrency=1 `
+  tests/extension/mcp-process.test.js tests/extension/vault-items.test.js `
+  tests/extension/page-process.test.js tests/extension/onboarding-process.test.js `
+  tests/extension/navigation.test.js
+Remove-Item Env:MEMOCAMPUS_TEST_HOST,Env:MEMOCAMPUS_TEST_MCP
+```
+
+The Node runner's summary reports each opted-in test as executed, or gives the environment-variable
+reason for a skip. A supplied but unusable executable fails when spawned. The regular tracked run
+above intentionally omits only the pre-existing untracked `tests/installer/e2e-harness.test.js`.
+
+Tray `ui_process` checks, including Recovery and deletion GUI selftests, should run serially with
+`--test-threads=1`. The five real-Run-key tests remain excluded under their existing names. No OS
+logoff or shutdown is part of this verification.
+
 ## 9. Remaining risks
 
 - Plain HTTP on loopback: any process of any user on this computer can connect, and only the token keeps it out. A process

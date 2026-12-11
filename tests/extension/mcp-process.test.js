@@ -6,7 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { ProcessFailure, confirmPublication, startMcp, seedLegacyPolicy } from "./real-processes.js";
+import { activeMcpArgs, activeSelectionGeneration, ProcessFailure, confirmPublication, revokeMcpInstance, scopedForHost, startMcp, seedLegacyPolicy, startRecordingFor } from "./real-processes.js";
 
 const NODE = process.execPath;
 const stub = (source) => [NODE, ["-e", source]];
@@ -85,7 +85,7 @@ test("end to end with the real host and MCP: a new vault is refused until confir
   const { mkdtempSync, rmSync } = await import("node:fs");
   const os = await import("node:os");
   const appDir = mkdtempSync(path.join(os.tmpdir(), "memocampus-mcp-gate-e2e-"));
-  const env = { ...process.env, MEMOCAMPUS_APP_DIR: appDir };
+  const env = { ...process.env, MEMOCAMPUS_APP_DIR: appDir, LOCALAPPDATA: path.join(appDir, "localappdata") };
   delete env.MEMOCAMPUS_DB;
   const call = (message) =>
     new Promise((resolve, reject) => {
@@ -98,12 +98,12 @@ test("end to end with the real host and MCP: a new vault is refused until confir
         if (out.length < 4) return reject(new Error("no answer"));
         resolve(JSON.parse(out.subarray(4, 4 + out.readUInt32LE(0)).toString("utf8")));
       });
-      const body = Buffer.from(JSON.stringify(message), "utf8");
+      const body = Buffer.from(JSON.stringify(scopedForHost(message)), "utf8");
       const length = Buffer.alloc(4);
       length.writeUInt32LE(body.length);
       child.stdin.end(Buffer.concat([length, body]));
     });
-  const vault = path.join(appDir, "memocampus.sqlite3");
+  const vault = path.join(appDir, "profiles", "7d444840-9dc0-41f1-8f2a-1c4a3d5b6e7f", "memocampus.sqlite3");
   const servers = [];
   const start = (args) => {
     const mcp = startMcp(MCP_BIN, args, { env, timeoutMs: 15_000 });
@@ -114,25 +114,23 @@ test("end to end with the real host and MCP: a new vault is refused until confir
     seedLegacyPolicy(appDir);
     const created = await call({ type: "vault_create", requestId: "c", useDefault: true });
     assert.equal(created.status.publication, "pending");
+    const args = await activeMcpArgs(call);
 
-    // Pending: the server refuses to start, with a fixed path and following the active vault.
-    for (const args of [["--vault", vault], []]) {
-      const error = await failure(start(args).initialize("gate-e2e"));
-      assert.equal(error.kind, "exited", String(error));
-      assert.equal(error.code, 2);
-      assert.match(error.stderr, /vault refused: vault_publication_pending/);
-    }
+    // Pending: the fixed Instance/Vault pair is refused until that Instance is approved.
+    const error = await failure(start(args).initialize("gate-e2e"));
+    assert.equal(error.kind, "exited", String(error));
+    assert.equal(error.code, 2);
+    assert.match(error.stderr, /vault refused: vault_publication_pending/);
 
     // Confirmed: served.
-    const token = await confirmPublication(call);
-    const mcp = start([]);
+    const approvedArgs = await confirmPublication(call, HOST_BIN, env);
+    const mcp = start(approvedArgs);
     await mcp.initialize("gate-e2e");
     const listed = await mcp.request("tools/call", { name: "memocampus_search_visits", arguments: { query: "" } });
     assert.notEqual(listed.isError, true, JSON.stringify(listed));
 
     // Revoked in the side panel: the running server refuses the next call.
-    const revoked = await call({ type: "vault_publication_revoke", requestId: "r", expectedVaultToken: token });
-    assert.equal(revoked.status.publication, "pending");
+    assert.equal((await revokeMcpInstance(HOST_BIN, env)).outcome, "ok");
     const refused = await mcp.rpc("tools/call", { name: "memocampus_search_visits", arguments: { query: "" } });
     assert.match(JSON.stringify(refused), /vault_publication_pending/);
   } finally {
@@ -146,7 +144,7 @@ test("end to end with the real host and MCP: an encrypted vault written by the h
   const { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } = await import("node:fs");
   const os = await import("node:os");
   const appDir = mkdtempSync(path.join(os.tmpdir(), "memocampus-mcp-enc-e2e-"));
-  const env = { ...process.env, MEMOCAMPUS_APP_DIR: appDir };
+  const env = { ...process.env, MEMOCAMPUS_APP_DIR: appDir, LOCALAPPDATA: path.join(appDir, "localappdata") };
   delete env.MEMOCAMPUS_DB;
   const call = (message) =>
     new Promise((resolve, reject) => {
@@ -159,7 +157,7 @@ test("end to end with the real host and MCP: an encrypted vault written by the h
         if (out.length < 4) return reject(new Error("no answer"));
         resolve(JSON.parse(out.subarray(4, 4 + out.readUInt32LE(0)).toString("utf8")));
       });
-      const body = Buffer.from(JSON.stringify({ requestId: "r", ...message }), "utf8");
+      const body = Buffer.from(JSON.stringify(scopedForHost({ requestId: "r", ...message })), "utf8");
       const length = Buffer.alloc(4);
       length.writeUInt32LE(body.length);
       child.stdin.end(Buffer.concat([length, body]));
@@ -168,6 +166,7 @@ test("end to end with the real host and MCP: an encrypted vault written by the h
   const servers = [];
   try {
     seedLegacyPolicy(appDir);
+    startRecordingFor(appDir);
     const begun = await call({ type: "vault_create_encrypted", path: vault });
     assert.equal(begun.ok, true, JSON.stringify(begun));
     assert.match(begun.recoverySpell, /^[A-Za-z0-9_-]{43}$/);
@@ -177,12 +176,15 @@ test("end to end with the real host and MCP: an encrypted vault written by the h
     assert.equal(created.ok, true, JSON.stringify(created));
     assert.equal(created.status.mode, "encrypted");
     assert.equal(created.status.publication, "pending");
+    const selectionGeneration = await activeSelectionGeneration(call);
     for (const [id, url, title] of [
       ["v1", "https://public.test/encrypted-row", "Public encrypted row"],
       ["v2", "https://accounts.google.com/CANARY", "CANARY private title"],
     ]) {
-      const ack = await call({ type: "visit", id, url, title, incognito: false, visitedAt: "2026-11-09T10:00:00.000Z" });
+      const occurredAt = new Date().toISOString();
+      const ack = await call({ type: "visit", id, url, title, incognito: false, selectionGeneration, recordingOccurredAt: occurredAt, visitedAt: occurredAt });
       assert.equal(ack.ok, true, JSON.stringify(ack));
+      assert.equal(ack.dropped, id === "v1" ? undefined : "policy", JSON.stringify(ack));
     }
     // At rest: neither the rows nor the spell are readable in any file of the app directory.
     for (const name of readdirSync(appDir, { recursive: true })) {
@@ -193,10 +195,10 @@ test("end to end with the real host and MCP: an encrypted vault written by the h
       assert.equal(bytes.includes(spell), false, file);
     }
 
-    const pending = await failure(startMcpServer(servers, env, []).initialize("enc-e2e"));
+    const pending = await failure((await startMcpServer(servers, env, call)).initialize("enc-e2e"));
     assert.match(pending.stderr, /vault refused: vault_publication_pending/);
-    await confirmPublication(call);
-    const mcp = startMcpServer(servers, env, []);
+    await confirmPublication(call, HOST_BIN, env);
+    const mcp = await startMcpServer(servers, env, call);
     await mcp.initialize("enc-e2e");
     const found = await mcp.request("tools/call", { name: "memocampus_search_visits", arguments: { query: "" } });
     const text = JSON.stringify(found);
@@ -209,7 +211,8 @@ test("end to end with the real host and MCP: an encrypted vault written by the h
   }
 });
 
-function startMcpServer(servers, env, args) {
+async function startMcpServer(servers, env, argsOrCall) {
+  const args = typeof argsOrCall === "function" ? await activeMcpArgs(argsOrCall) : argsOrCall;
   const mcp = startMcp(MCP_BIN, args, { env, timeoutMs: 15_000 });
   servers.push(mcp);
   return mcp;
@@ -222,7 +225,7 @@ test("end to end with the real host and MCP: a password backup of an encrypted v
   const root = mkdtempSync(path.join(os.tmpdir(), "memocampus-restore-e2e-"));
   // Two app directories: this PC and a new PC (no config, no key store entry of the first).
   const caller = (appDir) => {
-    const env = { ...process.env, MEMOCAMPUS_APP_DIR: appDir };
+    const env = { ...process.env, MEMOCAMPUS_APP_DIR: appDir, LOCALAPPDATA: path.join(appDir, "localappdata") };
     delete env.MEMOCAMPUS_DB;
     const call = (message) =>
       new Promise((resolve, reject) => {
@@ -235,7 +238,7 @@ test("end to end with the real host and MCP: a password backup of an encrypted v
           if (out.length < 4) return reject(new Error("no answer"));
           resolve(JSON.parse(out.subarray(4, 4 + out.readUInt32LE(0)).toString("utf8")));
         });
-        const body = Buffer.from(JSON.stringify({ requestId: "r", ...message }), "utf8");
+        const body = Buffer.from(JSON.stringify(scopedForHost({ requestId: "r", ...message })), "utf8");
         const length = Buffer.alloc(4);
         length.writeUInt32LE(body.length);
         child.stdin.end(Buffer.concat([length, body]));
@@ -249,11 +252,15 @@ test("end to end with the real host and MCP: a password backup of an encrypted v
   const servers = [];
   try {
     seedLegacyPolicy(first.env.MEMOCAMPUS_APP_DIR);
+    startRecordingFor(first.env.MEMOCAMPUS_APP_DIR);
     const begun = await first.call({ type: "vault_create_encrypted", path: path.join(root, "enc.sqlite3") });
     const spell = begun.recoverySpell;
     assert.equal((await first.call({ type: "vault_create_encrypted_commit", recoverySpell: spell })).ok, true);
-    const ack = await first.call({ type: "visit", id: "v1", url: "https://public.test/restored-row", title: "Restored row", incognito: false, visitedAt: "2026-11-09T10:00:00.000Z" });
+    const selectionGeneration = await activeSelectionGeneration(first.call);
+    const occurredAt = new Date().toISOString();
+    const ack = await first.call({ type: "visit", id: "v1", url: "https://public.test/restored-row", title: "Restored row", incognito: false, selectionGeneration, recordingOccurredAt: occurredAt, visitedAt: occurredAt });
     assert.equal(ack.ok, true, JSON.stringify(ack));
+    assert.equal(ack.dropped, undefined, JSON.stringify(ack));
     const shown = await first.call({ type: "vault_status" });
     const backedUp = await first.call({ type: "vault_backup", expectedVaultToken: shown.status.vaultToken, directory: backups, protection: "password", password: "e2e password", recoverySpell: spell });
     assert.equal(backedUp.ok, true, JSON.stringify(backedUp));
@@ -263,6 +270,7 @@ test("end to end with the real host and MCP: a password backup of an encrypted v
 
     // The new PC: a policy of its own is ready, which must not publish the restored vault.
     seedLegacyPolicy(second.env.MEMOCAMPUS_APP_DIR);
+    startRecordingFor(second.env.MEMOCAMPUS_APP_DIR);
     const inspected = await second.call({ type: "vault_restore_inspect", path: backedUp.backupPath });
     assert.deepEqual([inspected.format, inspected.needsPassword, inspected.needsSpell], ["D", true, true]);
     const target = path.join(root, "restored.sqlite3");
@@ -272,10 +280,10 @@ test("end to end with the real host and MCP: a password backup of an encrypted v
     assert.equal(restored.status.state, "not_configured", "restored, not active yet");
     const activated = await second.call({ type: "vault_restore_activate", expectedVaultToken: restored.vaultToken });
     assert.equal(activated.status.publication, "pending");
-    const pending = await failure(startMcpServer(servers, second.env, []).initialize("restore-e2e"));
+    const pending = await failure(startMcpServer(servers, second.env, ["--instance", "0f8fad5b-d9cb-469f-a165-70867728950e", "--vault", target]).then((mcp) => mcp.initialize("restore-e2e")));
     assert.match(pending.stderr, /vault refused: vault_publication_pending/);
-    await confirmPublication(second.call);
-    const mcp = startMcpServer(servers, second.env, []);
+    await confirmPublication(second.call, HOST_BIN, second.env);
+    const mcp = await startMcpServer(servers, second.env, second.call);
     await mcp.initialize("restore-e2e");
     const found = JSON.stringify(await mcp.request("tools/call", { name: "memocampus_search_visits", arguments: { query: "" } }));
     assert.match(found, /restored-row/);
@@ -297,7 +305,7 @@ test("end to end with the real host and MCP: a plain vault converted to encrypte
   const { existsSync, mkdtempSync, readFileSync, rmSync } = await import("node:fs");
   const os = await import("node:os");
   const root = mkdtempSync(path.join(os.tmpdir(), "memocampus-convert-e2e-"));
-  const env = { ...process.env, MEMOCAMPUS_APP_DIR: path.join(root, "app") };
+    const env = { ...process.env, MEMOCAMPUS_APP_DIR: path.join(root, "app"), LOCALAPPDATA: path.join(root, "app", "localappdata") };
   delete env.MEMOCAMPUS_DB;
   const call = (message) =>
     new Promise((resolve, reject) => {
@@ -310,25 +318,29 @@ test("end to end with the real host and MCP: a plain vault converted to encrypte
         if (out.length < 4) return reject(new Error("no answer"));
         resolve(JSON.parse(out.subarray(4, 4 + out.readUInt32LE(0)).toString("utf8")));
       });
-      const body = Buffer.from(JSON.stringify({ requestId: "r", ...message }), "utf8");
+      const body = Buffer.from(JSON.stringify(scopedForHost({ requestId: "r", ...message })), "utf8");
       const length = Buffer.alloc(4);
       length.writeUInt32LE(body.length);
       child.stdin.end(Buffer.concat([length, body]));
     });
   const visit = async (id, url) => {
-    const ack = await call({ type: "visit", id, url, title: `title ${id}`, incognito: false, visitedAt: "2026-11-10T10:00:00.000Z" });
+    const selectionGeneration = await activeSelectionGeneration(call);
+    const occurredAt = new Date().toISOString();
+    const ack = await call({ type: "visit", id, url, title: `title ${id}`, incognito: false, selectionGeneration, recordingOccurredAt: occurredAt, visitedAt: occurredAt });
     assert.equal(ack.ok, true, JSON.stringify(ack));
+    assert.equal(ack.dropped, url === "https://accounts.google.com/CANARY" ? "policy" : undefined, JSON.stringify(ack));
   };
   const servers = [];
   try {
     seedLegacyPolicy(env.MEMOCAMPUS_APP_DIR);
+    startRecordingFor(env.MEMOCAMPUS_APP_DIR);
     const plain = path.join(root, "plain.sqlite3");
     assert.equal((await call({ type: "vault_create", path: plain })).ok, true);
     await visit("v1", "https://public.test/converted-row");
     await visit("v2", "https://accounts.google.com/CANARY");
-    await confirmPublication(call);
+    await confirmPublication(call, HOST_BIN, env);
     const shown = await call({ type: "vault_status" });
-    assert.equal(shown.status.publication, "confirmed");
+    assert.equal(shown.status.state, "ready");
 
     const encrypted = path.join(root, "encrypted.sqlite3");
     const started = await call({ type: "vault_convert_start", direction: "encrypt", expectedVaultToken: shown.status.vaultToken, path: encrypted });
@@ -342,10 +354,10 @@ test("end to end with the real host and MCP: a plain vault converted to encrypte
     assert.equal(activated.status.mode, "encrypted");
     assert.equal(activated.status.publication, "pending", "the source's publication is not inherited");
     // MCP refuses the new vault until the user confirms it.
-    const pending = await failure(startMcpServer(servers, env, []).initialize("convert-e2e"));
+    const pending = await failure((await startMcpServer(servers, env, call)).initialize("convert-e2e"));
     assert.match(pending.stderr, /vault refused: vault_publication_pending/);
-    await confirmPublication(call);
-    const mcp = startMcpServer(servers, env, []);
+    await confirmPublication(call, HOST_BIN, env);
+    const mcp = await startMcpServer(servers, env, call);
     await mcp.initialize("convert-e2e");
     const found = JSON.stringify(await mcp.request("tools/call", { name: "memocampus_search_visits", arguments: { query: "" } }));
     assert.match(found, /converted-row/);
@@ -373,10 +385,10 @@ test("end to end with the real host and MCP: a plain vault converted to encrypte
     assert.equal(switched.ok, true, JSON.stringify(switched));
     assert.equal(switched.status.mode, "encrypted");
     assert.equal(switched.status.publication, "pending", "never inherited by a re-issued vault");
-    const refusedAgain = await failure(startMcpServer(servers, env, []).initialize("reissue-e2e"));
+    const refusedAgain = await failure(startMcpServer(servers, env, ["--instance", "0f8fad5b-d9cb-469f-a165-70867728950e", "--vault", reissuedPath]).then((mcp) => mcp.initialize("reissue-e2e")));
     assert.match(refusedAgain.stderr, /vault refused: vault_publication_pending/);
-    await confirmPublication(call);
-    const mcpReissued = startMcpServer(servers, env, []);
+    await confirmPublication(call, HOST_BIN, env);
+    const mcpReissued = await startMcpServer(servers, env, call);
     await mcpReissued.initialize("reissue-e2e");
     const foundReissued = JSON.stringify(await mcpReissued.request("tools/call", { name: "memocampus_search_visits", arguments: { query: "" } }));
     assert.match(foundReissued, /during-reissue/);
@@ -397,7 +409,7 @@ test("end to end with the real host and MCP: a plain vault converted to encrypte
     const done = await call({ type: "vault_convert_activate", expectedVaultToken: decrypted.vaultToken });
     assert.equal(done.status.mode, "plain");
     assert.equal(done.status.publication, "pending");
-    const again = await failure(startMcpServer(servers, env, []).initialize("convert-e2e-2"));
+    const again = await failure(startMcpServer(servers, env, ["--instance", "0f8fad5b-d9cb-469f-a165-70867728950e", "--vault", back]).then((mcp) => mcp.initialize("convert-e2e-2")));
     assert.match(again.stderr, /vault refused: vault_publication_pending/);
     assert.equal(existsSync(encrypted) && existsSync(reissuedPath), true, "the encrypted sources are kept");
     assert.equal(existsSync(`${encrypted}.mckey`) || existsSync(`${reissuedPath}.mckey`), false, "no sidecar (Slice E)");
