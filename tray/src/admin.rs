@@ -135,6 +135,8 @@ struct WireRequest<'a> {
     instance_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     vault_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<&'a str>,
 }
 
 impl AdminRequest {
@@ -145,6 +147,14 @@ impl AdminRequest {
     }
 
     pub(crate) fn encode_as(&self, op: &'static str) -> Result<Vec<u8>, RequestError> {
+        self.encode_with_generation(op, None)
+    }
+
+    pub(crate) fn encode_with_generation(
+        &self,
+        op: &'static str,
+        generation: Option<&str>,
+    ) -> Result<Vec<u8>, RequestError> {
         if !is_instance_id(&self.instance_id) {
             return Err(RequestError::InstanceId);
         }
@@ -167,6 +177,7 @@ impl AdminRequest {
             op,
             instance_id: &self.instance_id,
             vault_path: self.vault_path.as_deref(),
+            generation,
         })
         .map_err(|_| RequestError::TooLarge)?;
         if bytes.len() > MAX_REQUEST_BYTES {
@@ -741,6 +752,14 @@ pub trait AdminRunner: Send {
 
     fn read_token(&mut self, _request: &AdminRequest) -> crate::connect::TokenOutcome {
         crate::connect::TokenOutcome::Unavailable
+    }
+
+    fn regenerate_token(
+        &mut self,
+        _request: &AdminRequest,
+        _generation: &str,
+    ) -> crate::connect::RegenerationOutcome {
+        crate::connect::RegenerationOutcome::NotStarted
     }
 }
 

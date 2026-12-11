@@ -1979,6 +1979,45 @@ fn every_instance_has_its_own_token_and_port_and_none_is_taken_over() {
     assert_eq!(post(&again, &token, &stats).status, 200);
     let (status, _) = again.stop();
     assert!(status.success());
+    // The cross-crate run supplies a freshly built Native Host. The ordinary HTTP regression
+    // above still runs in checkouts that build only the MCP Server.
+    if let Some(native_host) = std::env::var_os("MEMOCAMPUS_TEST_NATIVE_HOST") {
+        let instance = InstanceId::parse(INSTANCE).unwrap();
+        let admitted =
+            memocampus_native_host::mcp_publication::admit(&env.app, &instance, &env.vault)
+                .unwrap();
+        let mut host = Command::new(native_host)
+            .arg("--mcp-admin")
+            .env("MEMOCAMPUS_APP_DIR", &env.app)
+            .env("LOCALAPPDATA", env.dir.join("localappdata"))
+            .env_remove("MEMOCAMPUS_DB")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        host.stdin.take().unwrap().write_all(&serde_json::to_vec(&json!({
+            "version":1, "requestId":"rotation-test", "op":"regenerate_token",
+            "instanceId":INSTANCE, "vaultPath":env.vault, "generation":admitted.generation.as_str(),
+        })).unwrap()).unwrap();
+        let reply = host.wait_with_output().unwrap();
+        assert!(reply.status.success() && reply.stderr.is_empty());
+        let response: Value = serde_json::from_slice(&reply.stdout).unwrap();
+        assert_eq!(
+            response,
+            json!({"version":1,"requestId":"rotation-test",
+            "op":"regenerate_token","instanceId":INSTANCE,"outcome":"ok"})
+        );
+        let renewed = env.token();
+        assert!(renewed != token);
+        let restarted = Server::start(&env, &format!("127.0.0.1:{port}"));
+        assert_eq!(post(&restarted, &token, &stats).status, 401);
+        assert_eq!(post(&restarted, &renewed, &stats).status, 200);
+        assert!(env.token_of(SECOND) == second_token);
+        assert_eq!(post(&second, &second_token, &stats).status, 200);
+        assert_eq!(post(&second, &renewed, &stats).status, 401);
+        assert!(restarted.stop().0.success());
+    }
     let (status, _) = second.stop();
     assert!(status.success());
     // No token was ever written anywhere but in each instance's own directory.

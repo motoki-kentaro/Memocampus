@@ -118,6 +118,7 @@ pub enum Refusal {
     UnknownInstance,
     Held(Hold),
     DeletionBlocked(DeletionBlock),
+    RegeneratingToken,
     SettingsUnusable,
     Quitting,
     /// A restart of a server that does not run (it would be a start in disguise).
@@ -180,6 +181,7 @@ struct Board {
     recording: Pending,
     /// Completed deletions still block same-session ID reuse.
     deleted: Pending,
+    regenerating: HashMap<String, bool>,
     slots: HashMap<Incarnation, Slot>,
 }
 
@@ -213,6 +215,9 @@ impl Board {
         }
         if slot.retired {
             return Err(removed());
+        }
+        if self.regenerating.contains_key(&slot.instance.id) {
+            return Err(Discard::Superseded);
         }
         if let Some(code) = &self.unusable {
             return Err(Discard::Refused(ErrorKind::SettingsInvalid(code.clone())));
@@ -367,6 +372,10 @@ impl DeletionTarget {
         &mut self,
         cancel: &CancelToken,
     ) -> Result<(), DeletionStopError> {
+        self.stop_confirmed(cancel).map(|_| ())
+    }
+
+    fn stop_confirmed(&mut self, cancel: &CancelToken) -> Result<bool, DeletionStopError> {
         use std::sync::mpsc::RecvTimeoutError;
         let deadline = Instant::now() + SUPERVISORS_WAIT;
         let poll = Timings::standard().poll;
@@ -378,7 +387,7 @@ impl DeletionTarget {
             .take()
             .ok_or(DeletionStopError::Unconfirmed)?
             .request();
-        let mut current_stopped = false;
+        let mut current_stopped = None;
         loop {
             if cancel.is_cancelled() {
                 return Err(DeletionStopError::Cancelled);
@@ -395,20 +404,55 @@ impl DeletionTarget {
                 return Err(DeletionStopError::TimedOut);
             }
             let wait = poll.min(remaining);
-            if current_stopped {
+            if let Some(was_running) = current_stopped {
                 if self.predecessors.iter().all(|tracker| tracker.settled()) {
-                    return Ok(());
+                    return Ok(was_running);
                 }
                 std::thread::sleep(wait);
             } else {
                 match reply.recv_timeout(wait) {
-                    Ok(true) => current_stopped = true,
-                    Ok(false) | Err(RecvTimeoutError::Disconnected) => {
+                    Ok(reply) if reply.confirmed => current_stopped = Some(reply.was_running),
+                    Ok(_) | Err(RecvTimeoutError::Disconnected) => {
                         return Err(DeletionStopError::Unconfirmed);
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                 }
             }
+        }
+    }
+}
+
+pub(crate) struct RegenerationTarget {
+    target: DeletionTarget,
+    release: bool,
+}
+
+impl RegenerationTarget {
+    pub(crate) fn matches(&self, id: &str, vault: &str) -> bool {
+        self.target.matches(id, vault) && self.target.gate.token_allowed(id)
+    }
+
+    pub(crate) fn stop(&mut self, cancel: &CancelToken) -> Result<bool, DeletionStopError> {
+        self.release = false;
+        let running = self.target.stop_confirmed(cancel)?;
+        self.release = true;
+        Ok(running)
+    }
+
+    pub(crate) fn restart_permitted(&self) -> bool {
+        lock(&self.target.gate.board)
+            .regenerating
+            .get(&self.target.id)
+            == Some(&true)
+    }
+}
+
+impl Drop for RegenerationTarget {
+    fn drop(&mut self) {
+        if self.release {
+            lock(&self.target.gate.board)
+                .regenerating
+                .remove(&self.target.id);
         }
     }
 }
@@ -681,6 +725,49 @@ impl InstanceManager {
             stop: Some(entry.supervisor.as_ref()?.stop_receipt()),
             predecessors: self.predecessors(id),
         })
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn begin_regeneration(&self, id: &str, vault: &str) -> Option<RegenerationTarget> {
+        let target = self.deletion_target(id)?;
+        let entry = self.entry(id)?;
+        let snapshot = entry.supervisor.as_ref()?.snapshot();
+        if !matches!(snapshot.state, ServerState::Running | ServerState::Stopped)
+            || entry.saved.vault_path != vault
+            || entry.hold.is_some()
+            || target.predecessors.iter().any(|tracker| !tracker.settled())
+        {
+            return None;
+        }
+        let mut board = lock(&self.board);
+        if board.quitting
+            || board.unusable.is_some()
+            || board.deletion_block(id).is_some()
+            || board.regenerating.contains_key(id)
+        {
+            return None;
+        }
+        board.regenerating.insert(id.into(), true);
+        board
+            .slots
+            .get_mut(&entry.incarnation)
+            .expect("current slot")
+            .epoch += 1;
+        Some(RegenerationTarget {
+            target,
+            release: true,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn regeneration_restart_baseline(
+        &self,
+        id: &str,
+    ) -> Option<(Incarnation, u64, u64)> {
+        let entry = self.entry(id)?;
+        let seq = entry.supervisor.as_ref()?.snapshot().seq;
+        let launches = lock(&self.board).slots.get(&entry.incarnation)?.launches;
+        Some((entry.incarnation, seq, launches))
     }
 
     /// The only way the manager changes the board: one critical section, nothing waited for in it.
@@ -1021,6 +1108,9 @@ impl InstanceManager {
         if let Some(reason) = board.deletion_block(id) {
             return Err(Refusal::DeletionBlocked(reason));
         }
+        if board.regenerating.contains_key(id) {
+            return Err(Refusal::RegeneratingToken);
+        }
         if let Some(hold) = entry.hold {
             return Err(Refusal::Held(hold));
         }
@@ -1067,6 +1157,9 @@ impl InstanceManager {
             return Err(Refusal::Quitting);
         }
         let entry = self.entry(id).ok_or(Refusal::UnknownInstance)?;
+        if let Some(restart) = lock(&self.board).regenerating.get_mut(id) {
+            *restart = false;
+        }
         match (&entry.supervisor, entry.removed) {
             (Some(supervisor), false) => supervisor.send(Command::Stop),
             _ => return Err(Refusal::Held(Hold::Removed)),
@@ -1085,6 +1178,7 @@ impl InstanceManager {
             .filter(|entry| {
                 !entry.removed
                     && board.deletion_block(&entry.saved.id).is_none()
+                    && !board.regenerating.contains_key(&entry.saved.id)
                     && entry.hold.is_none()
                     && entry.supervisor.is_some()
                     && !board
@@ -1117,6 +1211,10 @@ impl InstanceManager {
         if self.quitting {
             return Vec::new();
         }
+        lock(&self.board)
+            .regenerating
+            .values_mut()
+            .for_each(|restart| *restart = false);
         let mut asked = Vec::new();
         for entry in self.entries.iter().filter(|e| !e.removed) {
             if let Some(supervisor) = &entry.supervisor {

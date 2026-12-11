@@ -44,6 +44,95 @@ pub enum TokenOutcome {
     ControllerEnded,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegenerationOutcome {
+    Updated,
+    Rejected,
+    Failed,
+    Unknown,
+    NotStarted,
+    StopUnconfirmed,
+}
+
+pub struct RegenerationRequest {
+    pub(crate) request: AdminRequest,
+    pub(crate) revision: u64,
+    pub(crate) generation: String,
+    pub(crate) cancel: crate::admin::CancelToken,
+    pub(crate) target: crate::manager::RegenerationTarget,
+}
+
+pub struct RegenerationCompletion {
+    pub(crate) outcome: RegenerationOutcome,
+    pub(crate) restart: bool,
+    pub(crate) was_running: bool,
+    pub(crate) target: crate::manager::RegenerationTarget,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RegenerationReply {
+    version: u64,
+    op: String,
+    request_id: String,
+    instance_id: String,
+    outcome: String,
+    #[serde(default, deserialize_with = "error_if_present")]
+    error: Option<String>,
+}
+
+fn error_if_present<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+pub(crate) fn classify_regeneration(
+    request: &AdminRequest,
+    exchange: Exchange,
+) -> RegenerationOutcome {
+    use RegenerationOutcome::*;
+    let Exchange::Finished {
+        mut stdout,
+        exit_code,
+    } = exchange
+    else {
+        return if matches!(exchange, Exchange::NotStarted(_)) {
+            NotStarted
+        } else {
+            Unknown
+        };
+    };
+    let parsed = serde_json::from_slice::<RegenerationReply>(&stdout);
+    stdout.fill(0);
+    std::hint::black_box(stdout);
+    let Ok(reply) = parsed else { return Unknown };
+    if reply.version != 1
+        || reply.op != "regenerate_token"
+        || reply.request_id != request.id.to_string()
+        || reply.instance_id != request.instance_id
+    {
+        return Unknown;
+    }
+    match (exit_code, reply.outcome.as_str(), reply.error.as_deref()) {
+        (0, "ok", None) => Updated,
+        (
+            11,
+            "rejected",
+            Some(
+                "not_approved"
+                | "target_mismatch"
+                | "approval_unverified"
+                | "approval_generation_changed"
+                | "token_io_failed"
+                | "token_file_invalid"
+                | "token_unavailable",
+            ),
+        ) => Rejected,
+        (12, "failed", Some("token_random_failed" | "token_io_failed")) => Failed,
+        _ => Unknown,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Reply {
@@ -84,11 +173,10 @@ pub(crate) fn classify(request: &AdminRequest, exchange: Exchange) -> TokenOutco
     let Ok(reply) = reply else {
         return TokenOutcome::Invalid;
     };
-    if reply.version != 1
-        || reply.op != "read_token"
-        || reply.request_id != request.id.to_string()
-        || reply.instance_id != request.instance_id
-    {
+    if reply.version != 1 || reply.op != "read_token" {
+        return TokenOutcome::Invalid;
+    }
+    if reply.request_id != request.id.to_string() || reply.instance_id != request.instance_id {
         return TokenOutcome::Expired;
     }
     match (
@@ -125,6 +213,46 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn regeneration_success_requires_an_exact_correlated_receipt() {
+        let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let request = AdminRequest {
+            id: 3,
+            origin: 1,
+            op: AdminOp::Status,
+            instance_id: id.into(),
+            vault_path: None,
+        };
+        let reply = json!({"version":1, "op":"regenerate_token", "requestId":"3", "instanceId":id, "outcome":"ok"});
+        let parse = |value: &serde_json::Value, exit_code| {
+            classify_regeneration(
+                &request,
+                Exchange::Finished {
+                    stdout: serde_json::to_vec(value).unwrap(),
+                    exit_code,
+                },
+            )
+        };
+        assert_eq!(parse(&reply, 0), RegenerationOutcome::Updated);
+        assert_eq!(parse(&reply, 12), RegenerationOutcome::Unknown);
+        for (field, value) in [
+            ("requestId", json!("4")),
+            ("op", json!("status")),
+            ("version", json!(2)),
+            ("instanceId", json!("7c9e6679-7425-40de-944b-e07fc1f90ae7")),
+            ("token", json!({})),
+            ("error", serde_json::Value::Null),
+        ] {
+            let mut bad = reply.clone();
+            bad[field] = value;
+            assert_eq!(parse(&bad, 0), RegenerationOutcome::Unknown);
+        }
+        assert_eq!(
+            classify_regeneration(&request, Exchange::Cancelled),
+            RegenerationOutcome::Unknown
+        );
+    }
+
+    #[test]
     fn token_reply_requires_the_requested_instance_and_is_not_a_normal_admin_result() {
         let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
         let request = AdminRequest {
@@ -135,25 +263,36 @@ mod tests {
             vault_path: None,
         };
         let secret = "a".repeat(64);
-        let reply = |instance: &str| Exchange::Finished {
+        let reply = |version, op, request_id, instance: &str| Exchange::Finished {
             stdout: serde_json::to_vec(&json!({
-                "version": 1, "requestId": "3", "op": "read_token", "instanceId": instance,
+                "version": version, "requestId": request_id, "op": op, "instanceId": instance,
                 "outcome": "ok", "token": { "generation": id, "bearerToken": secret }
             }))
             .unwrap(),
             exit_code: 0,
         };
-        assert!(!format!("{:?}", reply(id)).contains(&secret));
+        let good = || reply(1, "read_token", "3", id);
+        assert!(!format!("{:?}", good()).contains(&secret));
         assert!(
-            matches!(classify(&request, reply(id)), TokenOutcome::Found { token, .. } if token.as_str() == secret)
+            matches!(classify(&request, good()), TokenOutcome::Found { token, .. } if token.as_str() == secret)
         );
         assert!(matches!(
-            classify(&request, reply("7c9e6679-7425-40de-944b-e07fc1f90ae7")),
+            classify(
+                &request,
+                reply(1, "read_token", "3", "7c9e6679-7425-40de-944b-e07fc1f90ae7")
+            ),
             TokenOutcome::Expired
         ));
         assert!(matches!(
-            crate::admin::classify(&request, reply(id)),
+            crate::admin::classify(&request, good()),
             crate::admin::AdminOutcome::Unknown(_)
+        ));
+        for bad in [reply(2, "read_token", "3", id), reply(1, "status", "3", id)] {
+            assert!(matches!(classify(&request, bad), TokenOutcome::Invalid));
+        }
+        assert!(matches!(
+            classify(&request, reply(1, "read_token", "4", id)),
+            TokenOutcome::Expired
         ));
     }
 }

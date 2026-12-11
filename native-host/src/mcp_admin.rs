@@ -79,7 +79,7 @@
 use crate::manage::mcp_approve::{self, ApproveError, RevokeError};
 use crate::vault::Environment;
 use memocampus_native_host::active_vault::{self, VaultMode};
-use memocampus_native_host::mcp_publication::{self, Approval, InstanceId};
+use memocampus_native_host::mcp_publication::{self, Approval, Generation, InstanceId};
 use memocampus_native_host::secure_vault::secret::VaultId;
 use memocampus_native_host::secure_vault::{cipher, recovery};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -144,6 +144,7 @@ enum Op {
     Revoke,
     Forget,
     ReadToken,
+    RegenerateToken,
 }
 
 impl Op {
@@ -154,6 +155,7 @@ impl Op {
             "revoke" => Some(Self::Revoke),
             "forget" => Some(Self::Forget),
             "read_token" => Some(Self::ReadToken),
+            "regenerate_token" => Some(Self::RegenerateToken),
             _ => None,
         }
     }
@@ -165,11 +167,15 @@ impl Op {
             Self::Revoke => "revoke",
             Self::Forget => "forget",
             Self::ReadToken => "read_token",
+            Self::RegenerateToken => "regenerate_token",
         }
     }
 
     fn names_a_vault(self) -> bool {
-        matches!(self, Self::Status | Self::Grant | Self::ReadToken)
+        matches!(
+            self,
+            Self::Status | Self::Grant | Self::ReadToken | Self::RegenerateToken
+        )
     }
 }
 
@@ -194,6 +200,8 @@ struct Wire {
     instance_id: String,
     #[serde(default)]
     vault_path: Given,
+    #[serde(default)]
+    generation: Given,
 }
 
 /// A request that passed every check: the only thing an operation is given.
@@ -203,6 +211,7 @@ struct Request {
     op: Op,
     instance: InstanceId,
     vault: Option<PathBuf>,
+    generation: Option<Generation>,
 }
 
 /// Why a request was not accepted. Fixed codes.
@@ -219,11 +228,13 @@ enum Invalid {
     VaultPathRequired,
     VaultPathUnexpected,
     VaultPath,
+    Generation,
 }
 
 impl Invalid {
     fn code(self) -> &'static str {
         match self {
+            Self::Generation => "generation_invalid",
             Self::TooLarge => "request_too_large",
             Self::Unreadable => "request_unreadable",
             Self::NotUtf8 => "request_not_utf8",
@@ -307,11 +318,20 @@ fn parse(bytes: &[u8]) -> Result<Request, (Invalid, Echo)> {
         (true, Some(path)) if valid_vault_path(&path) => Some(PathBuf::from(path)),
         (true, Some(_)) => return Err((Invalid::VaultPath, echo)),
     };
+    let generation = match (op, wire.generation.0) {
+        (Op::RegenerateToken, Some(text)) => match Generation::parse(&text) {
+            Some(generation) => Some(generation),
+            None => return Err((Invalid::Generation, echo)),
+        },
+        (Op::RegenerateToken, None) | (_, Some(_)) => return Err((Invalid::Generation, echo)),
+        (_, None) => None,
+    };
     Ok(Request {
         request_id: wire.request_id,
         op,
         instance,
         vault,
+        generation,
     })
 }
 
@@ -826,9 +846,167 @@ fn read_token(app: &Path, instance: &InstanceId, target: &Path) -> Response {
     }
 }
 
+fn regenerate_token(app: &Path, request: &Request, target: &Path) -> Response {
+    use std::fs::{self, File, OpenOptions};
+    let reply = |outcome, error| Response {
+        error,
+        ..Response::new(Echo::default(), outcome)
+    };
+    let reject = |error| reply(Outcome::Rejected, Some(error));
+    let failed = |error| reply(Outcome::Failed, Some(error));
+    let unknown = || reply(Outcome::Partial, Some("token_update_unknown"));
+    let Ok(hold) = mcp_publication::WriteHold::acquire(app) else {
+        return reject("approval_unverified");
+    };
+    let Ok(approvals) = hold.approvals() else {
+        return reject("approval_unverified");
+    };
+    let Some(approval) = approvals
+        .unwrap_or_default()
+        .into_iter()
+        .find(|approval| approval.instance_id == request.instance.as_str())
+    else {
+        return reject("not_approved");
+    };
+    if request.generation.as_ref().map(Generation::as_str) != Some(approval.generation.as_str()) {
+        return reject("approval_generation_changed");
+    }
+    let current_relation = || {
+        look_at(target)
+            .1
+            .map_or(Relation::TargetUnverified, |seen| relation(&approval, seen))
+    };
+    match current_relation() {
+        Relation::ThisTarget => {}
+        Relation::OtherTarget => return reject("target_mismatch"),
+        _ => return reject("approval_unverified"),
+    }
+    let path = request.instance.token_path(hold.app_dir());
+    let directories_are_local = || {
+        let mut dir = hold.app_dir().to_path_buf();
+        mcp_publication::INSTANCES_DIR
+            .into_iter()
+            .chain([request.instance.as_str()])
+            .all(|part| {
+                dir.push(part);
+                match fs::symlink_metadata(&dir) {
+                    Ok(metadata) => metadata.is_dir() && !is_reparse_point(&metadata),
+                    Err(error) => error.kind() == io::ErrorKind::NotFound,
+                }
+            })
+    };
+    if !directories_are_local() {
+        return reject("token_io_failed");
+    }
+    let read = || -> Result<Option<TokenReply>, &'static str> {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && !is_reparse_point(&metadata) => {}
+            Ok(_) => return Err("token_io_failed"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("token_io_failed"),
+        }
+        let mut file = match File::open(&path) {
+            Ok(file) => file.take(mcp_publication::HTTP_TOKEN_FILE_LIMIT),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("token_io_failed"),
+        };
+        let mut bytes = Vec::new();
+        let result = match file.read_to_end(&mut bytes) {
+            Ok(_) => mcp_publication::http_token_text(&bytes)
+                .map(|text| TokenReply {
+                    generation: String::new(),
+                    bearer_token: text.into(),
+                })
+                .ok_or("token_file_invalid"),
+            Err(_) => Err("token_io_failed"),
+        };
+        bytes.fill(0);
+        std::hint::black_box(bytes);
+        result.map(Some)
+    };
+    let previous = match read() {
+        Ok(previous) => previous,
+        Err(error) => return reject(error),
+    };
+    let mut next = match mcp_publication::generate_http_token() {
+        Ok(next) => next,
+        Err(_) => return failed("token_random_failed"),
+    };
+    // Explicitly reject the CSPRNG collision instead of publishing the old credential again.
+    let result = (|| {
+        if previous
+            .as_ref()
+            .is_some_and(|old| old.bearer_token.as_bytes() == next)
+        {
+            return failed("token_random_failed");
+        }
+        let Some(dir) = path.parent() else {
+            return failed("token_io_failed");
+        };
+        let Ok(suffix) = getrandom::u64() else {
+            return failed("token_random_failed");
+        };
+        let temp = dir.join(format!(
+            "{}{suffix:016x}{}",
+            mcp_publication::TOKEN_TEMP_PREFIX,
+            mcp_publication::TOKEN_TEMP_SUFFIX
+        ));
+        if fs::create_dir_all(dir).is_err() {
+            return failed("token_io_failed");
+        }
+        let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&temp) else {
+            return failed("token_io_failed");
+        };
+        let written = file.write_all(&next).and_then(|()| file.sync_all());
+        drop(file);
+        let outcome = if written.is_err() {
+            failed("token_io_failed")
+        } else if current_relation() != Relation::ThisTarget {
+            reject("approval_unverified")
+        } else if !directories_are_local() || read().as_ref() != Ok(&previous) {
+            unknown()
+        } else {
+            let placement = if previous.is_some() {
+                memocampus_native_host::policy_store::atomic_replace(&temp, &path)
+            } else {
+                crate::vault::rename_no_replace(&temp, &path)
+            };
+            if placement.is_ok() {
+                reply(Outcome::Ok, None)
+            } else {
+                match read() {
+                    Ok(Some(found)) if found.bearer_token.as_bytes() == next => {
+                        reply(Outcome::Ok, None)
+                    }
+                    Ok(found) if found == previous => failed("token_io_failed"),
+                    _ => unknown(),
+                }
+            }
+        };
+        if directories_are_local() {
+            let _ = fs::remove_file(temp);
+        }
+        outcome
+    })();
+    next.fill(0);
+    std::hint::black_box(next);
+    result
+}
+
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
+}
+
 fn perform(env: &Environment, request: &Request) -> Response {
     let Some(app) = env.app_dir.as_deref() else {
-        if request.op == Op::ReadToken {
+        if matches!(request.op, Op::ReadToken | Op::RegenerateToken) {
             return Response {
                 error: Some("token_unavailable"),
                 ..Response::new(Echo::default(), Outcome::Rejected)
@@ -851,6 +1029,7 @@ fn perform(env: &Environment, request: &Request) -> Response {
         Op::Revoke => withdrawal(mcp_approve::revoke(app, &request.instance), false),
         Op::Forget => withdrawal(mcp_approve::forget_instance(app, &request.instance), true),
         Op::ReadToken => read_token(app, &request.instance, target()),
+        Op::RegenerateToken => regenerate_token(app, request, target()),
     }
 }
 

@@ -44,6 +44,10 @@ pub enum Op {
         crate::manager::DeletionGate,
         Sender<crate::connect::TokenOutcome>,
     ),
+    Regenerate(
+        crate::connect::RegenerationRequest,
+        Sender<crate::connect::RegenerationCompletion>,
+    ),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +89,9 @@ pub fn serve(
                 Op::Delete(request) => controller.delete_instance(request),
                 Op::ReadToken(request, revision, gate, reply) => {
                     let _ = reply.send(controller.read_token(&request, revision, &gate));
+                }
+                Op::Regenerate(request, reply) => {
+                    let _ = reply.send(controller.regenerate_token(request));
                 }
             }
             publish(controller.state());

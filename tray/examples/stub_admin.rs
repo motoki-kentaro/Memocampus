@@ -157,9 +157,21 @@ fn main() {
         }
         "read_token" if approved() => {
             std::thread::sleep(Duration::from_millis(350));
+            let renewed = app
+                .as_ref()
+                .is_some_and(|dir| dir.join(format!("stub-regenerated-{instance}")).exists());
             answer["token"] = serde_json::json!({
-                "generation": GEN, "bearerToken": "a".repeat(64)
+                "generation": GEN, "bearerToken": if renewed { "b".repeat(64) } else { "a".repeat(64) }
             });
+        }
+        "regenerate_token" if approved() && text("generation") == GEN => {
+            std::fs::write(
+                app.as_ref()
+                    .unwrap()
+                    .join(format!("stub-regenerated-{instance}")),
+                "",
+            )
+            .unwrap();
         }
         _ => {
             answer = serde_json::json!({

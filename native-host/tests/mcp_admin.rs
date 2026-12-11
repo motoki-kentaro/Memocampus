@@ -161,6 +161,66 @@ fn the_administration_mode_answers_one_request_and_exits_with_its_outcome() {
 }
 
 #[test]
+fn regeneration_changes_only_the_approved_instances_token() {
+    let tmp = TempDir::new();
+    init_policy(&tmp);
+    let alien = vault(&tmp, "other.sqlite3");
+    let vault = vault(&tmp, "regenerate.sqlite3");
+    let other_id = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+    let path = |id| InstanceId::parse(id).unwrap().token_path(&tmp.app());
+    let old = "a".repeat(64);
+    let other = "b".repeat(64);
+    let (code, approved) = admin(&tmp, &request("grant", Some(&vault)));
+    assert_eq!(code, 0);
+    let generation = approved["approval"]["generation"].as_str().unwrap();
+    let mut other_request = request("grant", Some(&vault));
+    other_request["instanceId"] = json!(other_id);
+    assert_eq!(admin(&tmp, &other_request).0, 0);
+    for (id, value) in [(A, &old), (other_id, &other)] {
+        let path = path(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, value).unwrap();
+    }
+    let ledger = std::fs::read(tmp.app().join(FILE_NAME)).unwrap();
+    let mut regenerate = request("regenerate_token", Some(&vault));
+    assert_eq!(admin(&tmp, &regenerate).0, 10);
+    regenerate["generation"] = json!("0f8fad5b-d9cb-469f-a165-70867728950e");
+    assert_eq!(
+        admin(&tmp, &regenerate).1["error"],
+        "approval_generation_changed"
+    );
+    assert!(std::fs::read_to_string(path(A)).unwrap() == old);
+    regenerate["generation"] = json!(generation);
+    let mut unapproved = regenerate.clone();
+    unapproved["instanceId"] = json!("48019fb7-882f-4435-8d1d-a3ffb036a415");
+    assert_eq!(admin(&tmp, &unapproved).1["error"], "not_approved");
+    let mut other_target = regenerate.clone();
+    other_target["vaultPath"] = json!(alien);
+    assert_eq!(admin(&tmp, &other_target).1["error"], "target_mismatch");
+    assert!(std::fs::read_to_string(path(A)).unwrap() == old);
+    let (code, reply) = admin(&tmp, &regenerate);
+    assert_eq!(code, 0);
+    assert_eq!(
+        reply,
+        json!({"version":1,"requestId":"42","op":"regenerate_token","instanceId":A,"outcome":"ok"})
+    );
+    let current = std::fs::read_to_string(path(A)).unwrap();
+    assert!(current != old);
+    assert!(memocampus_native_host::mcp_publication::http_token_text(current.as_bytes()).is_some());
+    assert!(std::fs::read_to_string(path(other_id)).unwrap() == other);
+    assert_eq!(std::fs::read(tmp.app().join(FILE_NAME)).unwrap(), ledger);
+    std::fs::write(path(A), "invalid").unwrap();
+    assert_eq!(admin(&tmp, &regenerate).1["error"], "token_file_invalid");
+    assert_eq!(std::fs::read_to_string(path(A)).unwrap(), "invalid");
+    std::fs::remove_file(path(A)).unwrap();
+    assert_eq!(admin(&tmp, &regenerate).0, 0);
+    assert!(memocampus_native_host::mcp_publication::http_token_text(
+        &std::fs::read(path(A)).unwrap()
+    )
+    .is_some());
+}
+
+#[test]
 fn bytes_that_are_not_one_utf8_object_are_refused_by_the_process_too() {
     let tmp = TempDir::new();
     init_policy(&tmp);

@@ -411,6 +411,18 @@ catalog! {
     TokenExpired { ja: "Token取得要求は失効しました。", en: "The token request expired." }
     TokenAvailability { ja: "認証情報", en: "Credentials" }
     TokenCanRequest { ja: "既存Tokenを表示・コピーできます。", en: "You can request the existing token." }
+    RegenerateToken { ja: "Token再発行", en: "Regenerate" }
+    RegenerateConfirm { ja: "{name}（{id}）の保存済みVault {target} のTokenを置き換えます。既存クライアントのToken更新が必要です。稼働中なら停止し、再発行成功後に再起動します。再起動に失敗する場合があります。公開承認、Vault、保存データは変更しません。", en: "Replace the token for {name} ({id}), whose saved vault is {target}. Update existing clients with the new token. A running server will stop and restart after successful regeneration. Restart may fail. Publication approval, the vault and saved data stay unchanged." }
+    RegenerateWorking { ja: "Tokenを再発行しています。", en: "Regenerating the token." }
+    RegenerateUpdated { ja: "Tokenを再発行しました。既存クライアントのTokenを更新してください。", en: "Token regenerated. Update the token in existing clients." }
+    RegenerateRejected { ja: "Token再発行は拒否されました。", en: "Token regeneration was refused." }
+    RegenerateFailed { ja: "Token再発行に失敗しました。Tokenは変更されていません。", en: "Token regeneration failed. The token is unchanged." }
+    RegenerateUnknown { ja: "Token再発行の結果は不明です。Serverは自動起動しません。", en: "Token regeneration could not be confirmed. The server will not start automatically." }
+    RegenerateStopUnconfirmed { ja: "Serverの終了を確認できません。Token再発行と起動を停止しました。", en: "Server exit could not be confirmed. Regeneration and starting are blocked." }
+    RegenerateRestarting { ja: "Tokenを再発行しました。Serverの起動を待っています。既存クライアントのTokenを更新してください。", en: "Token regenerated. Waiting for the server to start. Update existing clients." }
+    RegenerateRestartFailed { ja: "Tokenを再発行しましたが、Serverを起動できませんでした。既存クライアントのTokenを更新してください。", en: "Token regenerated, but the server could not start. Update existing clients." }
+    RegenerateRestarted { ja: "Tokenを再発行し、Serverを再起動しました。既存クライアントのTokenを更新してください。", en: "Token regenerated and the server restarted. Update existing clients." }
+    RegenerateRestartSkipped { ja: "Tokenを再発行しました。Serverは自動起動していません。既存クライアントのTokenを更新してください。", en: "Token regenerated. The server was not restarted automatically. Update existing clients." }
     FieldConnectState { ja: "接続情報の適用状態", en: "Connection details applied" }
     NoteAllowHostsMeaning {
         ja: "許可Hostは、HTTPリクエストのHostヘッダーとして受け付けるホスト名とポートです。接続元IPアドレスの許可リストではありません。1行に1つ「名前:ポート」で入力します。",

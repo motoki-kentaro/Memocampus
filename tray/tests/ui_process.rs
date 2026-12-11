@@ -1187,8 +1187,11 @@ fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
         "connect_token_is_hidden_until_explicitly_requested",
         "connect_token_can_be_copied_without_display",
         "connect_copy_failure_is_reported",
+        "connect_token_copy_failure_is_reported",
         "connect_tab_departure_expires_a_pending_display",
         "connect_late_result_does_not_return_on_reopening_the_tab",
+        "connect_regeneration_requires_a_visible_confirmation",
+        "connect_regeneration_clears_old_token_and_restarts_only_after_success",
         "admin_gui_explicit_regrant",
         "admin_gui_revoke_without_stopping",
     ] {
@@ -1202,7 +1205,9 @@ fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
     let requests = fs::read_to_string(run._dir.0.join("admin.jsonl")).unwrap();
     assert!(!log.contains(&fixture));
     assert!(!requests.contains(&fixture));
-    assert_eq!(requests.matches("\"op\":\"read_token\"").count(), 3);
+    assert!(!log.contains(&"b".repeat(64)) && !requests.contains(&"b".repeat(64)));
+    assert_eq!(requests.matches("\"op\":\"read_token\"").count(), 6);
+    assert_eq!(requests.matches("\"op\":\"regenerate_token\"").count(), 1);
     assert_eq!(fs::read(settings::path(&app)).unwrap(), original);
     assert!(!app.join(format!("stub-approved-{A}")).exists());
     assert!(!app.join(format!("stub-approved-{B}")).exists());

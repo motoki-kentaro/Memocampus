@@ -248,14 +248,14 @@ impl Tracker {
 struct Message {
     command: Command,
     stamp: u64,
-    stopped: Option<Sender<bool>>,
+    stopped: Option<Sender<StopConfirmation>>,
 }
 
 fn send_command(
     commands: &Sender<Message>,
     intent: &Intent,
     command: Command,
-    stopped: Option<Sender<bool>>,
+    stopped: Option<Sender<StopConfirmation>>,
 ) {
     let mut intent = lock_intent(intent);
     let stamp = match command {
@@ -284,8 +284,13 @@ pub(crate) struct StopReceipt {
     intent: Arc<Intent>,
 }
 
+pub(crate) struct StopConfirmation {
+    pub confirmed: bool,
+    pub was_running: bool,
+}
+
 impl StopReceipt {
-    pub(crate) fn request(self) -> Receiver<bool> {
+    pub(crate) fn request(self) -> Receiver<StopConfirmation> {
         let (stopped, done) = mpsc::channel();
         send_command(&self.commands, &self.intent, Command::Stop, Some(stopped));
         done
@@ -557,6 +562,7 @@ impl Core {
                 self.start(stamp);
             }
             Command::Stop => {
+                let was_running = self.live.is_some() && self.snap.state == ServerState::Running;
                 self.restart_at = None;
                 if self.live.is_some() {
                     self.stop_live();
@@ -565,7 +571,10 @@ impl Core {
                     self.set_state(ServerState::Stopped);
                 }
                 if let Some(reply) = stopped {
-                    let _ = reply.send(self.tracker.child_exit_confirmed());
+                    let _ = reply.send(StopConfirmation {
+                        confirmed: self.tracker.child_exit_confirmed(),
+                        was_running,
+                    });
                 }
             }
             Command::Halt => {

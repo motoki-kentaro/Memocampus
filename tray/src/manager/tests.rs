@@ -1558,6 +1558,250 @@ fn token_read_is_refused_for_a_persistently_blocked_instance() {
         TokenOutcome::Unavailable
     ));
 }
+
+#[test]
+fn regeneration_requires_confirmed_stop_and_only_success_permits_restart() {
+    use crate::connect::{RegenerationOutcome as Outcome, RegenerationRequest};
+    use std::sync::atomic::AtomicUsize;
+
+    const GENERATION: &str = "14835d3f-2432-4353-bd07-d25ee0efa139";
+    struct Runner {
+        outcome: Outcome,
+        updates: Arc<AtomicUsize>,
+        cancel_after_update: Option<CancelToken>,
+    }
+    impl AdminRunner for Runner {
+        fn run(&mut self, _: &AdminRequest) -> AdminOutcome {
+            AdminOutcome::Answered(AdminResult::Status(crate::admin::StatusReport {
+                approval: crate::admin::Relation::ThisTarget,
+                generation: Some(GENERATION.into()),
+                mode: Some(crate::admin::VaultMode::Plain),
+                target: crate::admin::TargetState::Present,
+            }))
+        }
+        fn regenerate_token(&mut self, _: &AdminRequest, _: &str) -> Outcome {
+            self.updates.fetch_add(1, Ordering::SeqCst);
+            if let Some(cancel) = &self.cancel_after_update {
+                cancel.cancel();
+            }
+            self.outcome
+        }
+    }
+
+    for (mode, original_running, outcome, expected, restart, quit_after_update) in [
+        (
+            Mode::Unkillable,
+            true,
+            Outcome::Updated,
+            Outcome::StopUnconfirmed,
+            false,
+            false,
+        ),
+        (
+            Mode::Serve,
+            true,
+            Outcome::Unknown,
+            Outcome::Unknown,
+            false,
+            false,
+        ),
+        (
+            Mode::Serve,
+            true,
+            Outcome::Failed,
+            Outcome::Failed,
+            false,
+            false,
+        ),
+        (
+            Mode::Serve,
+            true,
+            Outcome::Rejected,
+            Outcome::Rejected,
+            false,
+            false,
+        ),
+        (
+            Mode::Serve,
+            true,
+            Outcome::Updated,
+            Outcome::Updated,
+            true,
+            false,
+        ),
+        (
+            Mode::Serve,
+            true,
+            Outcome::Updated,
+            Outcome::Updated,
+            false,
+            true,
+        ),
+        (
+            Mode::Serve,
+            false,
+            Outcome::Updated,
+            Outcome::Updated,
+            false,
+            false,
+        ),
+    ] {
+        let dir = deletions::tests::Dir::new();
+        let mut rig = deletion_fixture(&dir.0, &two());
+        rig.mode(A, mode);
+        rig.manager.start(B).unwrap();
+        if original_running {
+            rig.manager.start(A).unwrap();
+        }
+        rig.until("servers reached their initial states", |m| {
+            is(m, B, ServerState::Running)
+                && is(
+                    m,
+                    A,
+                    if original_running {
+                        ServerState::Running
+                    } else {
+                        ServerState::Stopped
+                    },
+                )
+        });
+        let other_launch = status_of(&rig.manager, B).snapshot.launch;
+        let saved = status_of(&rig.manager, A).saved;
+        let target = rig
+            .manager
+            .begin_regeneration(A, &saved.vault_path)
+            .unwrap();
+        assert_eq!(rig.manager.start(A), Err(Refusal::RegeneratingToken));
+        assert!(!rig.manager.start_all().iter().any(|id| id == A));
+        let updates = Arc::new(AtomicUsize::new(0));
+        let cancel = CancelToken::default();
+        let mut controller =
+            crate::controller::tests::controller_at(&dir.0).with_admin(Box::new(Runner {
+                outcome,
+                updates: Arc::clone(&updates),
+                cancel_after_update: quit_after_update.then(|| cancel.clone()),
+            }));
+        let revision = controller.state().revision;
+        let completion = controller.regenerate_token(RegenerationRequest {
+            request: AdminRequest {
+                id: 1,
+                origin: 1,
+                op: AdminOp::Status,
+                instance_id: A.into(),
+                vault_path: Some(saved.vault_path),
+            },
+            revision,
+            generation: GENERATION.into(),
+            cancel,
+            target,
+        });
+        assert_eq!(completion.outcome, expected);
+        assert_eq!(completion.restart, restart, "{outcome:?}");
+        assert_eq!(
+            updates.load(Ordering::SeqCst),
+            usize::from(expected != Outcome::StopUnconfirmed)
+        );
+        assert_eq!(status_of(&rig.manager, B).snapshot.launch, other_launch);
+        drop(completion.target);
+        if expected == Outcome::StopUnconfirmed {
+            assert_eq!(rig.manager.start(A), Err(Refusal::RegeneratingToken));
+        }
+    }
+
+    let dir = deletions::tests::Dir::new();
+    let mut rig = deletion_fixture(&dir.0, &two());
+    rig.mode(A, Mode::Meet);
+    rig.meeting.count.lock().unwrap().1 = 2;
+    rig.manager.start(A).unwrap();
+    rig.until("A running before the quit race", |m| {
+        is(m, A, ServerState::Running)
+    });
+    let saved = status_of(&rig.manager, A).saved;
+    let target = rig
+        .manager
+        .begin_regeneration(A, &saved.vault_path)
+        .unwrap();
+    let updates = Arc::new(AtomicUsize::new(0));
+    let mut controller =
+        crate::controller::tests::controller_at(&dir.0).with_admin(Box::new(Runner {
+            outcome: Outcome::Updated,
+            updates: Arc::clone(&updates),
+            cancel_after_update: None,
+        }));
+    let cancel = CancelToken::default();
+    let worker_cancel = cancel.clone();
+    let worker = thread::spawn(move || {
+        let revision = controller.state().revision;
+        controller.regenerate_token(RegenerationRequest {
+            request: AdminRequest {
+                id: 1,
+                origin: 1,
+                op: AdminOp::Status,
+                instance_id: A.into(),
+                vault_path: Some(saved.vault_path),
+            },
+            revision,
+            generation: GENERATION.into(),
+            cancel: worker_cancel,
+            target,
+        })
+    });
+    let (count, timed_out) = rig
+        .meeting
+        .all_here
+        .wait_timeout_while(
+            rig.meeting.count.lock().unwrap(),
+            Duration::from_secs(2),
+            |(entered, _)| *entered == 0,
+        )
+        .unwrap();
+    assert!(!timed_out.timed_out());
+    drop(count);
+    cancel.cancel();
+    let supervisors = rig.manager.begin_quit();
+    let completion = worker.join().unwrap();
+    assert_eq!(completion.outcome, Outcome::NotStarted);
+    assert!(!completion.restart);
+    assert_eq!(updates.load(Ordering::SeqCst), 0);
+    rig.meeting.count.lock().unwrap().1 = 1;
+    rig.meeting.all_here.notify_all();
+    assert!(finish_all(
+        supervisors,
+        Instant::now() + Duration::from_secs(2)
+    ));
+}
+
+#[test]
+fn regeneration_revokes_a_prepared_start_without_releasing_a_deletion_gate() {
+    let dir = deletions::tests::Dir::new();
+    let rig = deletion_fixture(&dir.0, &two());
+    let current = status_of(&rig.manager, A);
+    let mut source = BoardSource {
+        board: Arc::clone(&rig.manager.board),
+        incarnation: current.incarnation,
+        prepared: None,
+    };
+    let prepared = source.prepare().unwrap();
+    let target = rig
+        .manager
+        .begin_regeneration(A, &current.saved.vault_path)
+        .unwrap();
+    let mut resumed = false;
+    let result = source.commit(prepared.ticket, &mut || {
+        resumed = true;
+        Ok(())
+    });
+    assert!(matches!(result, Err(Discard::Superseded)) && !resumed);
+    assert_eq!(
+        rig.manager.deletion_gate().record(&dir.0, A),
+        RecordOutcome::Recorded
+    );
+    drop(target);
+    assert_eq!(
+        rig.manager.start(A),
+        Err(Refusal::DeletionBlocked(DeletionBlock::Pending))
+    );
+}
 fn intents(dir: &Path) -> Pending {
     deletions::read(dir).unwrap().unwrap_or_default()
 }

@@ -705,6 +705,8 @@ struct Ui {
     admin_selection: Option<AdminSelection>,
     admin_flight: Option<AdminSelection>,
     token_flight: Option<TokenFlight>,
+    regeneration_flight: Option<RegenerationFlight>,
+    regeneration_restart: Option<RegenerationRestart>,
     admin_state: ApprovalView,
     admin_recheck: bool,
     admin_last: HashMap<String, AdminSlot>,
@@ -742,6 +744,19 @@ struct TokenFlight {
     context: dialog::ConnectContext,
     action: dialog::ConnectAction,
     result: Receiver<crate::connect::TokenOutcome>,
+}
+
+struct RegenerationFlight {
+    selection: AdminSelection,
+    result: Receiver<crate::connect::RegenerationCompletion>,
+}
+
+struct RegenerationRestart {
+    selection: AdminSelection,
+    incarnation: Incarnation,
+    previous_seq: u64,
+    previous_launch_number: u64,
+    deadline: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -997,11 +1012,12 @@ impl Ui {
     }
 
     fn admin_change_in_progress(&self) -> bool {
-        !self.admin_tracker.has_controller_ended()
-            && self
-                .admin_tracker
-                .pending()
-                .is_some_and(|request| request.op.changes_state())
+        self.regeneration_flight.is_some()
+            || !self.admin_tracker.has_controller_ended()
+                && self
+                    .admin_tracker
+                    .pending()
+                    .is_some_and(|request| request.op.changes_state())
     }
 
     fn sync_dialog_admin_selection(&mut self, generation: u64) {
@@ -1046,11 +1062,13 @@ impl Ui {
                     ));
                 }
                 self.refresh();
+                self.check_regeneration_restart();
             }
             Msg::Controller(state, done) => {
                 self.ops_done = self.ops_done.max(done);
                 self.on_controller(state);
                 self.settle_connect();
+                self.settle_regeneration();
                 // An operation that held back the settings dialog may have finished.
                 self.try_open_dialog();
             }
@@ -1457,6 +1475,9 @@ impl Ui {
             Err(TryRecvError::Empty) => return,
         };
         self.controller_ended = Some(ended);
+        if self.regeneration_flight.take().is_some() {
+            dialog::connect_notice(Key::RegenerateUnknown);
+        }
         if self.token_flight.take().is_some() {
             dialog::connect_notice(Key::DialogControllerEnded);
         }
@@ -1811,9 +1832,14 @@ impl Ui {
             Some(Key::TokenUnavailable)
         } else if !gate.token_allowed(&selection.instance_id) {
             Some(Key::TokenPendingDeletion)
-        } else if self.token_flight.is_some()
+        } else if self.regeneration_flight.is_some()
+            || self.regeneration_restart.is_some()
+            || (action != ConnectAction::Regenerate && self.token_flight.is_some())
             || !self.admin_target_valid(selection)
-            || self.ops_sent != self.ops_done
+            || (self.ops_sent != self.ops_done
+                && !(action == ConnectAction::Regenerate
+                    && self.token_flight.is_some()
+                    && self.ops_sent.checked_sub(self.ops_done) == Some(1)))
             || self.admin_tracker.pending().is_some()
             || self.delete_flight.is_some()
         {
@@ -1853,6 +1879,10 @@ impl Ui {
             vault_path: Some(selection.saved_target.clone()),
         };
         let (tx, result) = mpsc::channel();
+        if action == ConnectAction::Regenerate {
+            self.send_regeneration(context, request);
+            return;
+        }
         let op = Op::ReadToken(request, selection.revision, gate, tx);
         if self.ops.as_ref().is_some_and(|ops| ops.send(op).is_ok()) {
             self.ops_sent = id;
@@ -1867,11 +1897,168 @@ impl Ui {
         }
     }
 
+    fn send_regeneration(&mut self, context: dialog::ConnectContext, request: AdminRequest) {
+        let selection = context.selection;
+        if !dialog::regeneration_allowed(selection.generation) {
+            dialog::connect_notice(Key::RegenerateRejected);
+            return;
+        }
+        let Some(generation) = context.approval else {
+            return;
+        };
+        let Some(target) = self
+            .manager
+            .begin_regeneration(&selection.instance_id, &selection.saved_target)
+        else {
+            dialog::connect_notice(Key::RegenerateRejected);
+            return;
+        };
+        dialog::invalidate_for_regeneration();
+        self.token_flight = None;
+        let id = request.id;
+        let job = crate::connect::RegenerationRequest {
+            request,
+            revision: selection.revision,
+            generation,
+            cancel: self.admin_cancel.clone(),
+            target,
+        };
+        let (tx, result) = mpsc::channel();
+        if self
+            .ops
+            .as_ref()
+            .is_some_and(|ops| ops.send(Op::Regenerate(job, tx)).is_ok())
+        {
+            self.ops_sent = id;
+            self.regeneration_flight = Some(RegenerationFlight { selection, result });
+            dialog::connect_notice(Key::RegenerateWorking);
+            self.refresh();
+        } else {
+            dialog::connect_notice(Key::DialogControllerEnded);
+        }
+    }
+
+    fn settle_regeneration(&mut self) {
+        use crate::connect::RegenerationOutcome as Outcome;
+        if self.regeneration_flight.is_none() {
+            return;
+        }
+        self.take_controller_end();
+        let Some(flight) = &self.regeneration_flight else {
+            return;
+        };
+        let completion = match flight.result.try_recv() {
+            Ok(completion) => Some(completion),
+            Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Empty) => return,
+        };
+        let RegenerationFlight { selection, .. } =
+            self.regeneration_flight.take().expect("in flight");
+        let open = self.dialog.phase()
+            == (DialogPhase::Open {
+                generation: selection.generation,
+            })
+            && dialog::admin_selection(selection.generation).as_ref() == Some(&selection);
+        let mut key = Key::RegenerateUnknown;
+        if let Some(completion) = completion {
+            let restart = completion.restart
+                && completion.target.restart_permitted()
+                && open
+                && self.admin_target_valid(&selection)
+                && self.ops_sent == self.ops_done;
+            let prior = completion.was_running;
+            let outcome = completion.outcome;
+            let baseline = restart
+                .then(|| {
+                    self.manager
+                        .regeneration_restart_baseline(&selection.instance_id)
+                })
+                .flatten();
+            drop(completion.target);
+            key = match outcome {
+                Outcome::Updated if baseline.is_some() => {
+                    let (incarnation, previous_seq, previous_launch_number) =
+                        baseline.expect("restart baseline");
+                    if self.manager.start(&selection.instance_id).is_ok() {
+                        self.regeneration_restart = Some(RegenerationRestart {
+                            selection,
+                            incarnation,
+                            previous_seq,
+                            previous_launch_number,
+                            deadline: Instant::now() + SUPERVISORS_WAIT,
+                        });
+                        Key::RegenerateRestarting
+                    } else {
+                        Key::RegenerateRestartFailed
+                    }
+                }
+                Outcome::Updated if prior => Key::RegenerateRestartSkipped,
+                Outcome::Updated => Key::RegenerateUpdated,
+                Outcome::Rejected | Outcome::NotStarted => Key::RegenerateRejected,
+                Outcome::Failed => Key::RegenerateFailed,
+                Outcome::Unknown => Key::RegenerateUnknown,
+                Outcome::StopUnconfirmed => Key::RegenerateStopUnconfirmed,
+            };
+        }
+        if open && !self.quit_asked() {
+            dialog::connect_notice(key);
+        }
+        self.refresh();
+    }
+
+    fn check_regeneration_restart(&mut self) {
+        let Some(restart) = &self.regeneration_restart else {
+            return;
+        };
+        let selection = &restart.selection;
+        if self.quit_asked()
+            || !self.admin_target_valid(selection)
+            || dialog::admin_selection(selection.generation).as_ref() != Some(selection)
+        {
+            self.regeneration_restart = None;
+            return;
+        }
+        let status = self
+            .manager
+            .statuses()
+            .into_iter()
+            .find(|item| item.id == selection.instance_id);
+        let outcome = match status {
+            Some(item)
+                if item.snapshot.seq > restart.previous_seq
+                    && item.incarnation == restart.incarnation
+                    && item.snapshot.state == crate::state::ServerState::Running
+                    && item
+                        .snapshot
+                        .launch
+                        .is_some_and(|launch| launch.number > restart.previous_launch_number)
+                    && matches!(item.applied, crate::manager::AppliedSettings::Confirmed(_)) =>
+            {
+                Some(Key::RegenerateRestarted)
+            }
+            Some(item)
+                if item.snapshot.seq > restart.previous_seq
+                    && item.incarnation == restart.incarnation
+                    && matches!(item.snapshot.state, crate::state::ServerState::Error(_)) =>
+            {
+                Some(Key::RegenerateRestartFailed)
+            }
+            _ if Instant::now() >= restart.deadline => Some(Key::RegenerateRestartFailed),
+            _ => None,
+        };
+        if let Some(key) = outcome {
+            self.regeneration_restart = None;
+            dialog::connect_notice(key);
+        }
+    }
+
     fn copy_connect(&mut self, text: &str) {
         // The isolated scenario has no access to the user's clipboard.
         let success = if fault::enabled() {
             !fault::take(Fault::ConnectCopyFailed)
-                && (text == "a".repeat(64) || text.starts_with("http://127.0.0.1:"))
+                && (text == "a".repeat(64)
+                    || text == "b".repeat(64)
+                    || text.starts_with("http://127.0.0.1:"))
         } else {
             copy_text(self.hwnd, text).is_ok()
         };
@@ -1987,7 +2174,8 @@ impl Ui {
     }
 
     fn maybe_admin_status(&mut self) {
-        if !self.admin_recheck
+        if self.regeneration_flight.is_some()
+            || !self.admin_recheck
             || self.admin_tracker.pending().is_some()
             || self.admin_tracker.has_controller_ended()
         {
@@ -2031,6 +2219,7 @@ impl Ui {
             || !same
             || !self.admin_target_valid(selected.expect("same requires a selection"))
             || self.admin_tracker.pending().is_some()
+            || self.regeneration_flight.is_some()
         {
             self.log("admin_not_sent reason=stale_or_busy");
             self.refresh();
@@ -2042,6 +2231,7 @@ impl Ui {
             AdminAction::Approve => AdminOp::Approve,
             AdminAction::Withdraw => AdminOp::Withdraw,
             AdminAction::Delete => AdminOp::Forget,
+            AdminAction::Regenerate => return,
         };
         if op == AdminOp::Approve && !dialog::admin_grant_target_matches(generation, &ask) {
             self.log("admin_not_sent reason=draft_target_changed");
@@ -2467,6 +2657,7 @@ impl Ui {
         if let Some(generation) = dialog::admin_waiting() {
             self.take_dialog_admin(generation);
         }
+        self.check_regeneration_restart();
         self.try_open_dialog();
         self.update_watch();
     }
@@ -2590,13 +2781,15 @@ impl Ui {
             last: shown.0.map(|record| record.report.clone()),
             last_target: shown.0.and_then(|record| record.saved_target.clone()),
             attempt: shown.1.map(|record| record.report.clone()),
-            busy: !self.admin_tracker.has_controller_ended()
-                && self.admin_tracker.pending().is_some(),
-            changing: !self.admin_tracker.has_controller_ended()
-                && self
-                    .admin_tracker
-                    .pending()
-                    .is_some_and(|request| request.op.changes_state()),
+            busy: self.regeneration_flight.is_some()
+                || !self.admin_tracker.has_controller_ended()
+                    && self.admin_tracker.pending().is_some(),
+            changing: self.regeneration_flight.is_some()
+                || !self.admin_tracker.has_controller_ended()
+                    && self
+                        .admin_tracker
+                        .pending()
+                        .is_some_and(|request| request.op.changes_state()),
             controller_ended: self.admin_tracker.has_controller_ended()
                 || self.controller_ended.is_some(),
             dispatch_ack: self.admin_dispatch_ack,
@@ -2901,6 +3094,8 @@ impl Ui {
         }
         self.quitting = true;
         self.token_flight = None;
+        self.regeneration_flight = None;
+        self.regeneration_restart = None;
         self.quit_began = Some(Instant::now());
         self.probes.quitting.store(true, Ordering::SeqCst);
         // From here no click or script is delivered to this thread any more (the sender refuses).
@@ -4186,6 +4381,8 @@ pub fn run(config: UiConfig) -> i32 {
         admin_selection: None,
         admin_flight: None,
         token_flight: None,
+        regeneration_flight: None,
+        regeneration_restart: None,
         admin_state: ApprovalView::Unchecked,
         admin_recheck: false,
         admin_last: HashMap::new(),

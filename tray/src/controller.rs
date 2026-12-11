@@ -294,17 +294,7 @@ impl Controller {
                 crate::state::DeletionBlock::Unavailable => TokenOutcome::Unavailable,
             };
         }
-        if self.revision != revision
-            || self.invalid.is_some()
-            || !self.settings.as_ref().is_some_and(|saved| {
-                saved
-                    .instance(&request.instance_id)
-                    .is_some_and(|instance| {
-                        request.vault_path.as_deref() == Some(&instance.vault_path)
-                    })
-                    && matches!(settings::read(&self.app_dir), Ok(Disk::Present(now)) if &now == saved)
-            })
-        {
+        if !self.token_target_matches(request, revision) {
             return TokenOutcome::Expired;
         }
         self.admin_runner
@@ -312,6 +302,71 @@ impl Controller {
             .map_or(TokenOutcome::Unavailable, |runner| {
                 runner.read_token(request)
             })
+    }
+
+    fn token_target_matches(&self, request: &AdminRequest, revision: u64) -> bool {
+        self.revision == revision
+            && self.invalid.is_none()
+            && self.settings.as_ref().is_some_and(|saved| {
+                saved
+                    .instance(&request.instance_id)
+                    .is_some_and(|instance| {
+                        request.vault_path.as_deref() == Some(&instance.vault_path)
+                    })
+                    && matches!(settings::read(&self.app_dir), Ok(Disk::Present(now)) if &now == saved)
+            })
+    }
+
+    pub(crate) fn regenerate_token(
+        &mut self,
+        mut job: crate::connect::RegenerationRequest,
+    ) -> crate::connect::RegenerationCompletion {
+        use crate::connect::{RegenerationCompletion, RegenerationOutcome as Result};
+        let current = |controller: &Self, job: &crate::connect::RegenerationRequest| {
+            !job.cancel.is_cancelled()
+                && job.target.matches(
+                    &job.request.instance_id,
+                    job.request.vault_path.as_deref().unwrap_or_default(),
+                )
+                && controller.token_target_matches(&job.request, job.revision)
+        };
+        let approved = |controller: &mut Self, job: &crate::connect::RegenerationRequest| {
+            matches!(controller.admin_runner.as_mut().map(|runner| runner.run(&job.request)),
+                Some(AdminOutcome::Answered(AdminResult::Status(report))) if report.approval == crate::admin::Relation::ThisTarget
+                    && report.generation.as_deref() == Some(job.generation.as_str()))
+        };
+        let mut restart = false;
+        let mut was_running = false;
+        let outcome = if !current(self, &job) || !approved(self, &job) || !current(self, &job) {
+            Result::NotStarted
+        } else {
+            match job.target.stop(&job.cancel) {
+                Err(crate::manager::DeletionStopError::Cancelled) => Result::NotStarted,
+                Err(_) => Result::StopUnconfirmed,
+                Ok(running) if current(self, &job) => {
+                    was_running = running;
+                    let result = self
+                        .admin_runner
+                        .as_mut()
+                        .map_or(Result::NotStarted, |runner| {
+                            runner.regenerate_token(&job.request, &job.generation)
+                        });
+                    restart = result == Result::Updated
+                        && was_running
+                        && current(self, &job)
+                        && approved(self, &job)
+                        && current(self, &job);
+                    result
+                }
+                Ok(_) => Result::NotStarted,
+            }
+        };
+        RegenerationCompletion {
+            outcome,
+            restart,
+            was_running,
+            target: job.target,
+        }
     }
 
     /// Each accepted deletion occupies exactly one item in the operations queue. No report or

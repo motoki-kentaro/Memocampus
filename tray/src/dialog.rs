@@ -120,6 +120,7 @@ pub const EVENT_CONNECT: isize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminAction {
+    Regenerate,
     Status,
     Approve,
     Withdraw,
@@ -299,6 +300,7 @@ pub fn admin_selection(generation: u64) -> Option<AdminSelection> {
 const CONNECT_PAGE: usize = 2;
 const CONNECT_ACTIONS: usize = 7;
 const CONNECT_TOKEN: usize = 8;
+const CONNECT_CONFIRM_NOTE: usize = 10;
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct ConnectContext {
@@ -306,6 +308,7 @@ pub(crate) struct ConnectContext {
     epoch: u64,
     pub approval: Option<String>,
     pub running: crate::state::RunningGeneration,
+    launch: Option<crate::state::LaunchId>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -313,6 +316,7 @@ pub(crate) enum ConnectAction {
     Endpoint,
     Show,
     Copy,
+    Regenerate,
 }
 
 thread_local! {
@@ -351,6 +355,7 @@ pub(crate) fn connect_context(generation: u64) -> Option<ConnectContext> {
             epoch: CONNECT_EPOCH.with(Cell::get),
             approval,
             running: listed.status.snapshot.generation.clone(),
+            launch: listed.status.snapshot.launch,
         })
     })
     .flatten()
@@ -407,6 +412,36 @@ pub(crate) fn clear_connect() {
     }
 }
 
+pub(crate) fn invalidate_for_regeneration() {
+    // Approval generation is deliberately unchanged by regeneration.
+    clear_connect();
+}
+
+#[cfg(test)]
+#[test]
+fn regeneration_expires_old_token_requests_with_the_same_approval() {
+    let context = || ConnectContext {
+        selection: AdminSelection {
+            generation: 1,
+            instance_id: "A".into(),
+            saved_target: "saved".into(),
+            revision: 2,
+            epoch: 1,
+        },
+        epoch: CONNECT_EPOCH.with(Cell::get),
+        approval: Some("unchanged".into()),
+        running: crate::state::RunningGeneration::None,
+        launch: None,
+    };
+    let pending = context();
+    CONNECT_ASK.with(|slot| *slot.borrow_mut() = Some((context(), ConnectAction::Copy)));
+    TOKEN_DISPLAY.with(|slot| *slot.borrow_mut() = Some(context()));
+    invalidate_for_regeneration();
+    assert!(!connect_result_current(Some(&context()), &pending));
+    assert!(take_connect(1).is_none());
+    assert!(TOKEN_DISPLAY.with(|slot| slot.borrow().is_none()));
+}
+
 pub(crate) fn show_token(context: ConnectContext, token: &crate::connect::Secret) {
     token_text(Some(token.as_str()), true);
     TOKEN_DISPLAY.with(|slot| *slot.borrow_mut() = Some(context));
@@ -444,6 +479,7 @@ fn expired_connection_result_cannot_drive_display_or_copy() {
         epoch,
         approval: Some(approval.into()),
         running: crate::state::RunningGeneration::None,
+        launch: None,
     };
     let original = context(1, 1, "generation");
     assert!(connect_result_current(Some(&original), &original));
@@ -467,6 +503,12 @@ fn on_connect_button(dialog: HWND, action: ConnectAction) {
     let Some(context) = connect_context(generation) else {
         return;
     };
+    if with_gui(|gui| gui.confirm.is_some()).unwrap_or(true) {
+        if action == ConnectAction::Endpoint {
+            on_regeneration_button(dialog, true);
+        }
+        return;
+    }
     if action == ConnectAction::Show && TOKEN_DISPLAY.with(|slot| slot.borrow().is_some()) {
         clear_connect();
         return;
@@ -483,6 +525,63 @@ fn on_connect_button(dialog: HWND, action: ConnectAction) {
     if !post(dialog, EVENT_CONNECT) {
         clear_connect();
     }
+}
+
+pub(crate) fn regeneration_allowed(generation: u64) -> bool {
+    connect_context(generation).is_some_and(|ctx| ctx.approval.is_some())
+        && with_gui(|gui| gui.regeneration_allowed()).unwrap_or(false)
+}
+
+fn on_regeneration_button(dialog: HWND, back: bool) {
+    if CONNECT_ASK.with(|slot| slot.borrow().is_some()) {
+        return;
+    }
+    let generation = generation_of(dialog);
+    let context = connect_context(generation);
+    let allowed = regeneration_allowed(generation);
+    let decision = with_gui(|gui| {
+        let mut posted = None;
+        if gui.regeneration_context.is_some() {
+            if back || !allowed || gui.regeneration_context != context {
+                gui.confirm = None;
+                gui.regeneration_context = None;
+            } else if gui.confirm_ready() && !CONNECT_ASK.with(|slot| slot.borrow().is_some()) {
+                let context = gui
+                    .regeneration_context
+                    .take()
+                    .expect("confirmation context");
+                gui.confirm = None;
+                CONNECT_ASK
+                    .with(|slot| *slot.borrow_mut() = Some((context, ConnectAction::Regenerate)));
+                posted = Some(EVENT_CONNECT);
+            } else {
+                gui.message = Some(t(gui.lang, Key::AdminConfirmResize));
+            }
+        } else if !back && allowed && gui.confirm.is_none() {
+            let ctx = context.expect("eligible selection");
+            let selection = &ctx.selection;
+            gui.confirm = Some(AdminAsk {
+                generation,
+                action: AdminAction::Regenerate,
+                instance_id: selection.instance_id.clone(),
+                saved_target: selection.saved_target.clone(),
+                revision: selection.revision,
+                selection_epoch: selection.epoch,
+            });
+            gui.regeneration_context = Some(ctx);
+            gui.confirm_fits = false;
+            gui.confirm_measured = None;
+            gui.message = None;
+        } else {
+            return Decision::Nothing;
+        }
+        let mut plan = Plan::default();
+        gui.refresh_plan(&mut plan);
+        Decision::Plan(Box::new(plan), posted)
+    })
+    .unwrap_or(Decision::Nothing);
+    carry_out(dialog, decision);
+    relayout(dialog);
 }
 
 pub fn admin_grant_target_matches(generation: u64, ask: &AdminAsk) -> bool {
@@ -1278,6 +1377,9 @@ unsafe extern "system" fn dialog_proc(
                 (id, BN_CLICKED) if id == ids::page(CONNECT_PAGE, CONNECT_ACTIONS, 2) => {
                     on_connect_button(dialog, ConnectAction::Copy)
                 }
+                (id, BN_CLICKED) if id == ids::page(CONNECT_PAGE, CONNECT_ACTIONS, 4) => {
+                    on_regeneration_button(dialog, false)
+                }
                 (id, BN_CLICKED) if is_browse(id) => on_browse(dialog),
                 (_, EN_CHANGE | BN_CLICKED) if lparam != 0 => on_field_changed(lparam as HWND),
                 // Enter (`IDOK`: no button has that id) and anything else: nothing.
@@ -1499,6 +1601,7 @@ struct Gui {
     /// Cancel was asked once with unsaved changes: the next one closes.
     discard_armed: bool,
     confirm: Option<AdminAsk>,
+    regeneration_context: Option<ConnectContext>,
     /// R2-01: the confirmation was measured to fit (whole page, execute button inside it) by the
     /// last layout, for the note text in `confirm_measured`. A new confirmation starts unmeasured
     /// (false, `None`); only `relayout` sets it, and only for the text it measured.
@@ -1613,6 +1716,22 @@ impl Gui {
             && self.saved_in_basis(id)
     }
 
+    fn regeneration_allowed(&self) -> bool {
+        self.page == CONNECT_PAGE && !self.admin_busy() && self.saving.is_none()
+            && self.writable == Writable::Yes
+            && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.controller == model::ControllerHealth::Live && !snapshot.admin.controller_ended && !snapshot.admin.busy)
+            && self.draft.as_ref().is_some_and(|draft| !draft.dirty())
+            && self.selected_listed().is_some_and(|selected| {
+                self.saved_in_basis(&selected.status.id) && selected.status.deletion_block.is_none()
+                    && selected.status.previous == crate::manager::Previous::Ended
+                    && selected.status.hold.is_none()
+                    && matches!(selected.status.snapshot.state, crate::state::ServerState::Running | crate::state::ServerState::Stopped)
+            })
+            && self.admin_view().is_some_and(|view| matches!(&view.state,
+                model::ApprovalView::Known(report) if report.approval == crate::admin::Relation::ThisTarget
+                    && report.generation.is_some()))
+    }
+
     fn admin_view(&self) -> Option<&model::AdminView> {
         let listed = self.selected_listed()?;
         let view = &self.snapshot.as_ref()?.admin;
@@ -1648,6 +1767,15 @@ impl Gui {
                 ],
             ),
             AdminAction::Status => t(self.lang, Key::AdminHelp),
+            AdminAction::Regenerate => fill(
+                self.lang,
+                Key::RegenerateConfirm,
+                &[
+                    ("name", name),
+                    ("id", &confirm.instance_id),
+                    ("target", &confirm.saved_target),
+                ],
+            ),
         }
     }
 
@@ -1774,6 +1902,38 @@ impl Gui {
                     wanted.push((self.pages[at][2].label, self.admin_confirmation_text()));
                 }
                 if *tab == model::Tab::Connect {
+                    let actions = &self.pages[at][CONNECT_ACTIONS];
+                    let confirming = self.regeneration_context.is_some();
+                    wanted.push((
+                        actions.label,
+                        t(
+                            self.lang,
+                            if confirming {
+                                Key::AdminBack
+                            } else {
+                                Key::CopyConnectEndpoint
+                            },
+                        ),
+                    ));
+                    wanted.push((
+                        actions.button,
+                        t(
+                            self.lang,
+                            if confirming {
+                                Key::AdminConfirm
+                            } else {
+                                Key::RegenerateToken
+                            },
+                        ),
+                    ));
+                    wanted.push((
+                        self.pages[at][CONNECT_CONFIRM_NOTE].label,
+                        if confirming {
+                            self.admin_confirmation_text()
+                        } else {
+                            t(self.lang, Key::TokenClipboardNote)
+                        },
+                    ));
                     if let Some(listed) = listed.as_ref().filter(|_| !is_new) {
                         let admin = model::admin_values(
                             &snapshot.admin,
@@ -1966,13 +2126,18 @@ impl Gui {
             let saved = self
                 .selected_listed()
                 .filter(|row| self.saved_in_basis(&row.status.id));
+            let confirming = self.regeneration_context.is_some();
             wanted.push((
                 actions.label,
-                saved.and_then(model::connect_endpoint).is_some(),
+                confirming || saved.and_then(model::connect_endpoint).is_some() && !locked,
             ));
             let token_controls = saved.is_some() && self.saving.is_none() && !locked;
             wanted.push((actions.values[0], token_controls));
             wanted.push((actions.values[1], token_controls));
+            wanted.push((
+                actions.button,
+                self.regeneration_allowed() && (!confirming || self.confirm_ready()),
+            ));
         }
         if let Some(actions) = self.pages.get(1).and_then(|rows| rows.get(1)) {
             let selected_saved = self
@@ -2279,6 +2444,13 @@ fn apply_snapshot(snapshot: Rc<DialogSnapshot>, version: u64) {
                 || snapshot.revision != confirm.revision
                 || (confirm.action == AdminAction::Delete
                     && !gui.deletion_allowed(&confirm.instance_id))
+                || (confirm.action == AdminAction::Regenerate && (!gui.regeneration_allowed()
+                    || gui.regeneration_context.as_ref().is_none_or(|ctx| !snapshot.instances.iter().any(|item| {
+                        item.status.id == confirm.instance_id && item.status.snapshot.launch == ctx.launch
+                            && item.status.snapshot.generation == ctx.running
+                            && gui.admin_view().is_some_and(|view| matches!(&view.state,
+                                model::ApprovalView::Known(report) if report.generation == ctx.approval))
+                    }))))
                 || snapshot.instances.iter().all(|item| {
                     item.status.id != confirm.instance_id
                         || item.status.saved.vault_path != confirm.saved_target
@@ -2286,6 +2458,7 @@ fn apply_snapshot(snapshot: Rc<DialogSnapshot>, version: u64) {
         });
         if confirmation_invalid {
             gui.confirm = None;
+            gui.regeneration_context = None;
             gui.message = Some(t(
                 gui.lang,
                 if snapshot.controller != model::ControllerHealth::Live
@@ -2538,6 +2711,9 @@ fn on_admin_button(dialog: HWND, button: usize) {
         relayout(dialog);
     }
     let decision = with_gui(|gui| {
+        if gui.regeneration_context.is_some() {
+            return Decision::Nothing;
+        }
         if gui.saving.is_some()
             || gui.admin_busy()
             || gui.admin_requesting
@@ -3565,6 +3741,7 @@ fn build(dialog: HWND, lang: Lang) -> Result<(), ()> {
         message: None,
         discard_armed: false,
         confirm: None,
+        regeneration_context: None,
         confirm_fits: false,
         confirm_measured: None,
         admin_requesting: false,
@@ -3772,7 +3949,7 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                         holds_values: false,
                         second_name: null,
                         edit: None,
-                        button: null,
+                        button: make(4, Key::RegenerateToken)?,
                     }
                 }
                 RowKind::Actions => PageRow {
@@ -4019,9 +4196,14 @@ fn relayout(dialog: HWND) {
     );
     // Each note as high as its text needs at this width and font (measured: a note is never cut,
     // whatever the language, the DPI or the text size; its rows' kind is the least).
-    let Some((font, lang, admin_note)) =
-        with_gui(|gui| (gui.font.handle, gui.lang, gui.admin_confirmation_text()))
-    else {
+    let Some((font, lang, admin_note, regenerate)) = with_gui(|gui| {
+        (
+            gui.font.handle,
+            gui.lang,
+            gui.admin_confirmation_text(),
+            gui.regeneration_context.is_some(),
+        )
+    }) else {
         return;
     };
     let note_width = display.w - 2 * layout::scale(layout::PAGE_PADDING, dpi);
@@ -4036,7 +4218,11 @@ fn relayout(dialog: HWND) {
                 .enumerate()
                 .map(|(at, row)| match (row.kind, row.label) {
                     (RowKind::Note(least), Some(key)) => {
-                        if *tab_kind == model::Tab::Access && at == ADMIN_NOTE_ROW {
+                        if (!regenerate && *tab_kind == model::Tab::Access && at == ADMIN_NOTE_ROW)
+                            || (regenerate
+                                && *tab_kind == model::Tab::Connect
+                                && at == CONNECT_CONFIRM_NOTE)
+                        {
                             let measured = if fault::take(Fault::ConfirmNoteUnmeasured) {
                                 None // as when no DC can be had, or nothing is drawn
                             } else {
@@ -4076,7 +4262,17 @@ fn relayout(dialog: HWND) {
         0
     };
     let fit_area = Rect::new(display.x, display.y, display.w, display.h - reserve);
-    let access_fits = kinds.get(ACCESS_PAGE).is_some_and(|rows| {
+    let confirmation_page = if regenerate {
+        CONNECT_PAGE
+    } else {
+        ACCESS_PAGE
+    };
+    let action_row = if regenerate {
+        CONNECT_ACTIONS
+    } else {
+        ADMIN_ACTIONS_ROW
+    };
+    let access_fits = kinds.get(confirmation_page).is_some_and(|rows| {
         CONFIRM_ROOM.store(
             display.h - layout::page_height(dpi, line_px, rows),
             Ordering::SeqCst,
@@ -4086,7 +4282,7 @@ fn relayout(dialog: HWND) {
             dpi,
             line_px,
             rows,
-            ADMIN_ACTIONS_ROW,
+            action_row,
             admin_note_measured,
         )
     });

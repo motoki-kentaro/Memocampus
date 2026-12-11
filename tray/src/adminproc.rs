@@ -155,6 +155,21 @@ impl AdminRunner for ProcessAdmin {
         };
         crate::connect::classify(request, exchange(self, &bytes, deadline))
     }
+
+    fn regenerate_token(
+        &mut self,
+        request: &AdminRequest,
+        generation: &str,
+    ) -> crate::connect::RegenerationOutcome {
+        let deadline = Instant::now() + self.timeout;
+        if !crate::settings::is_instance_id(generation) {
+            return crate::connect::RegenerationOutcome::Rejected;
+        }
+        let Ok(bytes) = request.encode_with_generation("regenerate_token", Some(generation)) else {
+            return crate::connect::RegenerationOutcome::Rejected;
+        };
+        crate::connect::classify_regeneration(request, exchange(self, &bytes, deadline))
+    }
 }
 
 /// The child, until it is reaped. Field order is drop order: the thread and process handles, then

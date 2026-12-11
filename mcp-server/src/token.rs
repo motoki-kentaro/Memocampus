@@ -36,14 +36,13 @@
 //! `Authorization: Bearer` header and compared in constant time.
 
 use memocampus_native_host::mcp_publication::{
-    http_token_text, ReadHold, HTTP_TOKEN_CHARS, HTTP_TOKEN_FILE_LIMIT, TOKEN_TEMP_PREFIX,
-    TOKEN_TEMP_SUFFIX,
+    generate_http_token, http_token_text, ReadHold, HTTP_TOKEN_CHARS, HTTP_TOKEN_FILE_LIMIT,
+    TOKEN_TEMP_PREFIX, TOKEN_TEMP_SUFFIX,
 };
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const TOKEN_BYTES: usize = HTTP_TOKEN_CHARS / 2;
 pub const TOKEN_CHARS: usize = HTTP_TOKEN_CHARS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,16 +103,8 @@ impl Token {
     }
 
     fn generate() -> Result<Self, TokenError> {
-        let mut bytes = [0u8; TOKEN_BYTES];
-        getrandom::fill(&mut bytes).map_err(|_| TokenError::Random)?;
-        let mut token = [0u8; TOKEN_CHARS];
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        for (i, byte) in bytes.iter().enumerate() {
-            token[2 * i] = HEX[usize::from(byte >> 4)];
-            token[2 * i + 1] = HEX[usize::from(byte & 0x0f)];
-        }
         Ok(Self {
-            value: token,
+            value: generate_http_token().map_err(|_| TokenError::Random)?,
             file: None,
         })
     }

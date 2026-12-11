@@ -59,6 +59,25 @@ pub const TOKEN_FILE: &str = "http-token";
 pub const HTTP_TOKEN_CHARS: usize = 64;
 pub const HTTP_TOKEN_FILE_LIMIT: u64 = 128;
 
+pub fn generate_http_token() -> Result<[u8; HTTP_TOKEN_CHARS], getrandom::Error> {
+    let mut random = [0u8; HTTP_TOKEN_CHARS / 2];
+    getrandom::fill(&mut random)?;
+    let mut token = [0; HTTP_TOKEN_CHARS];
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (pair, byte) in token
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(random.iter().copied())
+    {
+        pair[0] = HEX[usize::from(byte >> 4)];
+        pair[1] = HEX[usize::from(byte & 0xf)];
+    }
+    random.fill(0);
+    std::hint::black_box(random);
+    Ok(token)
+}
+
 /// The HTTP credential file admits one optional LF or CRLF after the lowercase hex.
 pub fn http_token_text(bytes: &[u8]) -> Option<&str> {
     let bytes = bytes

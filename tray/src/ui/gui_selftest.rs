@@ -1127,21 +1127,41 @@ pub(super) fn run_admin(
         "connect_token_can_be_copied_without_display",
         connect_button(2) && wait_until(&copied, 8) && hidden(),
     );
-    fault::arm(Fault::ConnectCopyFailed, 1);
-    ok &= step(
-        "connect_copy_failure_is_reported",
-        connect_button(0)
-            && wait_until(
-                &|| text_of(dialog::control(ids::NOTICE)) == t(lang, Key::OpCopyFailed),
-                5,
-            ),
-    );
     let reads = || {
         admin_record_path
             .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map_or(0, |text| text.matches("\"op\":\"read_token\"").count())
     };
+    fault::arm(Fault::ConnectCopyFailed, 1);
+    let before_failed_copy = reads();
+    ok &= step(
+        "connect_token_copy_failure_is_reported",
+        connect_button(2)
+            && wait_until(
+                &|| reads() > before_failed_copy && fault::taken(Fault::ConnectCopyFailed) == 1,
+                8,
+            )
+            && wait_until(
+                &|| text_of(dialog::control(ids::NOTICE)) == t(lang, Key::OpCopyFailed),
+                5,
+            )
+            && !copied()
+            && hidden(),
+    );
+    ok &= step(
+        "connect_copy_failure_is_reported",
+        connect_button(0)
+            && wait_until(&copied, 5)
+            && {
+                fault::arm(Fault::ConnectCopyFailed, 1);
+                connect_button(0)
+            }
+            && wait_until(
+                &|| text_of(dialog::control(ids::NOTICE)) == t(lang, Key::OpCopyFailed),
+                5,
+            ),
+    );
     let previous = reads();
     ok &= step(
         "connect_tab_departure_expires_a_pending_display",
@@ -1157,6 +1177,62 @@ pub(super) fn run_admin(
             && wait_until(&|| page_of(tab) == 2 && hidden(), 5)
             && post(tab, WM_KEYDOWN, VK_LEFT, 0)
             && wait_until(&|| page_of(tab) == 1, 5),
+    );
+    let rotation_marker = app_dir.join(format!("stub-regenerated-{}", saved.id));
+    let rotation_button = dialog::control(ids::page(2, 7, 4));
+    let running_pid = || {
+        probes
+            .statuses
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|status| status.id == saved.id && status.snapshot.state == ServerState::Running)
+            .and_then(|status| status.snapshot.pid)
+    };
+    let was_running = running_pid();
+    ok &= step(
+        "connect_regeneration_requires_a_visible_confirmation",
+        post(tab, WM_KEYDOWN, VK_RIGHT, 0)
+            && wait_until(&|| page_of(tab) == 2 && enabled(rotation_button), 5)
+            && connect_button(1)
+            && wait_until(&retrieved, 8)
+            && {
+                dialog::reserve_confirm_room(100_000);
+                connect_button(4)
+            }
+            && wait_until(
+                &|| text_of(dialog::control(ids::page(2, 10, 0))).contains(&saved.id),
+                5,
+            )
+            && connect_button(4)
+            && wait_until(
+                &|| text_of(dialog::control(ids::NOTICE)) == t(lang, Key::AdminConfirmResize),
+                5,
+            )
+            && !rotation_marker.exists()
+            && retrieved(),
+    );
+    dialog::reserve_confirm_room(0);
+    ok &= step(
+        "connect_regeneration_clears_old_token_and_restarts_only_after_success",
+        resize(1300, 870)
+            && wait_until(&|| enabled(rotation_button), 5)
+            && connect_button(4)
+            && wait_until(&|| rotation_marker.exists() && hidden(), 8)
+            && wait_until(
+                &|| {
+                    was_running.is_some() && running_pid().is_some() && running_pid() != was_running
+                },
+                15,
+            )
+            && wait_until(
+                &|| text_of(dialog::control(ids::NOTICE)) == t(lang, Key::RegenerateRestarted),
+                5,
+            )
+            && connect_button(1)
+            && wait_until(&|| token_field() == "b".repeat(64), 8)
+            && post(tab, WM_KEYDOWN, VK_LEFT, 0)
+            && wait_until(&|| page_of(tab) == 1 && hidden(), 5),
     );
     ok &= step(
         "admin_gui_explicit_regrant",
