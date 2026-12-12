@@ -21,6 +21,10 @@
   #error AppVersion is required: ISCC.exe /DAppVersion=<x.y.z> /DChromeExtensionId=<id> installer\memocampus.iss
 #endif
 
+#ifndef StageDir
+  #error StageDir is required: ISCC.exe /DStageDir="<absolute stage directory>"
+#endif
+
 ; The Chrome Web Store extension id: exactly 32 characters, each a to p (lower case). A dummy is never
 ; supplied here; without a valid id the compile stops.
 #ifndef ChromeExtensionId
@@ -111,9 +115,9 @@ Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl,i18n\ja.isl"
 
 [Files]
 ; Exactly these three. A missing source file stops the compile; nothing is generated.
-Source: "stage\memocampus-native-host.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "stage\memocampus-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "stage\memocampus-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\memocampus-native-host.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\memocampus-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\memocampus-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; License and notices for files distributed with the Windows binaries.
 Source: "..\LICENSE"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\NATIVE_THIRD_PARTY_NOTICES.md"; DestDir: "{app}\licenses"; Flags: ignoreversion

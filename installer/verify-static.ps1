@@ -112,7 +112,7 @@ function Invoke-Checks([string]$dir, [bool]$quiet) {
   Check 'product output name is Memocampus-Setup-x64 in out' (($iss -match '(?m)^\s*#define SetupOutputName "Memocampus-Setup-x64"') -and ($iss -match '(?m)^\s*#define SetupOutputDir "out"') -and ($iss -match '(?m)^OutputBaseFilename=\{#SetupOutputName\}\s*$'))
   Check 'running programs are not closed or restarted' (($iss -match '(?m)^CloseApplications=no\s*$') -and ($iss -match '(?m)^RestartApplications=no\s*$'))
   $files = @([regex]::Matches($iss, '(?m)^Source:\s*"([^"]+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
-  Check 'Files lists exactly the three stage executables and the existing license notices' (($files -join '|') -eq '..\LICENSE|..\LICENSES\Apache-2.0.txt|..\LICENSES\OpenSSL.txt|..\LICENSES\SQLCipher.txt|..\NATIVE_THIRD_PARTY_NOTICES.md|..\THIRD_PARTY_NOTICES.md|stage\memocampus-mcp.exe|stage\memocampus-native-host.exe|stage\memocampus-tray.exe')
+  Check 'Files lists exactly the three explicitly staged executables and the existing license notices' (($files -join '|') -eq '..\LICENSE|..\LICENSES\Apache-2.0.txt|..\LICENSES\OpenSSL.txt|..\LICENSES\SQLCipher.txt|..\NATIVE_THIRD_PARTY_NOTICES.md|..\THIRD_PARTY_NOTICES.md|{#StageDir}\memocampus-mcp.exe|{#StageDir}\memocampus-native-host.exe|{#StageDir}\memocampus-tray.exe')
   Check 'the license and notice files are installed under the product directory' (($iss -match '(?m)^Source: "\.\.\\LICENSE"; DestDir: "\{app\}\\licenses"') -and ($iss -match '(?m)^Source: "\.\.\\NATIVE_THIRD_PARTY_NOTICES\.md"; DestDir: "\{app\}\\licenses"') -and ($iss -match '(?m)^Source: "\.\.\\THIRD_PARTY_NOTICES\.md"; DestDir: "\{app\}\\licenses"') -and (@([regex]::Matches($iss, '(?m)^Source: "\.\.\\LICENSES\\[^" ]+"; DestDir: "\{app\}\\licenses"')).Count -eq 3))
   Check 'no wildcard and no recursion in Files' (($iss -notmatch '(?m)^Source:.*[\*\?]') -and ($iss -notmatch 'recursesubdirs'))
   $icons = @([regex]::Matches($iss, '(?m)^Name:\s*"\{group\}[^"]*".*$') | ForEach-Object { $_.Value })
@@ -156,8 +156,9 @@ function Invoke-Checks([string]$dir, [bool]$quiet) {
   # The executable the manifest points at: the one NmhRegister is given, and the one [Files] puts in {app}.
   $registered = [regex]::Match($iss, "NmhRegister\(HostKeyPath, ManifestFile, HostName, App \+ '\\([^'\\]+)', BuiltInExtensionId, Err\)")
   Check 'NmhRegister is given {app}\memocampus-native-host.exe' ($registered.Success -and ($registered.Groups[1].Value -ceq 'memocampus-native-host.exe') -and ($iss -match "App := ExpandConstant\('\{app\}'\);"))
-  $placed = @([regex]::Matches($iss, '(?m)^Source:\s*"stage\\([^"]+)";\s*DestDir:\s*"\{app\}"') | ForEach-Object { $_.Groups[1].Value })
+  $placed = @([regex]::Matches($iss, '(?m)^Source:\s*"\{#StageDir\}\\([^"]+)";\s*DestDir:\s*"\{app\}"') | ForEach-Object { $_.Groups[1].Value })
   Check 'the executable given to NmhRegister is one that [Files] places in {app}' ($registered.Success -and ($placed -ccontains $registered.Groups[1].Value))
+  Check '[Files] requires an explicit StageDir and has no fixed stage fallback' (($issText -match '#ifndef StageDir\s+#error StageDir is required') -and (($placed | Sort-Object) -join '|' -ceq 'memocampus-mcp.exe|memocampus-native-host.exe|memocampus-tray.exe') -and ($iss -notmatch '(?m)^Source:\s*"stage\\'))
 
   # --- Ownership and failure handling ----------------------------------------------------------------
   Check 'an existing registration is checked before install and again before writing' (($iss -match 'NmhCheckRegistration\(HostKeyPath, ManifestFile, Why\)') -and ($pas -match 'if not NmhCheckRegistration\(KeyPath, ManifestPath, Why\) then begin'))
@@ -419,7 +420,9 @@ if ($Compile) {
     # scratch copy and its output live under the temp folder and are deleted, and installer\stage and
     # installer\out are never touched. (The real three executables are used only by build.ps1.)
     $src = Join-Path $out 'src'
-    New-Item -ItemType Directory -Path (Join-Path $src 'stage') | Out-Null
+    $stageDir = Join-Path $out 'isolated Stage Dir With Spaces'
+    New-Item -ItemType Directory -Path $src | Out-Null
+    New-Item -ItemType Directory -Path $stageDir | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $out 'LICENSES') | Out-Null
     foreach ($f in 'memocampus.iss', 'nmh.pas', 'lifecycle.pas') { Copy-Item -LiteralPath (Join-Path $here $f) -Destination $src }
     Copy-Item -LiteralPath (Join-Path $here 'i18n') -Destination $src -Recurse
@@ -429,16 +432,20 @@ if ($Compile) {
     foreach ($f in 'Apache-2.0.txt', 'OpenSSL.txt', 'SQLCipher.txt') {
       Copy-Item -LiteralPath (Join-Path $repo "LICENSES\$f") -Destination (Join-Path $out 'LICENSES')
     }
-    foreach ($f in 'memocampus-native-host.exe', 'memocampus-mcp.exe', 'memocampus-tray.exe') { [IO.File]::WriteAllBytes((Join-Path $src "stage\$f"), [byte[]](0x4D, 0x5A)) }
+    foreach ($f in 'memocampus-native-host.exe', 'memocampus-mcp.exe', 'memocampus-tray.exe') { [IO.File]::WriteAllBytes((Join-Path $stageDir $f), [byte[]](0x4D, 0x5A)) }
     $iss = Join-Path $src 'memocampus.iss'
     $good = 'abcdefghijklmnopabcdefghijklmnop'
-    function Compile-With([string[]]$defs) {
+    $stageDefine = '--define=StageDir=' + [IO.Path]::GetFullPath($stageDir)
+    function Compile-With([string[]]$defs, [switch]$NoStageDir) {
       # The compiler reports its errors on stderr: capture both streams, keep the text for the reason check.
       $ErrorActionPreference = 'Continue'
-      $text = (& $Iscc /Q "/O$out" /Fverify $defs $iss 2>&1 | ForEach-Object { "$_" }) -join "`n"
+      $allDefs = @($defs)
+      if (-not $NoStageDir) { $allDefs += $stageDefine }
+      $text = (& $Iscc /Q "/O$out" /Fverify $allDefs $iss 2>&1 | ForEach-Object { "$_" }) -join "`n"
       return @{ code = $LASTEXITCODE; text = $text }
     }
     $cases = @(
+      @{ n = 'no StageDir'; d = @('/DAppVersion=0.0.1', "/DChromeExtensionId=$good"); fail = $true; why = 'StageDir is required'; noStage = $true },
       @{ n = 'no extension id'; d = @('/DAppVersion=0.0.1'); fail = $true; why = 'ChromeExtensionId is required' },
       @{ n = 'no version'; d = @("/DChromeExtensionId=$good"); fail = $true; why = 'AppVersion is required' },
       @{ n = 'empty id'; d = @('/DAppVersion=0.0.1', '/DChromeExtensionId='); fail = $true; why = 'ChromeExtensionId is required|exactly 32' },
@@ -455,7 +462,7 @@ if ($Compile) {
     )
     try {
       foreach ($c in $cases) {
-        $r = Compile-With $c.d
+        $r = if ($c.ContainsKey('noStage') -and $c.noStage) { Compile-With $c.d -NoStageDir } else { Compile-With $c.d }
         $why = ''
         if ($c.fail) {
           # Refused AND for the stated reason: a compiler that fails for another reason (a missing input,

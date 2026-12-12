@@ -4,7 +4,7 @@
 //! checks the release executable the same way.)
 #![cfg(all(windows, target_env = "msvc"))]
 
-use std::{os::windows::ffi::OsStrExt, path::Path};
+use std::{os::windows::ffi::OsStrExt, path::{Path, PathBuf}};
 use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{
     EnumResourceLanguagesW, EnumResourceNamesW, FindResourceW, LoadLibraryExW, LoadResource,
@@ -12,9 +12,13 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{RT_GROUP_ICON, RT_ICON, RT_MANIFEST};
 
-/// The executable, loaded as data (no code runs); freed by the caller.
+/// The executable, loaded as data (no code runs); freed by the caller. Packaging can override the
+/// Cargo-built default so this same contract checks the exact staged executable that Inno packs.
 fn load_exe() -> *mut core::ffi::c_void {
-    let exe: Vec<u16> = Path::new(env!("CARGO_BIN_EXE_memocampus-tray"))
+    let path = std::env::var_os("MEMOCAMPUS_ICON_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_memocampus-tray")));
+    let exe: Vec<u16> = path
         .as_os_str()
         .encode_wide()
         .chain([0])
