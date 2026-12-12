@@ -1,6 +1,12 @@
-# Memocampus
+<p align="center">
+  <img src="assets/logo.svg" alt="Memocampus" width="320">
+</p>
 
-**日本語** | [English](README.en.md)
+<p align="center">
+  <img src="assets/copy.svg" alt="No More Bookmarks." width="480">
+</p>
+
+<p align="center"><strong>日本語</strong> | <a href="README.en.md">English</a></p>
 
 [![CI](https://github.com/motoki-kentaro/Memocampus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/motoki-kentaro/Memocampus/actions/workflows/ci.yml?query=branch%3Amain)
 [![Rust Native](https://img.shields.io/badge/Rust%20Native-B7410E?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
@@ -8,10 +14,10 @@
 [![Chrome MV3](https://img.shields.io/badge/Chrome%20MV3-4285F4?style=flat-square&logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/develop/migrate/what-is-mv3)
 [![SQLCipher](https://img.shields.io/badge/SQLCipher-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://www.zetetic.net/sqlcipher/)
 
-Windows版Google Chromeで見たWebページ・画像・ページの原本を、あなたのPC上の「Vault」に記録して、あとから探せるようにするツールです。
+Windows版Google Chromeで見たWebページ・画像・ページの原本を、あなたのPC上の「Vault」に記録し、あとから検索・再発見するためのツールです。閲覧情報をユーザー自身が管理し、特定のAIサービスに依存しないことを大切にしています。
 
 > [!IMPORTANT]
-> Memocampus v0.1.0を正式に公開しました。Windowsアプリのインストーラーは[GitHub ReleasesのMemocampus v0.1.0のページ](https://github.com/motoki-kentaro/Memocampus/releases/tag/v0.1.0)から、Chrome拡張機能は[Chrome Web StoreのMemocampusのページ](https://chromewebstore.google.com/detail/memocampus/cdklofjfcjagkaclekmicliailmlnfla)から入手できます。記録には両方が必要です（3章）。
+> v0.2.0はリリース準備中です。正式公開前のため、ダウンロード可否や各配布先のバージョンを確認してから利用してください。公開時は[GitHub Releases](https://github.com/motoki-kentaro/Memocampus/releases)にWindows版、[Chrome Web Store](https://chromewebstore.google.com/detail/memocampus/cdklofjfcjagkaclekmicliailmlnfla)に拡張機能を掲載します。Windowsアプリと拡張機能は、対応するv0.2.0を揃えてください。
 
 ## 1. Memocampusとは
 
@@ -19,7 +25,9 @@ Windows版Google Chromeで見たWebページ・画像・ページの原本を、
 - **手動の保存**：右クリックメニューから、画像やページ全体（MHTML形式）をVaultに保存できます。
 - **検索と振り返り**：サイドパネルとHistoryページで、記録をURL・タイトル・日付から探せます。
 - **ローカルに保存**：記録はあなたのPC上のVault（SQLiteファイル）に保存されます。Vaultは既定で暗号化します。
+- **Chrome ProfileごとのVault**：各Chrome Profileで別々のActive Vaultを選びます。Vaultはユーザーが選択し、見つからないVaultを自動作成しません。同じVaultを複数Profileで同時に使うことはできません。
 - **AIとの連携（任意）**：あなたが承認した場合に限り、MCPクライアント（Claude DesktopなどのAIアプリ）がVaultの一部を読み取れます。承認しなければ、MCPクライアントに記録を渡すことはありません。
+- **複数MCP Instance**：Windows TrayでInstanceごとにVault Targetと公開承認を管理します。Chrome ProfileのActive Vaultとは独立しており、MCP Serverは選択した固定Targetを読み取り専用で参照します。
 
 > [!NOTE]
 > 通常の記録はローカルのVaultに保存されます。ただし、MCP連携を承認すると、MCPクライアントに渡ったデータはそのクライアントの管理下に移ります。クライアントによっては、データがAIの提供元へ送信される場合があります。
@@ -45,19 +53,20 @@ Memocampusは、次の2つの部品を別々に導入します。どちらか一
 | 部品 | 入手先 | 現在の状況 |
 |---|---|---|
 | Chrome拡張機能「Memocampus」 | [Chrome Web StoreのMemocampusのページ](https://chromewebstore.google.com/detail/memocampus/cdklofjfcjagkaclekmicliailmlnfla) | 公開中。Chromeへの追加は、あなたがストアで行います |
-| Windowsアプリ（Native Host・MCPサーバー・トレイ） | [GitHub ReleasesのMemocampus v0.1.0のページ](https://github.com/motoki-kentaro/Memocampus/releases/tag/v0.1.0)のインストーラー `Memocampus-Setup-x64.exe` | 公開中（v0.1.0）。インストーラーの実行は、あなたが行います |
+| Windowsアプリ（Native Host・MCPサーバー・トレイ） | [GitHub Releases](https://github.com/motoki-kentaro/Memocampus/releases)の `Memocampus-Setup-x64.exe` | v0.2.0リリース準備中。正式公開後にバージョンとSHA-256を確認してください |
 
 ### 導入の手順
 
-1. GitHub Releasesのページから `Memocampus-Setup-x64.exe` をダウンロードし、SHA-256を確かめてから（下の警告）、Windowsアプリのインストーラーを実行します。インストーラーが入れるのはWindows側の部品だけで、Chrome拡張機能は入れません。
-2. Chrome Web StoreのMemocampusのページを開き、Chromeに拡張機能を追加します。インストーラーの最後の画面で「Chrome Web Store で Memocampus を開く」にチェックを入れると、セットアップの終了時に既定のブラウザでこのページが開きます。
-3. [4章](#4-初回セットアップ)の初回セットアップに進みます。Vaultの作成と記録の開始は、拡張機能の画面であなたが操作したときにだけ行われます。
+1. [Installer READMEのクリーンインストール手順](installer/README.md#v020-clean-installation)を確認してください。v0.1.0からの上書きアップグレードはサポートされません。
+2. 正式公開後、GitHub Releasesからv0.2.0のWindows Installerを入手し、同じリリースの`SHA256SUMS.txt`と照合してから実行します。Installerは拡張機能をインストールしません。
+3. Chrome Web StoreでMemocampusの拡張機能を追加し、表示されている版がWindowsアプリと対応していることを確認します。
+4. 対象Chrome Profileで[初回セットアップ](#4-初回セットアップ)を行い、その後必要ならTrayでMCP Instanceを設定します。
 
-### 公開の状況
+### リリース状況
 
-- 現在の正式版はv0.1.0です。Windowsアプリのインストーラーは GitHub Releases で、Chrome拡張機能は Chrome Web Store で公開しています。
-- Windowsアプリは自動では更新しません。新しいバージョンは GitHub Releases で公開します（9章）。
-- 以前に配布した確認用のビルド `v0.1.0-review.1` をインストールしている場合は、先にそれをアンインストールしてから、v0.1.0をインストールしてください。
+- v0.2.0はリリース準備中です。公開済みであるとは限りません。
+- Windowsアプリは自動更新しません。配布先のリリース情報を確認してください。
+- v0.1.0からv0.2.0への上書き更新はサポートされません。旧版をアンインストールしてからクリーンインストールしてください（[Installer README](installer/README.md#v020-clean-installation)）。
 - ソースコードから自分でビルドして試す方法は、[開発者向けガイド](docs/development.md)にあります（開発者向けです）。
 
 ### インストーラーが行うこと
@@ -72,14 +81,14 @@ Memocampusは、次の2つの部品を別々に導入します。どちらか一
 
 インストーラーが**行わないこと**：拡張機能のインストール、Vaultの作成、記録の開始、MCP連携の承認、`%LOCALAPPDATA%\Memocampus`（Vaultや設定の保存場所）の変更。これらはすべて、インストール後にあなたが操作します。
 
-最後の画面には選択肢が2つ（「Memocampus を今すぐ起動する」と「Chrome Web Store で Memocampus を開く」）あり、どちらも初期状態ではオフです。ストアのページを開く選択肢は、ページを開くだけで、拡張機能をインストールしません。ページを開けなかった場合も、インストールは完了したままです。トレイを初めて起動すると、Windowsログオン時にトレイを起動する設定と、MCPサーバーを自動で起動する設定がオンになります。どちらもトレイのメニュー（「Windowsログオン時に起動」「MCPサーバを自動起動」）で変更できます。MCPサーバーが起動していても、Vaultの「MCPへの公開」を承認するまで、Vaultの内容はMCPクライアントに返しません。
+最後の画面には「Memocampusを今すぐ起動」と「Chrome Web Storeを開く」の選択肢があります（初期状態ではオフ）。ストアの選択肢はページを開くだけで、拡張機能をインストールしません。Trayはログオン時に起動する設定を持ちますが、MCP Instanceは自動では作成されません。Serverを起動するには、Instanceを設定し、Targetを公開承認してから起動します。Trayでは設定ファイルの再読み込み、ログフォルダ表示、終了もできます。
 
 > [!WARNING]
-> v0.1.0のインストーラーにはコード署名がありません。そのため、Windows SmartScreenの警告（発行元が不明）が表示される場合があります。GitHub Releasesの上記のページから入手し、ファイルのSHA-256が同じページの `SHA256SUMS.txt` に書かれた値と一致する場合にだけ実行してください。SHA-256は、PowerShellの `Get-FileHash .\Memocampus-Setup-x64.exe` で表示できます。
+> インストーラーにはコード署名がありません。SmartScreenの警告が表示される場合があります。正式公開後にGitHub Releasesから入手し、ファイルのSHA-256が同じリリースの`SHA256SUMS.txt`と一致することを確認してください。SHA-256はPowerShellの`Get-FileHash .\Memocampus-Setup-x64.exe`で確認できます。
 
-### 確認済みの範囲
+### v0.1.0で確認された範囲
 
-- 確認済み：プロジェクトオーナーが、公開したものと同じv0.1.0のインストーラー（SHA-256が同一）を隔離したWindows 11 x64のVMで実行し、次を確認しました。
+- v0.1.0について、プロジェクトオーナーが公開物と同じSHA-256のインストーラーを隔離したWindows 11 x64 VMで実行し、次を確認しました。これはv0.2.0の受入結果ではありません。
   - インストールが完了すること（通常のインストールと、サイレントインストール）
   - Chrome Web Storeから追加した拡張機能が、インストールしたNative Hostに接続できること
   - 閲覧履歴がVaultに保存され、検索で見つかること
@@ -87,18 +96,19 @@ Memocampusは、次の2つの部品を別々に導入します。どちらか一
   - 最後の画面の選択肢が期待どおりに動き、オフラインでもインストールが完了すること
   - アンインストールが完了すること
   - MCPサーバーが起動すること（v0.1.0より前の製品版ビルドで確認）
-- 未確認：以前のビルドからの更新（上書きインストール）、アンインストール後にVaultや設定が残ること（設計上は残ります。9章）、異常時の動作、インストーラーの表示言語の選択、Windows 10での動作、そのほかの受入項目（`installer/E2E-ACCEPTANCE.md`）。
+- v0.2.0の実機受入は別途行われます。ここに記載したv0.1.0の確認をv0.2.0の動作保証として扱わないでください。
 
 ## 4. 初回セットアップ
 
 1. Chromeのツールバーにある Memocampus のボタンを押して、サイドパネルを開きます。
-2. 「設定」タブ（⚙）でVaultを用意します。
+2. このChrome Profileの「設定」でVaultを用意します。
    - 「暗号化する（推奨）」か「暗号化しない」を選びます（違いは[7章](#7-vault暗号化バックアップと復元)）。
    - 「既定の場所に新規作成」（`%LOCALAPPDATA%\Memocampus\memocampus.sqlite3`）、「場所を選んで新規作成…」、または「既存のVaultを開く…」を選びます。
 3. 暗号化Vaultの場合は、**ふっかつのじゅもん（Recovery Spell）**が一度だけ表示されます。43文字（`A–Z a–z 0–9 - _`、大文字と小文字を区別）です。記録してから「記録しました。確認に進む」を押し、43文字すべてを入力し直すと、Vaultの作成が完了します。
-4. 「URL」タブの「初回案内を開く」を押します。Privacy設定のページが開き、記録しないルールなどの初期設定を下書きとして確認・編集できます。
-5. 内容を確認したら「記憶を開始する」を押します。ここで初めて自動記録が始まります。開始前に見たページは、さかのぼって記録しません。
-6. MCP連携を使う場合だけ、別途「MCPへの公開を確認して承認…」で承認します（[8章](#8-mcp連携)）。
+4. Privacy設定を確認します。自動記録のルールは同じWindowsユーザーのChrome Profile間で共有されます。
+5. Privacy設定で「このプロファイルで記憶を開始する」を押します。記録開始とActive VaultはProfileごとです。開始前に見たページは、さかのぼって記録しません。
+6. 別のChrome Profileでも記録する場合は、そのProfileでVaultを選択し、個別に記録を開始します。1つのVaultを複数Profileで同時に使用することはできません。
+7. MCP連携を使う場合は、Windows Trayの設定でMCP Instanceを作成し、Vault Targetを指定して明示的に公開承認します（[8章](#8-mcp連携)）。
 
 > [!WARNING]
 > ふっかつのじゅもんは、作成時に一度しか表示されません。再表示はできません。
@@ -224,11 +234,26 @@ Memocampusは、次の2つの部品を別々に導入します。どちらか一
 
 MCP（Model Context Protocol）に対応したAIクライアントから、Vaultの記録を検索できます。読み取り専用です。
 
-### 公開には承認が必要
+### Instanceごとの固定Vaultと承認
 
-- 設定タブの「MCPへの公開を確認して承認…」を押し、内容を確認して「確認した上で承認し、MCPに公開する」を押した場合だけ、そのVaultをMCPに公開します。
-- 「MCPへの公開を停止」で、いつでも公開を止められます。
-- Vaultを新しく作成・復元・変換・切り替えたときは、承認し直すまで公開しません。
+- MCPはChrome ProfileのActive Vaultを自動追従しません。Trayの各MCP Instanceは、設定した固定Vault Targetだけを参照します。
+- Trayの「MCPサーバー設定…」でInstanceを作成し、Vault Targetと接続設定を保存します。各Instanceの「アクセス」タブで対象を確認し、公開を明示的に承認してください。保存・承認の後に、Instance単位または「すべて起動」でServerを起動できます。
+- 公開承認はInstanceとVault Targetの組み合わせに対して行われます。承認のないVaultは公開されません。同じVaultを複数Instanceから読む場合も、各Instanceで個別の承認が必要です。
+- 公開承認の撤回はTrayの「アクセス」タブから行えます。撤回するとそのInstanceの読み取りができなくなります。
+
+### 構成の見取り図
+
+```text
+Chrome Profile A ── Native Host ── Vault A     (Profile別Active Vault)
+Chrome Profile B ── Native Host ── Vault B
+
+AI Client ── 承認済みMCP Instance A ── 固定Vault Target A
+         └─ 承認済みMCP Instance B ── 固定Vault Target B
+                    ▲
+             Windows Tray Manager
+```
+
+Chrome ProfileのVault選択と、MCP InstanceのTargetは独立しています。Profile識別子はVault設定の分離に使われるもので、認証情報や公開承認の代わりではありません。
 
 ### MCPクライアントに提供するもの
 
@@ -242,25 +267,24 @@ MCP（Model Context Protocol）に対応したAIクライアントから、Vault
 
 ### トレイとMCPサーバー
 
-- スタートメニューの「Memocampus」でトレイを起動すると、トレイがMCPサーバーを起動・管理します。トレイのメニューで「サーバ起動」「サーバ停止」「設定ファイルを開く」「ログフォルダを開く」「終了」などを操作できます。
-- トレイが起動するMCPサーバーは、Streamable HTTP方式で、このPCの中だけで待ち受けます。既定のアドレスは `http://127.0.0.1:8765/mcp` で、ポート番号はトレイの設定ファイル（「設定ファイルを開く」）で変更できます。接続のたびに、`%LOCALAPPDATA%\Memocampus\mcp-http-token` に保存した認証トークンが必要です。ブラウザのWebページからは接続できません。
-- `memocampus-mcp.exe` をトレイを使わずに直接起動した場合は、既定でstdio方式になります。stdio方式ではHTTPの待ち受けポートを開かず、そのプログラムを起動したMCPクライアントとだけ、標準入出力でやり取りします。
-- MCPクライアントごとの設定手順は、このREADMEではまだ扱っていません。技術的な詳細は [Streamable HTTP](docs/mcp-streamable-http.md) と [MCPサーバー](docs/issue-008-mcp-server.md) を見てください。
+- Windows TrayはInstanceの作成・編集、Vault Target指定、公開承認・撤回、Start／Stop／Restart、Start All／Stop All、自動起動、削除を管理します。ConnectタブではLoopback EndpointとInstance別HTTP Bearer Tokenを表示・コピーでき、Tokenを再発行できます。再発行後はAIクライアント側のTokenも更新してください。
+- Tray管理のHTTP Serverは`127.0.0.1`（このPC内）で待ち受け、PortはInstanceごとに設定します（8765はCLIの既定値です）。MCP endpointは`/mcp`です。接続には、そのInstanceの公開承認とHTTP Bearer Tokenの両方が必要です。公開承認はアクセス対象を決め、TokenはHTTP接続を認証する別の仕組みです。
+- HTTP ServerはHostを検証し、ブラウザーOrigin付きの要求を受け付けません。標準の待受はLoopbackであり、外部ネットワークに公開するサービスではありません。
+- stdioではHTTPポートやBearer Tokenを使わず、AIクライアントが起動したMCPプロセスと標準入出力で通信します。どちらの方式でもInstance IDと固定Vault Targetが必要です。詳しい設定例は[接続ガイド](docs/mcp-streamable-http.md)を参照してください。
 
 > [!CAUTION]
 > MCPクライアントに渡したデータは、Memocampusの管理を離れます。クライアントによっては、AIの提供元へ送信されます。公開するVaultとルールを確認してから承認してください。また、このPCで同じWindowsユーザーとして動くプログラムは、トークンファイルを読み取れます。
 
-## 9. 更新とアンインストール
+## 9. v0.1.0からの移行とアンインストール
 
-> [!NOTE]
-> この章は現在の設計に基づく説明です。アンインストールが完了することは確認しましたが、実際の更新と、アンインストール後にデータが残ることは、まだ実機で確認していません（3章）。
+> [!WARNING]
+> v0.2.0は設定・接続方式に非互換変更を含み、v0.1.0からの上書きアップグレードをサポートしません。旧版を終了してアンインストールし、v0.2.0をクリーンインストールしてください。旧設定の自動移行、旧公開承認・Tokenの移行は行いません。詳しい安全手順は[Installer README](installer/README.md#v020-clean-installation)を確認してください。
 
-### 更新
+旧Tray設定がある場合は、v0.2.0のTrayを初めて起動する前に`%LOCALAPPDATA%\Memocampus\tray-settings.json`だけを明示的にバックアップし、必要なら別名へ変更してください。旧形式は移行されず、Trayは上書きせずに読み込みを拒否します。データディレクトリ全体を削除しないでください。アンインストール後もVault、暗号鍵、バックアップ、設定、ログ等は残ります。必要なVaultは各Chrome ProfileとMCP Instanceで改めて選択・設定します。
 
-- 拡張機能：Chrome Web Storeから追加した拡張機能は、Chromeが自動で更新します。
-- Windowsアプリ：自動では更新しません。新しいインストーラーを実行すると、上書きで更新します。実行中のトレイは更新の前に終了させ、更新後に自動で再起動はしません。Vault・設定・ルールは変更しません。
-- ChromeやAIクライアントがWindowsアプリのプログラム（Native HostやMCPサーバー）を使用中の場合、インストーラーは何も変更せずに止まり、それらを閉じてから実行し直すよう求めます。インストーラーがそれらを強制終了することはありません。
-- 拡張機能だけが先に新しくなった場合は、一部の機能が使えなかったり、「Native Hostが古い…」と表示されたりします。Windowsアプリを更新してください。
+旧MCP ServerをAIクライアントが直接起動している場合は、そのクライアントも停止してください。別の場所にコピーした旧実行ファイルはInstallerでは検出・撤去できません。旧公開承認の状態を新しい承認と見なさず、確認できない状態ではMCPを起動しないでください。
+
+Windowsアプリは自動更新しません。今後の更新方法は各リリースの案内に従ってください。v0.1.0からv0.2.0への上書き更新は対象外です。
 
 ### アンインストール
 
@@ -270,10 +294,11 @@ MCP（Model Context Protocol）に対応したAIクライアントから、Vault
 
 ## 10. 既知の制限
 
-- 対応しているのは、Windows 10 / 11（x64）版のGoogle Chrome 116以降だけです。ほかのブラウザやOSでは動作しません。Windows 10では、まだ実際に確認していません。Windows Serverはサポート対象外です。
-- Windowsアプリは自動では更新しません。新しいバージョンは、GitHub Releasesから入手してインストーラーを実行し直してください（9章）。
+- 対応しているのはWindows 10 / 11（x64）版のGoogle Chrome 116以降です。Windows 10は未検証、Windows Serverはサポート対象外です。
+- v0.2.0はリリース準備中です。公開状態やクライアント互換性を確認してから利用してください。
 - インストーラーにコード署名がありません。
 - 古いバージョンで作成したVault（スキーマ9以前）は使えません。変換もできません。
+- Chrome Profile別Vault設定とMCP Instance設定は独立しています。Vaultの不存在や承認状態が不明なときは自動作成・自動公開しません。
 - 画像：ほかのサイトからの直リンクを禁止している画像、ログインが必要な画像、閉じたページの `blob:` URLは、保存できない場合があります。5000万画素を超える画像は、パネルでのコピーとサムネイル表示ができません（書き出しはできます）。
 - ページ：本文の全文検索とMHTMLの表示には対応していません。ページによっては、Chromeが取得できずに保存に失敗します。
 - タグは一度に1つしか絞り込めず、MCPクライアントには提供しません。

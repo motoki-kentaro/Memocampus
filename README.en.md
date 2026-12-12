@@ -1,6 +1,12 @@
-# Memocampus
+<p align="center">
+  <img src="assets/logo.svg" alt="Memocampus" width="320">
+</p>
 
-[日本語](README.md) | **English**
+<p align="center">
+  <img src="assets/copy.svg" alt="No More Bookmarks." width="480">
+</p>
+
+<p align="center"><a href="README.md">日本語</a> | <strong>English</strong></p>
 
 [![CI](https://github.com/motoki-kentaro/Memocampus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/motoki-kentaro/Memocampus/actions/workflows/ci.yml?query=branch%3Amain)
 [![Rust Native](https://img.shields.io/badge/Rust%20Native-B7410E?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
@@ -8,10 +14,10 @@
 [![Chrome MV3](https://img.shields.io/badge/Chrome%20MV3-4285F4?style=flat-square&logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/develop/migrate/what-is-mv3)
 [![SQLCipher](https://img.shields.io/badge/SQLCipher-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://www.zetetic.net/sqlcipher/)
 
-Memocampus records the web pages, images and page originals you view in Google Chrome on Windows into a "Vault" on your own PC, so that you can find them again later.
+Memocampus records web pages, images and page originals from Google Chrome on Windows in a Vault on your own PC, where you can search and rediscover them. You own and manage your browsing data, without depending on one AI provider.
 
 > [!IMPORTANT]
-> Memocampus v0.1.0 has been officially released. Get the installer of the Windows app from the [Memocampus v0.1.0 page in GitHub Releases](https://github.com/motoki-kentaro/Memocampus/releases/tag/v0.1.0), and the Chrome extension from the [Memocampus page in the Chrome Web Store](https://chromewebstore.google.com/detail/memocampus/cdklofjfcjagkaclekmicliailmlnfla). Recording needs both (section 3).
+> v0.2.0 is being prepared for release. It is not yet confirmed to be publicly available. When released, the Windows app will be listed in [GitHub Releases](https://github.com/motoki-kentaro/Memocampus/releases) and the extension in the [Chrome Web Store](https://chromewebstore.google.com/detail/memocampus/cdklofjfcjagkaclekmicliailmlnfla). Use matching v0.2.0 versions of both components.
 
 ## 1. What Memocampus is
 
@@ -19,7 +25,9 @@ Memocampus records the web pages, images and page originals you view in Google C
 - **Manual saving**: from the context menu you can save images, or a whole page (in MHTML format), to the Vault.
 - **Search and review**: the side panel and the History page let you find records by URL, title and date.
 - **Stored locally**: records are stored in the Vault (an SQLite file) on your PC. A new Vault is encrypted by default.
+- **Vaults per Chrome profile**: each Chrome profile has its own Active Vault selection. You choose the Vault; a missing Vault is not recreated automatically. A Vault cannot be occupied by multiple profiles at once.
 - **AI integration (optional)**: only if you approve it, an MCP client (an AI app such as Claude Desktop) can read part of the Vault. Without your approval, no records are given to MCP clients.
+- **Multiple MCP instances**: manage instances in the Windows tray, each with a fixed Vault target and separate publication approval. They are independent of Chrome profiles' Active Vaults, and MCP servers read only their configured targets.
 
 > [!NOTE]
 > Normal records are stored in the local Vault. However, once you approve MCP integration, data given to an MCP client is under that client's control, and depending on the client it may be sent to its AI provider.
@@ -45,19 +53,20 @@ Memocampus has two parts, installed separately. Neither can record on its own (s
 | Part | Where to get it | Current status |
 |---|---|---|
 | Chrome extension "Memocampus" | [Memocampus page in the Chrome Web Store](https://chromewebstore.google.com/detail/memocampus/cdklofjfcjagkaclekmicliailmlnfla) | Published. You add it to Chrome yourself, in the store |
-| Windows app (Native Host, MCP server, tray) | The installer `Memocampus-Setup-x64.exe` on the [Memocampus v0.1.0 page in GitHub Releases](https://github.com/motoki-kentaro/Memocampus/releases/tag/v0.1.0) | Published (v0.1.0). You run the installer yourself |
+| Windows app (Native Host, MCP server, tray) | `Memocampus-Setup-x64.exe` on [GitHub Releases](https://github.com/motoki-kentaro/Memocampus/releases) | v0.2.0 release preparation. Check the version and SHA-256 after publication |
 
 ### Installation steps
 
-1. Download `Memocampus-Setup-x64.exe` from the GitHub Releases page, check its SHA-256 (see the warning below), then run the installer of the Windows app. The installer installs only the Windows parts; it does not install the Chrome extension.
-2. Open the Memocampus page in the Chrome Web Store and add the extension to Chrome. If you tick "Open Memocampus in the Chrome Web Store" on the installer's last page, this page opens in your default browser when Setup finishes.
-3. Continue with the initial setup in [section 4](#4-initial-setup). A Vault is created and recording starts only when you do so in the extension.
+1. Read the [clean installation instructions in the Installer README](installer/README.md#v020-clean-installation). In-place upgrades from v0.1.0 are unsupported.
+2. After publication, download the v0.2.0 Windows installer from GitHub Releases and verify it against `SHA256SUMS.txt` in that release. The installer does not install the extension.
+3. Add the Memocampus extension from the Chrome Web Store and confirm it is the matching v0.2.0 version.
+4. Complete the [initial setup](#4-initial-setup) in the Chrome profile you want to use, then optionally configure an MCP instance in the tray.
 
 ### Release status
 
-- The current release is v0.1.0. The installer of the Windows app is published in GitHub Releases, and the Chrome extension in the Chrome Web Store.
-- The Windows app does not update itself. New versions are published in GitHub Releases (section 9).
-- If you installed the earlier review build `v0.1.0-review.1`, uninstall it first, then install v0.1.0.
+- v0.2.0 is being prepared for release; do not assume it has been published.
+- The Windows app does not update itself. Check the release information for update instructions.
+- In-place upgrades from v0.1.0 to v0.2.0 are unsupported. Uninstall the old version before a clean installation (see the [Installer README](installer/README.md#v020-clean-installation)).
 - How to build and try it from source is in the [developer guide](docs/development.md) (for developers).
 
 ### What the installer does
@@ -72,14 +81,14 @@ The installer installs for the signed-in Windows user only. No administrator rig
 
 What the installer does **not** do: install the extension, create a Vault, start recording, approve MCP integration, or change `%LOCALAPPDATA%\Memocampus` (where the Vault and settings are kept). You do all of these yourself after installing.
 
-The last page has two choices ("Start Memocampus now" and "Open Memocampus in the Chrome Web Store"), both off by default. The store choice only opens the page; it does not install the extension. If the page cannot be opened, the installation stays complete. When the tray is started for the first time, starting the tray at Windows logon and starting the MCP server automatically are both turned on. You can change both in the tray's menu ("Start with Windows", "Start MCP server automatically"). Even while the MCP server runs, it returns nothing from the Vault to MCP clients until you approve MCP access for that Vault.
+The last page offers "Start Memocampus now" and "Open the Chrome Web Store" (both are off by default). The store choice opens a page; it does not install the extension. Tray has a Windows logon start setting, but it does not create an MCP instance automatically. To start a server, configure an instance, approve its target, and start it. Tray also lets you reload settings, open its log folder and quit.
 
 > [!WARNING]
-> The v0.1.0 installer is not code-signed, so Windows SmartScreen may show a warning (unknown publisher). Get it from the GitHub Releases page above, and run it only if the file's SHA-256 matches the value in `SHA256SUMS.txt` on the same page. PowerShell's `Get-FileHash .\Memocampus-Setup-x64.exe` shows the SHA-256.
+> The installer is not code-signed, so Windows SmartScreen may show a warning. After publication, download it from GitHub Releases and verify that its SHA-256 matches `SHA256SUMS.txt` in the same release. PowerShell's `Get-FileHash .\Memocampus-Setup-x64.exe` shows the SHA-256.
 
-### What has been confirmed
+### What was confirmed for v0.1.0
 
-- Confirmed: the project owner ran the same v0.1.0 installer as the one published (identical SHA-256) in an isolated Windows 11 x64 VM and checked the following:
+- For v0.1.0, the project owner ran the same installer as the published one (identical SHA-256) in an isolated Windows 11 x64 VM and checked the following. These are not v0.2.0 acceptance results.
   - the installation completing (a normal install and a silent install)
   - the extension added from the Chrome Web Store connecting to the installed Native Host
   - visits being saved to the Vault and found by search
@@ -87,18 +96,19 @@ The last page has two choices ("Start Memocampus now" and "Open Memocampus in th
   - the choices on the last page working as expected, and the installation completing offline
   - the uninstall completing
   - the MCP server starting (checked with a product build earlier than v0.1.0)
-- Not confirmed yet: updating from an earlier build (installing over it), the Vault and settings being kept after an uninstall (they are kept by design; section 9), behaviour when something fails, the installer's choice of display language, operation on Windows 10, and the other acceptance items (`installer/E2E-ACCEPTANCE.md`).
+- v0.2.0 real-machine acceptance is separate. Do not treat the v0.1.0 checks above as a guarantee of v0.2.0 behavior.
 
 ## 4. Initial setup
 
 1. Press the Memocampus button in Chrome's toolbar to open the side panel.
-2. Prepare a Vault in the "Settings" tab (⚙).
+2. Prepare a Vault in this Chrome profile's settings (⚙).
    - Choose "Encrypt (recommended)" or "Do not encrypt" (see [section 7](#7-vault-encryption-backup-and-restore) for the difference).
    - Choose "Create in the default location" (`%LOCALAPPDATA%\Memocampus\memocampus.sqlite3`), "Choose a location and create…", or "Open existing Vault…".
 3. For an encrypted Vault, the **Recovery Spell** is shown once. It has 43 characters (`A–Z a–z 0–9 - _`, case-sensitive). Write it down, press "I have written it down. Continue to the check", and enter all 43 characters again to finish creating the Vault.
-4. Press "Open the first-run guide" in the "URL" tab. The Privacy settings page opens, where you can review and edit the initial settings, such as the rules for what is never recorded, as a draft.
-5. When you have reviewed them, press "Start remembering". Automatic recording starts only now. Pages you viewed before this are not recorded afterwards.
-6. Only if you want MCP integration, approve it separately with "Review and approve MCP access…" ([section 8](#8-mcp-integration)).
+4. Review Privacy settings. Automatic recording rules are shared among this Windows user's Chrome profiles.
+5. In Privacy settings, press "Start remembering in this profile". Recording and the Active Vault are per profile. Pages visited before recording starts are not added later.
+6. To record in another Chrome profile, choose a Vault and start recording there separately. One Vault cannot be used by multiple profiles at the same time.
+7. If you want MCP integration, create an MCP instance in Windows Tray, set its Vault target, and explicitly approve publication ([section 8](#8-mcp-integration)).
 
 > [!WARNING]
 > The Recovery Spell is shown only once, when the Vault is created. It cannot be shown again.
@@ -224,11 +234,26 @@ Details: [encrypted Vaults](docs/secure-vault/slice-e.md), [backup and restore](
 
 AI clients that support MCP (Model Context Protocol) can search the records in the Vault, read-only.
 
-### Publishing needs your approval
+### Fixed Vault targets and approval per instance
 
-- A Vault is published to MCP only after you press "Review and approve MCP access…" in the Settings tab, review what it says, and press "I have reviewed it: approve MCP access".
-- "Stop MCP access" stops publishing at any time.
-- When you create, restore, convert or switch Vaults, nothing is published until you approve again.
+- MCP does not follow a Chrome profile's Active Vault. Each tray-managed MCP instance reads only its configured fixed Vault target.
+- Open "MCP server settings…" in the tray to create an instance and save its Vault target and connection settings. Review the target in that instance's Access tab and explicitly approve publication. Then start the instance, or use "Start all".
+- Approval applies to the pair of instance and Vault target. A Vault is not exposed without approval. If multiple instances read the same Vault, each instance needs its own approval.
+- Revoke publication from the instance's Access tab. Revocation prevents that instance from reading the Vault.
+
+### How the parts fit together
+
+```text
+Chrome Profile A ── Native Host ── Vault A     (Active Vault per profile)
+Chrome Profile B ── Native Host ── Vault B
+
+AI Client ── approved MCP Instance A ── fixed Vault target A
+         └─ approved MCP Instance B ── fixed Vault target B
+                    ▲
+             Windows Tray Manager
+```
+
+Chrome profiles' Vault selections and MCP instance targets are independent. A profile identifier separates Vault settings; it is not an authentication credential or publication approval.
 
 ### What MCP clients get
 
@@ -242,25 +267,24 @@ An image is offered only when "Allow publishing to MCP" is on for one of its sav
 
 ### The tray and the MCP server
 
-- Starting "Memocampus" from the Start menu starts the tray, which starts and manages the MCP server. Its menu offers "Start server", "Stop server", "Open configuration file", "Open log folder", "Quit" and more.
-- The MCP server that the tray starts uses Streamable HTTP and listens only inside this PC. The default address is `http://127.0.0.1:8765/mcp`; the port can be changed in the tray's configuration file ("Open configuration file"). Every connection needs the token stored in `%LOCALAPPDATA%\Memocampus\mcp-http-token`. Web pages in a browser cannot connect.
-- If `memocampus-mcp.exe` is started directly, without the tray, it uses stdio by default. With stdio it opens no HTTP port and talks only to the MCP client that started it, over standard input and output.
-- This README does not yet cover how to set up each MCP client. For the technical details, see [Streamable HTTP](docs/mcp-streamable-http.md) and [the MCP server](docs/issue-008-mcp-server.md).
+- Windows Tray manages creating and editing instances, Vault targets, approval and revocation, Start / Stop / Restart, Start all / Stop all, autostart and deletion. The Connect tab shows and copies the loopback endpoint and instance-specific HTTP Bearer token, and can regenerate the token. After regeneration, update the token in the AI client.
+- Tray-managed HTTP servers listen on `127.0.0.1` on this PC. Each instance has a configured port; 8765 is the CLI's default. The MCP endpoint is `/mcp`. HTTP access requires both that instance's publication approval and its Bearer token. Approval determines which data may be read; the token separately authenticates the HTTP connection.
+- The HTTP server validates `Host` and refuses requests with a browser `Origin`. Its standard listener is loopback; it is not an internet-facing service.
+- stdio uses no HTTP port or Bearer token. The MCP client starts the process and communicates over standard input and output. Both transports require an instance ID and fixed Vault target. See the [connection guide](docs/mcp-streamable-http.md) for details.
 
 > [!CAUTION]
 > Data given to an MCP client leaves Memocampus's control. Depending on the client, it is sent to its AI provider. Check the Vault and the rules before you approve. Also, any program running on this PC as the same Windows user can read the token file.
 
-## 9. Updating and uninstalling
+## 9. Moving from v0.1.0 and uninstalling
 
-> [!NOTE]
-> This section describes the current design. The uninstall has been confirmed to complete, but actual updating, and the data being kept after an uninstall, have not been confirmed on a real machine yet (section 3).
+> [!WARNING]
+> v0.2.0 includes incompatible settings and connection changes. In-place upgrades from v0.1.0 are unsupported. Close and uninstall the old version, then make a clean v0.2.0 installation. Old settings, publication approvals and tokens are not migrated automatically. Follow the [clean installation steps in the Installer README](installer/README.md#v020-clean-installation).
 
-### Updating
+If an old Tray settings file exists, explicitly back up only `%LOCALAPPDATA%\Memocampus\tray-settings.json` before the first v0.2.0 Tray start, and rename it if needed. The old format is not migrated; Tray refuses to load it and does not overwrite it. Do not delete the whole data directory. Vaults, encryption keys, backups, settings, logs and other user data remain after uninstall. Select the required Vaults again for each Chrome profile and MCP instance.
 
-- Extension: Chrome updates the extension added from the Chrome Web Store automatically.
-- Windows app: it does not update itself. Running a newer installer updates it in place. A running tray is closed before the update and is not restarted automatically afterwards. The Vault, the settings and the rules are not changed.
-- If Chrome or an AI client is using a program of the Windows app (the Native Host or the MCP server), the installer stops without changing anything and asks you to close them and run it again. The installer never forces them to quit.
-- If only the extension has been updated, some functions may be unavailable or it may say that the Native Host is outdated. Update the Windows app.
+If an AI client directly launches an old MCP server, stop that client too. The installer cannot find or remove old executable copies stored elsewhere. Do not treat an old publication approval as a new approval; if its state is unclear, do not start MCP.
+
+The Windows app does not update itself. Follow each release's instructions for future updates. In-place updating from v0.1.0 to v0.2.0 is unsupported.
 
 ### Uninstalling
 
@@ -270,10 +294,11 @@ An image is offered only when "Allow publishing to MCP" is on for one of its sav
 
 ## 10. Known limitations
 
-- Only Google Chrome 116 or later on Windows 10 / 11 (x64) is supported. It does not work with other browsers or operating systems. It has not been checked on Windows 10 yet. Windows Server is not supported.
-- The Windows app does not update itself. To update, get the new version from GitHub Releases and run its installer (section 9).
+- Google Chrome 116 or later on Windows 10 / 11 (x64) is supported. Windows 10 is unverified; Windows Server is not supported.
+- v0.2.0 is being prepared for release. Check publication status and client compatibility before use.
 - The installer is not code-signed.
 - Vaults created by older versions (schema 9 or earlier) cannot be used or converted.
+- Chrome profile Vault settings and MCP instance settings are independent. Missing Vaults or unknown approval states are not automatically created or published.
 - Images: images whose site forbids linking from other sites, images that need a login, and `blob:` URLs of a closed page may fail to save. Images above 50 megapixels cannot be copied or shown as thumbnails in the panel (exporting works).
 - Pages: full-text search and viewing MHTML are not supported. Some pages cannot be captured by Chrome, and saving them fails.
 - Tags can filter by one tag at a time and are not offered to MCP clients.
