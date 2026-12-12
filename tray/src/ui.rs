@@ -941,6 +941,40 @@ fn wide(text: &str) -> Vec<u16> {
         .collect()
 }
 
+/// Hands an operation to the operations thread (`ops.send`), recorded by the UI event diagnostics
+/// when they are on (`diag::op_enqueue`; nothing else changes). True when it was handed over.
+fn send_op(ops: &Sender<Op>, op: Op) -> bool {
+    if !crate::diag::enabled() {
+        return ops.send(op).is_ok();
+    }
+    let op_seq = crate::diag::op_enqueue(op.diag_kind(), op.diag_corr());
+    let sent = ops.send(op).is_ok();
+    if !sent {
+        crate::diag_event!("op_enqueue_failed", "op_seq" => crate::diag::V::U(op_seq));
+    }
+    sent
+}
+
+/// An administration result's class as a fixed word for the UI event diagnostics: what kind of
+/// answer it was, never its codes, generation or effects' text.
+pub fn outcome_word(outcome: &AdminOutcome) -> &'static str {
+    match outcome {
+        AdminOutcome::NotStarted(NotStarted::TimedOut) => "not_started_timed_out",
+        AdminOutcome::NotStarted(NotStarted::Cancelled) => "not_started_cancelled",
+        AdminOutcome::NotStarted(_) => "not_started",
+        AdminOutcome::Answered(AdminResult::Status(_)) => "answered_status",
+        AdminOutcome::Answered(AdminResult::Approved { .. }) => "answered_approved",
+        AdminOutcome::Answered(AdminResult::Withdrawn { .. }) => "answered_withdrawn",
+        AdminOutcome::Answered(AdminResult::Forgotten { .. }) => "answered_forgotten",
+        AdminOutcome::Answered(AdminResult::Rejected { .. }) => "answered_rejected",
+        AdminOutcome::Answered(AdminResult::Failed { .. }) => "answered_failed",
+        AdminOutcome::Answered(AdminResult::Partial { .. }) => "answered_partial",
+        AdminOutcome::Unknown(Unknown::TimedOut) => "unknown_timed_out",
+        AdminOutcome::Unknown(Unknown::Cancelled) => "unknown_cancelled",
+        AdminOutcome::Unknown(_) => "unknown",
+    }
+}
+
 /// Appends one line to the verification log. The line and its end are one write, so the lines of
 /// several threads (the UI and every supervisor's observer) never run into each other.
 pub fn append_log(path: &Option<PathBuf>, text: &str) {
@@ -1136,7 +1170,7 @@ impl Ui {
                     // publication panics: the thread ends abnormally.
                     fault::arm(Fault::OperationPanic, 1);
                     if let Some(ops) = &self.ops {
-                        if ops.send(Op::Act(Action::Reload)).is_ok() {
+                        if send_op(ops, Op::Act(Action::Reload)) {
                             self.ops_sent += 1;
                         }
                     }
@@ -1417,7 +1451,7 @@ impl Ui {
             Action::OpenSettingsDialog => {}
             other => {
                 if let Some(ops) = &self.ops {
-                    if ops.send(Op::Act(other)).is_ok() {
+                    if send_op(ops, Op::Act(other)) {
                         self.ops_sent += 1;
                     }
                 }
@@ -1758,12 +1792,14 @@ impl Ui {
         };
         let sent = refusal.is_none()
             && self.ops.as_ref().is_some_and(|ops| {
-                ops.send(Op::Save(SaveRequest {
-                    id: ask.id,
-                    basis: ask.basis,
-                    next: ask.next,
-                }))
-                .is_ok()
+                send_op(
+                    ops,
+                    Op::Save(SaveRequest {
+                        id: ask.id,
+                        basis: ask.basis,
+                        next: ask.next,
+                    }),
+                )
             });
         if sent {
             dialog::clear_connect();
@@ -1898,7 +1934,7 @@ impl Ui {
             return;
         }
         let op = Op::ReadToken(request, selection.revision, gate, tx);
-        if self.ops.as_ref().is_some_and(|ops| ops.send(op).is_ok()) {
+        if self.ops.as_ref().is_some_and(|ops| send_op(ops, op)) {
             self.ops_sent = id;
             self.token_flight = Some(TokenFlight {
                 context,
@@ -1941,7 +1977,7 @@ impl Ui {
         if self
             .ops
             .as_ref()
-            .is_some_and(|ops| ops.send(Op::Regenerate(job, tx)).is_ok())
+            .is_some_and(|ops| send_op(ops, Op::Regenerate(job, tx)))
         {
             self.ops_sent = id;
             self.regeneration_flight = Some(RegenerationFlight { selection, result });
@@ -2259,7 +2295,7 @@ impl Ui {
         if self
             .ops
             .as_ref()
-            .is_some_and(|ops| ops.send(Op::RecoverOrphan(request)).is_ok())
+            .is_some_and(|ops| send_op(ops, Op::RecoverOrphan(request)))
         {
             self.ops_sent = request_id;
             self.orphan_recovery_flight = Some((generation, id));
@@ -2280,6 +2316,20 @@ impl Ui {
         let Some(ask) = dialog::take_admin(generation) else {
             return;
         };
+        // UI event diagnostics: the input whose decision asked for this request, carried to the
+        // operation it becomes (`op_enqueue`'s `cause_input` with the request's id). Taken only
+        // now that this generation's request was taken (R2-04): an event of another generation
+        // leaves the input of this one's request where it is.
+        let _cause = crate::diag::enabled().then(|| {
+            let input = crate::diag::take_ask_input(generation);
+            crate::diag_event!(
+                "admin_ask_taken",
+                "generation" => crate::diag::V::U(generation),
+                "cause_input" => crate::diag::V::I(input.map_or(-1, |i| i as i64)),
+                "open" => crate::diag::V::B(open),
+            );
+            crate::diag::SendCause::set(input)
+        });
         self.admin_dispatch_ack = self.admin_dispatch_ack.saturating_add(1);
         let selected = self.admin_selection.as_ref();
         let same = selected.is_some_and(|now| {
@@ -2391,10 +2441,7 @@ impl Ui {
         } else {
             Op::Admin(request.clone(), selection.revision)
         };
-        let sent = self
-            .ops
-            .as_ref()
-            .is_some_and(|ops| ops.send(operation).is_ok());
+        let sent = self.ops.as_ref().is_some_and(|ops| send_op(ops, operation));
         if sent {
             self.admin_tracker.mark_sent(&request);
             if op == AdminOp::Forget {
@@ -2502,6 +2549,11 @@ impl Ui {
                 self.admin_recheck = true;
             }
         }
+        crate::diag_event!(
+            "admin_result_received",
+            "corr" => crate::diag::V::U(report.request.id),
+            "outcome" => crate::diag::V::W(outcome_word(&report.outcome)),
+        );
         self.log(&format!(
             "admin_done id={} delivery={delivery:?} outcome={:?}",
             report.request.id, report.outcome
@@ -2687,10 +2739,12 @@ impl Ui {
         if !wanted {
             self.stop_timer(WATCH_TIMER);
             self.watch_armed = false;
+            crate::diag_event!("watch_timer_stopped");
             return;
         }
         let armed =
             !fault::take(Fault::WatchTimerFail) && self.start_timer(WATCH_TIMER, WATCH_INTERVAL_MS);
+        crate::diag_event!("watch_timer_armed", "ok" => crate::diag::V::B(armed));
         if armed {
             self.watch_armed = true;
             self.watch_failed = false;
@@ -2958,6 +3012,7 @@ impl Ui {
                 if dialog::offer(generation, snapshot).is_none() {
                     return; // what it shows already
                 }
+                crate::diag_event!("dialog_offer", "generation" => crate::diag::V::U(generation));
                 let posted = if fault::take(Fault::RefreshPostLost) {
                     true // self-test: "posted", and never arrives
                 } else {
@@ -3687,6 +3742,9 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_TIMER => {
+            // UI event diagnostics: how long a watch tick takes, all of it (no clock when off).
+            let tick_started =
+                (wparam == WATCH_TIMER && crate::diag::enabled()).then(std::time::Instant::now);
             // Inside another handler it is dropped: every one of these timers fires again.
             let _ = with_ui(|ui| match wparam {
                 RETRY_TIMER => ui.on_retry_timer(),
@@ -3704,6 +3762,9 @@ unsafe extern "system" fn window_proc(
                 if let Some(generation) = dialog::current_generation() {
                     let _ = with_ui(|ui| ui.sync_dialog_admin_selection(generation));
                 }
+            }
+            if let Some(started) = tick_started {
+                crate::diag::watch_tick(started.elapsed().as_micros() as u64);
             }
             0
         }
@@ -4584,9 +4645,20 @@ pub fn run(config: UiConfig) -> i32 {
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
             let settings_dialog = dialog::current();
+            // UI event diagnostics (when on): a left mouse button message, mnemonic or queued
+            // BM_CLICK for the dialog is one input until the end of this turn (`diag`); the
+            // message itself is handled exactly as without them.
+            let input = if crate::diag::enabled() {
+                crate::diag::input_begin(settings_dialog, &message)
+            } else {
+                None
+            };
             if !settings_dialog.is_null()
                 && (dialog::page_key(&message) || IsDialogMessageW(settings_dialog, &message) != 0)
             {
+                if let Some(input) = &input {
+                    input.dialog_took();
+                }
                 continue;
             }
             TranslateMessage(&message);

@@ -260,6 +260,11 @@ catalog! {
     OpSettingsOpenFailed { ja: "設定ファイルを開けませんでした", en: "could not open the configuration file" }
     OpLogsMissing { ja: "ログフォルダがまだありません", en: "the log folder does not exist yet" }
     OpLogsOpenFailed { ja: "ログフォルダを開けませんでした", en: "could not open the log folder" }
+    // UAT-06-B2: `--diagnostic-ui-events` was asked for and could not start; the tray runs on.
+    DiagnosticStartFailed {
+        ja: "UIイベント診断を開始できませんでした（{reason}）。トレイは診断なしで動作しています。",
+        en: "Could not start the UI event diagnostics ({reason}). The tray is running without them.",
+    }
     OpCopyFailed { ja: "クリップボードにコピーできませんでした", en: "could not copy to the clipboard" }
 
     // The settings dialog (Issue #105, Slice 2C-2): its menu item, and the dialog itself.

@@ -21,6 +21,16 @@
 //!   --headless           Slice 1's host: no icon, no menu, no registration (`--no-autostart`
 //!                        does not start the server)
 //!
+//! An observation option, not a verification one (it changes neither the mode nor anything the
+//! tray does):
+//!
+//!   --diagnostic-ui-events
+//!                        record the settings dialog's input, notifications, layout, watch timer
+//!                        and operations queue to `<app dir>\logs\ui-events-*.jsonl` (`diag`:
+//!                        fixed words and numbers only, no text of any field, no key typed). Not
+//!                        with `--headless` (no dialog to observe: a bad command line). A start
+//!                        that fails is told in a message box; the tray runs on without it.
+//!
 //! Which registry a run may write is decided once, before anything touches it (`mode`): only a start
 //! with none of the options above and no `MEMOCAMPUS_APP_DIR` is the product, with the user's real
 //! Run key and the first-run registration (settings file absent, so the default "start at logon"
@@ -97,6 +107,7 @@ mod host {
         registry_root: Option<String>,
         selftest: bool,
         scenario: Option<Scenario>,
+        diagnostic_ui_events: bool,
     }
 
     fn parse() -> Option<Args> {
@@ -110,6 +121,7 @@ mod host {
             registry_root: None,
             selftest: false,
             scenario: None,
+            diagnostic_ui_events: false,
         };
         let mut it = std::env::args_os().skip(1);
         while let Some(name) = it.next() {
@@ -121,6 +133,7 @@ mod host {
                 "--mcp-arg" => args.mcp_args.push(it.next()?),
                 "--headless" => args.headless = true,
                 "--selftest" => args.selftest = true,
+                memocampus_tray::diag::FLAG => args.diagnostic_ui_events = true,
                 "--registry-root" => args.registry_root = Some(it.next()?.to_str()?.to_owned()),
                 "--selftest-scenario" => {
                     args.scenario = Some(Scenario::parse(it.next()?.to_str()?)?)
@@ -130,6 +143,11 @@ mod host {
         }
         // A scenario is a self-test's: on its own it is a bad command line.
         if args.scenario.is_some() && !args.selftest {
+            return None;
+        }
+        // The UI event diagnostics observe the settings dialog: the headless host has none, and
+        // they are never left silently off (UAT-06-B2, B2-03).
+        if args.diagnostic_ui_events && args.headless {
             return None;
         }
         Some(args)
@@ -219,7 +237,34 @@ mod host {
         };
 
         if !args.headless {
-            return run_ui(&args, &mode, app_dir, _instance);
+            // UAT-06-B2: an observation only. The mode above was decided without it; whether it
+            // starts or not, the tray runs the same.
+            if args.diagnostic_ui_events {
+                match memocampus_tray::diag::start(&app_dir) {
+                    Ok(_) => write_line("diagnostic_ui_events started=true".into()),
+                    Err(error) => {
+                        write_line(format!(
+                            "diagnostic_ui_events started=false reason={}",
+                            error.word()
+                        ));
+                        memocampus_tray::diag::tell_start_failed(error);
+                    }
+                }
+            }
+            let code = run_ui(&args, &mode, app_dir, _instance);
+            // The session's end: no more events, everything queued written, then its end record;
+            // waited for a moment at most (nothing when off).
+            // Its result is the session's result file (Product mode has no `--log`), and here.
+            if let Some(end) = memocampus_tray::diag::finish(memocampus_tray::diag::FINISH_WAIT) {
+                write_line(format!(
+                    "diagnostic_ui_events end={} drained={} stopped={} recorded={}",
+                    end.end.word(),
+                    end.drained,
+                    end.stopped,
+                    end.recorded
+                ));
+            }
+            return code;
         }
 
         // The server executable: beside this one, as installed, unless a test says otherwise.

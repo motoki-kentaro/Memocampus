@@ -53,6 +53,40 @@ pub enum Op {
     ),
 }
 
+impl Op {
+    /// The operation's kind as a fixed word, for the UI event diagnostics (`diag`).
+    pub fn diag_kind(&self) -> &'static str {
+        use crate::admin::AdminOp;
+        match self {
+            Op::Act(_) => "act",
+            Op::Save(_) => "save",
+            Op::Admin(request, _) => match request.op {
+                AdminOp::Status => "admin_status",
+                AdminOp::Approve => "admin_grant",
+                AdminOp::Withdraw => "admin_revoke",
+                AdminOp::Forget => "admin_forget",
+            },
+            Op::Delete(_) => "delete",
+            Op::RecoverOrphan(_) => "recover_orphan",
+            Op::ReadToken(..) => "read_token",
+            Op::Regenerate(..) => "regenerate",
+        }
+    }
+
+    /// The operation's correlation id for the diagnostics: the UI's own request or save number
+    /// (never a secret, never a path), 0 for a menu action.
+    pub fn diag_corr(&self) -> u64 {
+        match self {
+            Op::Act(_) => 0,
+            Op::Save(request) => request.id,
+            Op::Admin(request, _) | Op::ReadToken(request, ..) => request.id,
+            Op::Delete(request) => request.forget.id,
+            Op::RecoverOrphan(request) => request.forget.id,
+            Op::Regenerate(request, _) => request.request.id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControllerExit {
     Completed,
@@ -84,7 +118,22 @@ pub fn serve(
             controller.first_run();
         }
         publish(controller.state());
+        // UI event diagnostics (when on; they are turned on before the UI starts, or never): the
+        // n-th operation taken is the UI's n-th handed over (`op_seq`). Nothing when off.
+        let mut op_seq = 0u64;
         for op in ops {
+            let traced = crate::diag::enabled().then(|| {
+                op_seq += 1;
+                let fields = [
+                    ("op_seq", crate::diag::V::U(op_seq)),
+                    ("op", crate::diag::V::W(op.diag_kind())),
+                    ("corr", crate::diag::V::U(op.diag_corr())),
+                ];
+                (
+                    crate::diag::Span::new("op_start", "op_done", &fields),
+                    fields,
+                )
+            });
             match op {
                 Op::Act(action) => controller.perform(action),
                 Op::Save(request) => controller.save(request),
@@ -98,7 +147,14 @@ pub fn serve(
                     let _ = reply.send(controller.regenerate_token(request));
                 }
             }
+            let fields = traced.map(|(span, fields)| {
+                drop(span);
+                fields
+            });
             publish(controller.state());
+            if let Some(fields) = fields {
+                crate::diag::emit("op_published", &fields);
+            }
         }
     }));
     let _ = done.send(match outcome {

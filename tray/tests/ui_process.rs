@@ -2422,6 +2422,130 @@ fn a_selftest_scenario_needs_the_selftest_and_must_be_known() {
     }
 }
 
+// ---- UAT-06-B2: the UI event diagnostics are an observation only ----
+
+/// They observe the settings dialog: with `--headless` there is none, and the run is refused as a
+/// bad command line (never started with them silently off), before anything else.
+#[test]
+fn the_ui_event_diagnostics_with_headless_are_a_bad_command_line() {
+    let dir = Temp::new("diag-headless");
+    let log = dir.0.join("tray.log");
+    let status = Command::new(TRAY)
+        .args([
+            "--headless",
+            "--diagnostic-ui-events",
+            "--registry-root",
+            "unused",
+        ])
+        .arg("--log")
+        .arg(&log)
+        .env("MEMOCAMPUS_APP_DIR", dir.0.join("app"))
+        .env("LOCALAPPDATA", dir.0.join("localappdata"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+    assert!(!dir.0.join("app").exists(), "nothing was started");
+}
+
+/// B2-03 and B2-02: an isolated Access-tab run with the diagnostics does exactly what it does
+/// without them (the same steps, the same requests, its settings untouched, its isolated registry),
+/// and its log is complete evidence holding fixed words and numbers only.
+#[test]
+#[cfg_attr(
+    feature = "no-desktop",
+    ignore = "needs a desktop with a notification area"
+)]
+fn the_ui_event_diagnostics_change_nothing_the_access_tab_does_and_their_log_is_complete() {
+    let registry = Isolated::new("dialog-diag");
+    let apps = Temp::new("dialog-diag-app");
+    let app = app_with_two(&apps, false);
+    let original = fs::read(settings::path(&app)).unwrap();
+    let mut run = tray(
+        "serve",
+        &registry,
+        &[
+            "--selftest",
+            "--selftest-scenario",
+            "gui-admin",
+            "--diagnostic-ui-events",
+        ],
+        Some(&app),
+    );
+    require_icon(&run);
+    let status = exit_within(&mut run, 90);
+    let log = run.log();
+    assert_eq!(status.code(), Some(0), "{log}");
+    for name in [
+        "admin_gui_opens",
+        "admin_gui_access_tab",
+        "admin_gui_status_none",
+        "admin_gui_confirmation_precedes_grant",
+        "admin_gui_confirmation_note_does_not_overlap",
+        "admin_gui_grant_and_status",
+        "admin_gui_explicit_regrant",
+        "admin_gui_revoke_without_stopping",
+    ] {
+        assert!(
+            log.contains(&format!("selftest step={name} ok")),
+            "{name}: {log}"
+        );
+    }
+    assert!(!log.contains("FAIL"), "{log}");
+    assert!(log.contains("diagnostic_ui_events started=true"), "{log}");
+    assert!(
+        log.contains("diagnostic_ui_events end=complete drained=true stopped=false recorded=true"),
+        "{log}"
+    );
+    assert_eq!(fs::read(settings::path(&app)).unwrap(), original);
+    let requests = fs::read_to_string(run._dir.0.join("admin.jsonl")).unwrap();
+    assert_eq!(requests.matches("\"op\":\"read_token\"").count(), 6);
+    assert_eq!(requests.matches("\"op\":\"regenerate_token\"").count(), 1);
+
+    let files: Vec<_> = fs::read_dir(app.join("logs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("ui-events-") && name.ends_with(".jsonl")
+        })
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let events = fs::read_to_string(&files[0]).unwrap();
+    let result = fs::read_to_string(memocampus_tray::diag::result_path(&files[0])).ok();
+    assert!(result.is_some(), "the session's result file");
+    let audit = memocampus_tray::diag::audit(&events, result.as_deref());
+    assert_eq!(audit.verdict, "complete", "{audit:?}");
+    let coverage = memocampus_tray::diag::coverage(&events, 1);
+    assert!(coverage.ok, "{coverage:?}");
+    for kind in [
+        "session_start",
+        "watch_summary",
+        "command_begin",
+        "admin_button_decision",
+        "op_enqueue",
+        "admin_result_received",
+    ] {
+        assert!(events.contains(&format!("\"kind\":\"{kind}\"")), "{kind}");
+    }
+    // A grant handed over carries its request's id (the correlation id), never its content.
+    assert!(events.contains("\"op\":\"admin_grant\""));
+    // Nothing of the run's own: no path, no instance id, no token, no URL.
+    for banned in [
+        app.to_string_lossy().as_ref(),
+        "\\\\",
+        A,
+        B,
+        &"a".repeat(64),
+        &"b".repeat(64),
+        "http",
+    ] {
+        assert!(!events.contains(banned), "{banned}");
+    }
+}
+
 // ---- S2-01: no verification run can write the user's real Run key ----
 
 #[test]

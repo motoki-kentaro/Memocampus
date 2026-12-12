@@ -22,6 +22,7 @@ pub mod classify;
 pub mod connect;
 pub mod controller;
 pub mod deletions;
+pub mod diag;
 pub mod dialog_layout;
 pub mod dialog_model;
 pub mod draft;
@@ -65,7 +66,7 @@ mod boundary {
             .join("\n")
     }
 
-    const SOURCES: [(&str, &str); 30] = [
+    const SOURCES: [(&str, &str); 32] = [
         ("admin.rs", include_str!("admin.rs")),
         ("adminproc.rs", include_str!("adminproc.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
@@ -73,6 +74,8 @@ mod boundary {
         ("cmdline.rs", include_str!("cmdline.rs")),
         ("controller.rs", include_str!("controller.rs")),
         ("deletions.rs", include_str!("deletions.rs")),
+        ("diag.rs", include_str!("diag.rs")),
+        ("diag/audit.rs", include_str!("diag/audit.rs")),
         ("dialog.rs", include_str!("dialog.rs")),
         ("dialog_layout.rs", include_str!("dialog_layout.rs")),
         ("dialog_model.rs", include_str!("dialog_model.rs")),
@@ -170,6 +173,41 @@ mod boundary {
         for name in ["ui.rs", "ui/gui_selftest.rs", "ui/edit_selftest.rs"] {
             let (_, source) = SOURCES.iter().find(|(n, _)| *n == name).unwrap();
             assert!(!code(source).contains("save_over("), "{name}");
+        }
+    }
+
+    /// UAT-06-B2 (B2-03): the UI event diagnostics are an observation, orthogonal to the run's mode
+    /// and to everything the tray does: the mode is decided without them, and they reach no
+    /// registry, settings, instance, approval, token or process code.
+    #[test]
+    fn the_ui_event_diagnostics_change_no_mode_and_reach_nothing_the_tray_does() {
+        let find = |name: &str| SOURCES.iter().find(|(n, _)| *n == name).unwrap().1;
+        assert!(!code(find("mode.rs")).contains("diag"));
+        let main = code(find("main.rs"));
+        let decide = &main[main.find("mode::decide(&Flags {").unwrap()..];
+        let decide = &decide[..decide.find("})").unwrap()];
+        assert!(!decide.contains("diag"), "{decide}");
+        let diag = code(find("diag.rs"));
+        for banned in [
+            "autostart",
+            "Registry",
+            "RegSet",
+            "RegCreate",
+            "settings::",
+            "controller",
+            "instance::",
+            "admin_checked",
+            "Op::",
+            "AdminRequest",
+            "read_token",
+            "Command::new",
+            "PostMessage",
+            "SetWindowPos",
+            "MoveWindow",
+            "EnableWindow",
+            "SetWindowsHookEx",
+        ] {
+            assert!(!diag.contains(banned), "diag.rs: {banned}");
         }
     }
 }

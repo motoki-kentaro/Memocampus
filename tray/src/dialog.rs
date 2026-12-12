@@ -52,6 +52,7 @@
 //! from the reports: whether its creation has run, runs now, made it, failed, and whether it was
 //! destroyed (`seen`). A report is only a reason for the UI to look; `seen` is what it looks at.
 
+use crate::diag::V;
 use crate::dialog_layout::{self as layout, Rect, RowKind};
 use crate::dialog_model::{
     self as model, DialogSnapshot, InstanceSnapshot, ListRow, Resolution, Settled, Writable, TABS,
@@ -1477,6 +1478,11 @@ unsafe extern "system" fn dialog_proc(
                 return 0;
             }
             sync(lparam as u64);
+            // UI event diagnostics (when on): the window and its controls are observed, unchanged.
+            // Its generation is the run's own count of windows made (no secret), in every event.
+            if crate::diag::enabled() {
+                crate::diag::watch_window(dialog, lparam as u64);
+            }
             0 // the focus is set once the window is shown (`show`)
         }
         WM_COMMAND => {
@@ -1486,6 +1492,29 @@ unsafe extern "system" fn dialog_proc(
                 return 0;
             }
             let (id, code) = ((wparam & 0xFFFF) as i32, (wparam >> 16) & 0xFFFF);
+            // UI event diagnostics: the command, where it came from, and how long it took (an
+            // edit's change notices for a text this module set itself are left out: noise).
+            // Nothing of it is looked at when they are off.
+            let _span = if crate::diag::enabled() {
+                const EN_CHANGE_CODE: usize = 0x0300;
+                const EN_UPDATE_CODE: usize = 0x0400;
+                let ours = OURS.with(Cell::get) && matches!(code, EN_CHANGE_CODE | EN_UPDATE_CODE);
+                (!ours).then(|| {
+                    let input = crate::diag::command_reached(id, code as u64);
+                    crate::diag::Span::new(
+                        "command_begin",
+                        "command_end",
+                        &[
+                            ("input", V::U(input)),
+                            ("ctrl", V::I(i64::from(id))),
+                            ("code", V::U(code as u64)),
+                            ("from_control", V::B(lparam != 0)),
+                        ],
+                    )
+                })
+            } else {
+                None
+            };
             if is_close_command(wparam) {
                 // Cancel, and Esc (`IsDialogMessageW` sends it as IDCANCEL).
                 on_cancel(dialog);
@@ -1584,11 +1613,23 @@ unsafe extern "system" fn dialog_proc(
                     const LVIS_SELECTED: u32 = 0x2;
                     let selection = change.uChanged & LVIF_STATE != 0
                         && (change.uNewState ^ change.uOldState) & LVIS_SELECTED != 0;
+                    if selection {
+                        crate::diag_event!(
+                            "list_selection_changed",
+                            "row" => V::I(i64::from(change.iItem)),
+                            "selected" => V::B(change.uNewState & LVIS_SELECTED != 0),
+                            "by_program" => V::B(OURS.with(Cell::get)),
+                        );
+                    }
                     if selection && !OURS.with(Cell::get) {
+                        let _span = crate::diag_span!("user_selection_begin", "user_selection_end");
                         on_user_selection();
                     }
                 }
-                TCN_SELCHANGE if header.idFrom == ids::TAB as usize => on_page_change(),
+                TCN_SELCHANGE if header.idFrom == ids::TAB as usize => {
+                    let _span = crate::diag_span!("page_change_begin", "page_change_end");
+                    on_page_change()
+                }
                 _ => {}
             }
             0
@@ -2638,6 +2679,21 @@ fn apply_snapshot(snapshot: Rc<DialogSnapshot>, version: u64) {
             .is_some_and(|old| old.revision != snapshot.revision);
         gui.version = version;
         gui.snapshot = Some(Rc::clone(&snapshot));
+        // UI event diagnostics: what of the administration the dialog shows from now on.
+        crate::diag_event!(
+            "snapshot_applied",
+            "version" => V::U(version),
+            "admin_last_corr" => V::U(snapshot.admin.last.as_ref().map_or(0, |r| r.request.id)),
+            "admin_last_outcome" => V::W(
+                snapshot
+                    .admin
+                    .last
+                    .as_ref()
+                    .map_or("none", |r| crate::ui::outcome_word(&r.outcome)),
+            ),
+            "admin_busy" => V::B(snapshot.admin.busy),
+            "dispatch_ack" => V::U(snapshot.admin.dispatch_ack),
+        );
         gui.writable = snapshot.edit.writable;
         if snapshot.admin.dispatch_ack != gui.admin_ack_seen {
             gui.admin_ack_seen = snapshot.admin.dispatch_ack;
@@ -2918,6 +2974,11 @@ fn is_browse(id: i32) -> bool {
 /// The three compact Access buttons: refresh/execute, approve/back, revoke. Confirmation is
 /// local to this window; only its second click produces an immutable request for the owner UI.
 fn on_admin_button(dialog: HWND, button: usize) {
+    let _span = crate::diag_span!(
+        "admin_button_begin",
+        "admin_button_end",
+        "button" => V::U(button as u64),
+    );
     let generation = generation_of(dialog);
     // R2-01: a confirmation is carried out only as it is measured right now (its note as shown,
     // at this size and DPI), never on a fit an earlier layout left behind.
@@ -2926,26 +2987,26 @@ fn on_admin_button(dialog: HWND, button: usize) {
     }
     let decision = with_gui(|gui| {
         if gui.regeneration_context.is_some() {
-            return Decision::Nothing;
+            return admin_nothing("regenerating");
         }
         if gui.saving.is_some()
             || gui.admin_busy()
             || gui.admin_requesting
             || gui.snapshot.as_ref().is_some_and(|shot| shot.admin.busy)
         {
-            return Decision::Nothing;
+            return admin_nothing("busy");
         }
         let Some(shot) = gui.snapshot.as_ref() else {
-            return Decision::Nothing;
+            return admin_nothing("no_snapshot");
         };
         if shot.controller != model::ControllerHealth::Live
             || shot.edit.writable != Writable::Yes
             || shot.admin.controller_ended
         {
-            return Decision::Nothing;
+            return admin_nothing("not_writable");
         }
         let Some(listed) = gui.selected_listed() else {
-            return Decision::Nothing;
+            return admin_nothing("no_selection");
         };
         let id = listed.status.id.clone();
         let target = listed.status.saved.vault_path.clone();
@@ -2953,7 +3014,7 @@ fn on_admin_button(dialog: HWND, button: usize) {
         let epoch = gui.selection_epoch;
         let is_new = gui.draft.as_ref().is_some_and(|draft| draft.is_new(&id));
         if is_new {
-            return Decision::Nothing;
+            return admin_nothing("unsaved_new");
         }
         let mut event = None;
         if let Some(confirm) = gui.confirm.clone() {
@@ -2961,6 +3022,17 @@ fn on_admin_button(dialog: HWND, button: usize) {
                 // R2-01: the window is too small for the confirmation (or it is not measured yet):
                 // nothing is asked for; the confirmation stays, Back, Cancel, X and Esc still work.
                 0 if !gui.confirm_ready() => {
+                    admin_decided(button, "confirm_not_ready");
+                    // The confirmation's text is made again for this only when they are on.
+                    crate::diag_event!(
+                        "confirm_not_ready",
+                        "confirm_fits" => V::B(gui.confirm_fits),
+                        "confirm_measured" => V::B(gui.confirm_measured.is_some()),
+                        "measured_matches" => V::B(
+                            gui.confirm_measured.as_deref()
+                                == Some(gui.admin_confirmation_text().as_str()),
+                        ),
+                    );
                     gui.message = Some(t(gui.lang, Key::AdminConfirmResize));
                 }
                 0 if confirm.generation == generation
@@ -2971,14 +3043,16 @@ fn on_admin_button(dialog: HWND, button: usize) {
                         && (gui.page != ACCESS_PAGE || !gui.deletion_allowed(&id))
                     {
                         gui.confirm = None;
-                        return Decision::Nothing;
+                        return admin_nothing("delete_not_allowed");
                     }
                     if confirm.action == AdminAction::Approve {
                         let matches = saved_grant_target(gui.draft.as_ref(), &id, &target);
                         if !matches {
+                            admin_decided(button, "save_target_first");
                             gui.confirm = None;
                             gui.message = Some(t(gui.lang, Key::AdminSaveTargetFirst));
                         } else {
+                            admin_decided(button, "confirmed_ask_posted");
                             ADMIN_ASK.with(|slot| *slot.borrow_mut() = Some(confirm));
                             gui.confirm = None;
                             gui.admin_requesting = true;
@@ -2986,6 +3060,7 @@ fn on_admin_button(dialog: HWND, button: usize) {
                             event = Some(EVENT_ADMIN);
                         }
                     } else {
+                        admin_decided(button, "confirmed_ask_posted");
                         ADMIN_ASK.with(|slot| *slot.borrow_mut() = Some(confirm));
                         gui.confirm = None;
                         gui.admin_requesting = true;
@@ -2994,10 +3069,12 @@ fn on_admin_button(dialog: HWND, button: usize) {
                     }
                 }
                 1 => {
+                    admin_decided(button, "confirmation_back");
                     gui.confirm = None;
                     gui.message = None;
                 }
                 _ => {
+                    admin_decided(button, "confirmation_stale");
                     gui.confirm = None;
                     gui.message = Some(t(gui.lang, Key::AdminStatusUnknown));
                 }
@@ -3008,16 +3085,17 @@ fn on_admin_button(dialog: HWND, button: usize) {
                 1 => AdminAction::Approve,
                 2 => AdminAction::Withdraw,
                 3 if gui.page == ACCESS_PAGE && gui.deletion_allowed(&id) => AdminAction::Delete,
-                _ => return Decision::Nothing,
+                _ => return admin_nothing("no_action"),
             };
             // R2-06: as `changed_enables` says: only an instance of the saved settings (not one
             // the manager still lists after it left them) is confirmed for, or asked about.
             if !gui.saved_in_basis(&id) {
-                return Decision::Nothing;
+                return admin_nothing("not_saved");
             }
             if action == AdminAction::Approve
                 && !saved_grant_target(gui.draft.as_ref(), &id, &target)
             {
+                admin_decided(button, "save_target_first");
                 gui.message = Some(t(gui.lang, Key::AdminSaveTargetFirst));
             } else {
                 let ask = AdminAsk {
@@ -3029,6 +3107,7 @@ fn on_admin_button(dialog: HWND, button: usize) {
                     selection_epoch: epoch,
                 };
                 if action == AdminAction::Status {
+                    admin_decided(button, "status_ask_posted");
                     ADMIN_ASK.with(|slot| *slot.borrow_mut() = Some(ask));
                     gui.admin_requesting = true;
                     gui.admin_requesting_change = false;
@@ -3036,6 +3115,7 @@ fn on_admin_button(dialog: HWND, button: usize) {
                 } else {
                     // R2-01: a new confirmation is unmeasured until `relayout` (below) measures
                     // it: nothing of an earlier one, or of the page before it, carries over.
+                    admin_decided(button, "confirmation_shown");
                     gui.confirm = Some(ask);
                     gui.confirm_fits = false;
                     gui.confirm_measured = None;
@@ -3050,6 +3130,28 @@ fn on_admin_button(dialog: HWND, button: usize) {
     .unwrap_or(Decision::Nothing);
     carry_out(dialog, decision);
     relayout(dialog);
+    // UI event diagnostics: the Access page's action buttons as they are now.
+    if crate::diag::enabled() {
+        for at in 0..=4 {
+            crate::diag::control_state("after_admin_button", control(ids::page(1, 1, at)));
+        }
+    }
+}
+
+/// UI event diagnostics: an Access page button did nothing, and why (a fixed word).
+fn admin_nothing(reason: &'static str) -> Decision {
+    if crate::diag::enabled() {
+        crate::diag::admin_decision(None, "nothing", reason);
+    }
+    Decision::Nothing
+}
+
+/// UI event diagnostics: what an Access page button did (a fixed word), with the input it came of;
+/// a request asked for is noted for the UI (`take_dialog_admin`).
+fn admin_decided(button: usize, result: &'static str) {
+    if crate::diag::enabled() {
+        crate::diag::admin_decision(Some(button), result, "decided");
+    }
 }
 
 /// Cancel, Esc or the close button (Slice 2C-4): unsaved changes are thrown away only when Cancel
@@ -3619,7 +3721,7 @@ pub const DIALOG_EX_STYLE: u32 = WS_EX_APPWINDOW | WS_EX_CONTROLPARENT;
 
 /// The functions of newer Windows 10 releases, looked up at run time: without them (an early
 /// Windows 10, or a process that is not DPI aware) the system DPI and the classic calls are used.
-mod api {
+pub(crate) mod api {
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
@@ -4357,6 +4459,7 @@ fn move_to(hwnd: HWND, rect: Rect) {
 
 /// Lays every control out for the window's client area and DPI now (`dialog_layout`).
 fn relayout(dialog: HWND) {
+    let _span = crate::diag_span!("layout_begin", "layout_end");
     let Some((dpi, line_px, frame_controls, tab, list)) = with_gui(|gui| {
         (
             gui.dpi,
@@ -4517,6 +4620,18 @@ fn relayout(dialog: HWND) {
             || gui.confirm_measured != measured
             || (!fits && gui.message.as_deref() != Some(resize_hint.as_str()))
             || (fits && gui.message.as_deref() == Some(resize_hint.as_str()));
+        // UI event diagnostics: the confirmation's fit as this layout measured it.
+        crate::diag_event!(
+            "layout_confirm",
+            "dpi" => V::U(u64::from(dpi)),
+            "confirming" => V::B(confirming),
+            "fits" => V::B(access_fits),
+            "note_measured" => V::B(admin_note_measured),
+            "room" => V::I(i64::from(CONFIRM_ROOM.load(Ordering::SeqCst))),
+            "display_w" => V::I(i64::from(display.w)),
+            "display_h" => V::I(i64::from(display.h)),
+            "changed" => V::B(changed),
+        );
         gui.confirm_fits = fits;
         gui.confirm_measured = measured;
         if !fits {
