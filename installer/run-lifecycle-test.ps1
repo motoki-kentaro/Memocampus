@@ -95,6 +95,26 @@ try {
   & $Iscc /Q "/O$scratch\build" /Flifecycle-selftest (Join-Path $here 'lifecycle-selftest.iss')
   if ($LASTEXITCODE -ne 0) { throw 'the lifecycle self-test did not compile' }
 
+  '--- installer continuation gate (synthetic lifecycle results; no tray or registry access)'
+  $lines = Invoke-Harness @('/Mode=gate') 'gate.log'
+  $gatePass = @($lines | Where-Object { $_ -match '^PASS ' }).Count
+  $gateFail = @($lines | Where-Object { $_ -match '^(FAIL |EXCEPTION|REFUSED)' }).Count
+  Report "Pascal lifecycle continuation gate: $gatePass PASS, $gateFail FAIL" (($gatePass -eq 6) -and ($gateFail -eq 0))
+
+  '--- clean-install guard (scratch files only)'
+  $cleanDir = Join-Path $scratch 'clean-install'
+  $oldDir = Join-Path $scratch 'old-install'
+  New-Item -ItemType Directory -Path $cleanDir, $oldDir | Out-Null
+  $lines = Invoke-Harness @('/Mode=existing', "/AppDir=$cleanDir") 'clean-install.log'
+  Report 'an empty install directory is accepted' (($lines -join "`n") -match '(?m)^existing \[\]$')
+  Set-Content -LiteralPath (Join-Path $oldDir 'memocampus-mcp.exe') -Value 'synthetic marker'
+  $lines = Invoke-Harness @('/Mode=existing', "/AppDir=$oldDir") 'old-install.log'
+  Report 'an existing product executable is detected and blocks a clean install' (($lines -join "`n") -match 'existing \[memocampus-mcp\.exe\]')
+  Remove-Item -LiteralPath (Join-Path $oldDir 'memocampus-mcp.exe')
+  Set-Content -LiteralPath (Join-Path $oldDir 'unins000.exe') -Value 'synthetic marker'
+  $lines = Invoke-Harness @('/Mode=existing', "/AppDir=$oldDir") 'old-uninstaller.log'
+  Report 'a remaining uninstaller is detected and blocks a clean install' (($lines -join "`n") -match 'existing \[unins000\.exe\]')
+
   '--- registry and ownership logic (private keys), in each installer language (Issue #75)'
   $passed = @{}
   foreach ($lang in 'english', 'japanese') {

@@ -1,6 +1,6 @@
 [package]
 name = "memocampus-mcp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -14,10 +14,10 @@ name = "memocampus-mcp"
 path = "src/main.rs"
 
 [dependencies]
-memocampus-visible-store = { path = "../visible-store" }
+memocampus-visible-store = { path = "../visible-store", version = "0.2.0" }
 # Issue #105, Slice 2A: the MCP instance id (`mcp_publication::InstanceId`) and its token path. The
 # same library VisibleStore already links; nothing of it that writes is used here (`main.rs` tests).
-memocampus-native-host = { path = "../native-host" }
+memocampus-native-host = { path = "../native-host", version = "0.2.0" }
 rmcp = { version = "=3.7.0", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 tokio = { version = "1", features = ["rt", "macros", "io-std", "net", "signal", "sync", "time"] }
 tokio-util = "0.7"
@@ -37,6 +37,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 
 [dev-dependencies]
 # Issue #67: the tray's supervisor is run against the real server in the tests. Tests only.
-memocampus-tray = { path = "../tray" }
+memocampus-tray = { path = "../tray", version = "0.2.0" }
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
 uuid = { version = "1", features = ["v4"] }

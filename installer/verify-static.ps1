@@ -112,7 +112,8 @@ function Invoke-Checks([string]$dir, [bool]$quiet) {
   Check 'product output name is Memocampus-Setup-x64 in out' (($iss -match '(?m)^\s*#define SetupOutputName "Memocampus-Setup-x64"') -and ($iss -match '(?m)^\s*#define SetupOutputDir "out"') -and ($iss -match '(?m)^OutputBaseFilename=\{#SetupOutputName\}\s*$'))
   Check 'running programs are not closed or restarted' (($iss -match '(?m)^CloseApplications=no\s*$') -and ($iss -match '(?m)^RestartApplications=no\s*$'))
   $files = @([regex]::Matches($iss, '(?m)^Source:\s*"([^"]+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
-  Check 'Files lists exactly the three stage executables' (($files -join '|') -eq 'stage\memocampus-mcp.exe|stage\memocampus-native-host.exe|stage\memocampus-tray.exe')
+  Check 'Files lists exactly the three stage executables and the existing license notices' (($files -join '|') -eq '..\LICENSE|..\LICENSES\Apache-2.0.txt|..\LICENSES\OpenSSL.txt|..\LICENSES\SQLCipher.txt|..\NATIVE_THIRD_PARTY_NOTICES.md|..\THIRD_PARTY_NOTICES.md|stage\memocampus-mcp.exe|stage\memocampus-native-host.exe|stage\memocampus-tray.exe')
+  Check 'the license and notice files are installed under the product directory' (($iss -match '(?m)^Source: "\.\.\\LICENSE"; DestDir: "\{app\}\\licenses"') -and ($iss -match '(?m)^Source: "\.\.\\NATIVE_THIRD_PARTY_NOTICES\.md"; DestDir: "\{app\}\\licenses"') -and ($iss -match '(?m)^Source: "\.\.\\THIRD_PARTY_NOTICES\.md"; DestDir: "\{app\}\\licenses"') -and (@([regex]::Matches($iss, '(?m)^Source: "\.\.\\LICENSES\\[^" ]+"; DestDir: "\{app\}\\licenses"')).Count -eq 3))
   Check 'no wildcard and no recursion in Files' (($iss -notmatch '(?m)^Source:.*[\*\?]') -and ($iss -notmatch 'recursesubdirs'))
   $icons = @([regex]::Matches($iss, '(?m)^Name:\s*"\{group\}[^"]*".*$') | ForEach-Object { $_.Value })
   Check 'one Start menu icon, to the tray, no parameters' (($icons.Count -eq 1) -and ($icons[0] -match 'Filename:\s*"\{app\}\\memocampus-tray\.exe"') -and ($icons[0] -notmatch 'Parameters|WorkingDir'))
@@ -172,7 +173,9 @@ function Invoke-Checks([string]$dir, [bool]$quiet) {
   Check 'the process handle used to wait is the one that was verified (opened by pid after the path check)' (($lc -match 'OpenProcess\(LcProcessQueryLimitedInformation or LcSynchronize, False, Pid\)') -and ($lc -match 'QueryFullProcessImageNameW\(Proc, 0, Buf, Size\)'))
   Check 'every wait is finite: no INFINITE, no unbounded loop' (($lc -notmatch '(?i)INFINITE|\$FFFFFFFF|4294967295|while\s+True|repeat') -and ($lc -notmatch '(?i)\bwhile\b') -and ($lc -match 'LcTrayWaitMs = 45000;') -and ($lc -match 'for Spin := 1 to Spins do begin') -and (@([regex]::Matches($lc, 'WaitForSingleObject\([^)]*\)')).Count -ge 1) -and (@([regex]::Matches($lc, 'WaitForSingleObject\(\w+(\[\w+\])?,(?!\s*0\))')).Count -eq 0))
   Check 'lock detection opens existing files only (OPEN_EXISTING), never creates or truncates' (($lc -match 'CreateFileW\(Path, \$40000000, 0, 0, 3, \$80, 0\)'))
-  Check 'both Quiesce users stop on failure: install (PrepareToInstall) and uninstall (InitializeUninstall)' (($iss -match 'Result := Quiesce;') -and ($iss -match '(?s)function InitializeUninstall: Boolean;.*?Why := Quiesce;\s*Result := Why = ''''') -and ($iss -match '(?s)function Quiesce: String;.*?if \(R\.TimedOut > 0\) or \(R\.Unclosable > 0\) then begin.*?Exit;') -and ($iss -match 'if Locked <> '''' then'))
+  Check 'both Quiesce users stop unless every tray exit is confirmed clean' (($iss -match 'Result := Quiesce;') -and ($iss -match '(?s)function InitializeUninstall: Boolean;.*?Why := Quiesce;\s*Result := Why = ''''') -and ($iss -match '(?s)function Quiesce: String;.*?if not LcMayContinue\(R\) then begin.*?Exit;') -and ($lc -match '(?s)function LcMayContinue\(const R: TLcResult\): Boolean;.*?R\.TimedOut = 0.*?R\.Unclosable = 0.*?R\.Incomplete = 0.*?R\.Unknown = 0') -and ($iss -match 'if Locked <> '''' then'))
+  Check 'only exit code zero is clean; every non-zero or unreadable exit is refused' (($lc -match '(?s)procedure LcRecordExitCode\(var R: TLcResult; Pid, Code: DWORD; QuerySucceeded: Boolean\);.*?if not QuerySucceeded then begin.*?else if Code <> 0 then begin.*?if Code = LcExitQuitIncomplete then.*?unexpected exit code') -and ([regex]::Match($lc, '(?s)function LcCloseTrays.*?\nend;').Value -match 'ExitCodeKnown := GetExitCodeProcess\(Procs\[I\], Code\);\s*LcRecordExitCode\(Result, Pids\[I\], Code, ExitCodeKnown\)') -and ($lc -match 'R\.Incomplete = 0') -and ($lc -match 'R\.Unknown = 0'))
+  Check 'clean-install product setup refuses existing product binaries or uninstaller' (($lc -match '(?s)function LcExistingInstallFiles\(const AppDir: String\): String;.*?memocampus-native-host\.exe.*?memocampus-mcp\.exe.*?memocampus-tray\.exe.*?unins000\.exe') -and ($iss -match '(?s)function PrepareToInstall.*?Existing := LcExistingInstallFiles\(ExpandConstant\(''\{app\}''\)\);.*?else if Existing <> '''' then.*?McExistingInstall'))
   Check 'only the product tray path is closed: {app}\memocampus-tray.exe' (($iss -match "Result := ExpandConstant\('\{app\}\\memocampus-tray\.exe'\);") -and ($iss -match 'LcCloseTrays\(TrayExe, LcTrayWaitMs\)'))
   Check 'native messaging is registered in ssInstall (before the files), never in ssPostInstall' (($iss -match '(?s)if CurStep = ssInstall then begin.*?NmhRegister\(.*?end else if CurStep = ssPostInstall then\s+InstallCompleted := True;') -and ($iss -notmatch '(?s)ssPostInstall.*NmhRegister'))
   Check 'an incomplete setup restores the registration it made' ($iss -match '(?s)procedure DeinitializeSetup;.*?if Registered and not InstallCompleted then begin.*?NmhRollback\(HostKeyPath, ManifestFile, PreSnap, Err\)')
@@ -234,7 +237,8 @@ function Invoke-Checks([string]$dir, [bool]$quiet) {
   # --- Data the installer must never touch -----------------------------------------------------------------
   Check 'nothing refers to vault, policy, settings, token or the data folder' ($all -notmatch '(?i)config\.json|policy\.json|tray-settings|mcp-http-token|\.sqlite|\{localappdata\}\\Memocampus\\|\\Memocampus\\logs|DeleteDir|DelTree')
   Check 'RemoveDir is only used on the install folder, which only Setup created itself (it removes empty folders only)' (@([regex]::Matches($all, 'RemoveDir\((?!App\)|ExpandConstant\(''\{app\}''\)\))')).Count -eq 0)
-  Check 'no file is created outside {app}' (($pas -notmatch "(?i)\{tmp\}|\{userdocs\}|\{commonappdata\}") -and ($iss -notmatch '(?i)DestDir:\s*"(?!\{app\}")'))
+  $destDirs = @([regex]::Matches($iss, '(?m)^Source:[^\r\n]*DestDir:\s*"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+  Check 'no file is created outside {app}' (($pas -notmatch "(?i)\{tmp\}|\{userdocs\}|\{commonappdata\}") -and (@($destDirs | Where-Object { $_ -notmatch '^\{app\}(\\[^\"]*)?$' }).Count -eq 0))
 
   # --- Agreement with the extension and the development scripts -----------------------------------------
   $hostConfig = Join-Path $repo 'extension\host-config.js'
@@ -307,7 +311,9 @@ if ($Negative) {
     @{ n = 'session check removed'; f = 'lifecycle.pas'; a = 'if not ProcessIdToSessionId(Pid, Theirs) then'; b = 'if not ProcessIdToSessionIdX(Pid, Theirs) then' },
     @{ n = 'close request is WM_ENDSESSION'; f = 'lifecycle.pas'; a = 'LcWmClose = 16;'; b = 'LcWmClose = 22;' },
     @{ n = 'a tray of another folder is asked'; f = 'memocampus.iss'; a = "Result := ExpandConstant('{app}\memocampus-tray.exe');"; b = "Result := ExpandConstant('{localappdata}\Programs\Other\memocampus-tray.exe');" },
-    @{ n = 'continue although the tray did not quit'; f = 'memocampus.iss'; a = 'if (R.TimedOut > 0) or (R.Unclosable > 0) then begin'; b = 'if False then begin' },
+    @{ n = 'continue although the tray did not quit'; f = 'memocampus.iss'; a = 'if not LcMayContinue(R) then begin'; b = 'if False then begin' },
+    @{ n = 'other non-zero tray exit treated as clean'; c = 'only exit code zero is clean'; f = 'lifecycle.pas'; a = 'else if Code <> 0 then begin'; b = 'else if Code = LcExitQuitIncomplete then begin' },
+    @{ n = 'clean-install guard bypassed'; c = 'clean-install product setup refuses existing product binaries or uninstaller'; f = 'memocampus.iss'; a = "else if Existing <> '' then begin"; b = 'else if False then begin' },
     @{ n = 'locked files ignored'; f = 'memocampus.iss'; a = "if Locked <> '' then"; b = "if False then" },
     @{ n = 'uninstall does not wait for the tray'; f = 'memocampus.iss'; a = 'Why := Quiesce;'; b = "Why := '';" },
     @{ n = 'uninstall ownership check before manifest removal removed'; f = 'lifecycle.pas'; a = 'if NmhOwnsRegistration(NmhKeyPath, ManifestPath) then'; b = 'if False then' },
@@ -349,7 +355,7 @@ if ($Negative) {
     @{ n = 'an English text missing'; c = 'define exactly the same texts'; f = 'i18n\en.isl'; a = 'McInvalidExtensionId='; b = '; McInvalidExtensionId=' },
     @{ n = 'a text defined twice'; c = 'defined twice'; f = 'i18n\en.isl'; a = '[CustomMessages]'; b = "[CustomMessages]`nMcLaunchTray=Start" },
     @{ n = 'an empty Japanese text'; c = 'none is empty'; f = 'i18n\ja.isl'; a = 'McInvalidExtensionId='; b = "McInvalidExtensionId=`nMcInvalidExtensionIdOld=" },
-    @{ n = 'an argument dropped in Japanese'; c = 'same arguments'; f = 'i18n\ja.isl'; a = ':%n%n%1%n'; b = ':%n%n%n' },
+    @{ n = 'an argument dropped in Japanese'; c = 'same arguments'; f = 'i18n\ja.isl'; a = '%1%nVersion 0.2.0'; b = '%nVersion 0.2.0' },
     @{ n = 'ROLLBACK_FAILED translated in Japanese'; c = 'identifiers are not translated'; f = 'i18n\ja.isl'; a = ' ROLLBACK_FAILED '; b = ' ROLLBACK FAILED ' },
     @{ n = 'Japanese in an English text beyond the tray''s menu item'; c = 'every Japanese text is Japanese'; f = 'i18n\en.isl'; u = $true; a = 'McInvalidExtensionId=This installer was built with an invalid'; b = 'McInvalidExtensionId=This installer was built with an \u7121\u52b9 invalid' },
     @{ n = 'the tray''s menu item named without its English gloss'; c = 'every Japanese text is Japanese'; f = 'i18n\en.isl'; u = $true; a = '"\u7d42\u4e86" (Quit)'; b = '"\u7d42\u4e86"' },
@@ -414,8 +420,15 @@ if ($Compile) {
     # installer\out are never touched. (The real three executables are used only by build.ps1.)
     $src = Join-Path $out 'src'
     New-Item -ItemType Directory -Path (Join-Path $src 'stage') | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $out 'LICENSES') | Out-Null
     foreach ($f in 'memocampus.iss', 'nmh.pas', 'lifecycle.pas') { Copy-Item -LiteralPath (Join-Path $here $f) -Destination $src }
     Copy-Item -LiteralPath (Join-Path $here 'i18n') -Destination $src -Recurse
+    foreach ($f in 'LICENSE', 'NATIVE_THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_NOTICES.md') {
+      Copy-Item -LiteralPath (Join-Path $repo $f) -Destination $out
+    }
+    foreach ($f in 'Apache-2.0.txt', 'OpenSSL.txt', 'SQLCipher.txt') {
+      Copy-Item -LiteralPath (Join-Path $repo "LICENSES\$f") -Destination (Join-Path $out 'LICENSES')
+    }
     foreach ($f in 'memocampus-native-host.exe', 'memocampus-mcp.exe', 'memocampus-tray.exe') { [IO.File]::WriteAllBytes((Join-Path $src "stage\$f"), [byte[]](0x4D, 0x5A)) }
     $iss = Join-Path $src 'memocampus.iss'
     $good = 'abcdefghijklmnopabcdefghijklmnop'

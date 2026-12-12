@@ -95,7 +95,7 @@ can use a private key.
 The Web Store extension id is **not yet known**. It is a required build input and is never defaulted:
 
 ```powershell
-ISCC.exe /DAppVersion=0.1.0 /DChromeExtensionId=<32 letters a-p> installer\memocampus.iss
+ISCC.exe /DAppVersion=0.2.0 /DChromeExtensionId=<32 letters a-p> installer\memocampus.iss
 ```
 
 The compile stops when the id is missing, empty, not 32 characters, or has any character outside lower case `a`-`p`.
@@ -257,7 +257,7 @@ cargo build --release --locked --manifest-path mcp-server\Cargo.toml
 cargo build --release --locked --manifest-path tray\Cargo.toml
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\stage.ps1          # exactly the three executables
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\verify-static.ps1 -Compile -Negative
-& "C:\Program Files\Inno Setup 7\ISCC.exe" /DAppVersion=0.1.0 /DChromeExtensionId=<id> installer\memocampus.iss
+& "C:\Program Files\Inno Setup 7\ISCC.exe" /DAppVersion=0.2.0 /DChromeExtensionId=<id> installer\memocampus.iss
 ```
 
 `build.ps1` (below) does the compile with all its checks; the raw `ISCC.exe` line above is for experiments. `installer\stage\`, `installer\out\`, `installer\out-test\` and `dist\` are git-ignored. `target\release` is never
@@ -324,9 +324,10 @@ No default; each part a plain number up to 65535, no suffix; `-Tag` (when given)
 Setup file's `FileVersion` is read back and must start with the version. The Inno AppId is untouched. The Chrome
 extension's version is its own `manifest.json` `version`: `scripts/package-extension.mjs --expect-version x.y.z` fails
 unless it matches, so a release run can demand the two agree, and a later extension-only release can leave the app
-version alone. For v0.1.0 nothing is raised: the manifest, the three crates (`Cargo.toml`) and the release build input
-are all 0.1.0 (`-Version 0.1.0`, and `--expect-version 0.1.0` for the extension). Protocol, policy schema and settings
-version numbers are separate contracts and do not follow the product version.
+version alone. For v0.2.0, the extension manifest and all four Rust packages (including `visible-store`) are 0.2.0.
+`build.ps1 -Channel product` checks all five source versions against `-Version`, and the product workflow requires the
+Extension package to match that same input. The lockfile format, protocol, capability identifiers, policy schema and
+settings schema are separate contracts and do not follow the product version.
 
 ### The two channels
 
@@ -354,6 +355,40 @@ version other than the expected one, a manifest `key`, any `.env`, key/certifica
 nested ZIP, another file naming the dev or legacy host, a changed product host name. The ZIP is reproducible (sorted,
 fixed time stamps) and `memocampus-extension-<version>.zip.sha256` is written next to it. The Windows installer does not
 contain the extension.
+
+## v0.2.0 clean installation
+
+An in-place upgrade from v0.1.0 is not supported. Close Memocampus and uninstall v0.1.0 from Windows Settings or its
+uninstaller before installing v0.2.0. The installer refuses to continue when a Memocampus executable or uninstaller
+remains in its fixed program directory. Do not work around that refusal by deleting the whole data directory.
+
+Before uninstalling, close AI clients that may have started the old MCP Server. If an AI client launches a separate
+copy of `memocampus-mcp.exe`, stop that client and handle that separately placed executable using the client's own
+configuration; the Memocampus uninstaller cannot discover or remove copies outside its install directory. Do not leave
+an old MCP Server running against the legacy approval.
+
+The old Native Host's legacy publication is stored in `%LOCALAPPDATA%\Memocampus\config.json`. The v0.2.0 Native Host
+never selects that config as a Profile config and never imports its approval or token. On each Native Messaging startup,
+it runs the existing legacy-publication withdrawal. After installing v0.2.0 and making one normal request from the
+matching v0.2.0 Extension, inspect this file with a read-only JSON viewer. Do not edit it or copy/display the `activeVault`
+or `publication.vaultToken` values. Classify only a readable, valid, understood config: a missing file, a valid version 1
+config (which has no publication decision), a version 2 config with no `publication` decision, or a version 2
+`publication.state` of `pending` means there is no confirmed publication recorded. A version 2 state of `confirmed`
+means the approval remains; do not run an old MCP executable. Make one further normal Native Messaging request and inspect
+again. If it is still confirmed, the file cannot be read or parsed, its version or shape is not understood, or the state
+is anything other than `pending`/no decision, treat withdrawal as unconfirmed and ask the product owner. Do not infer
+revocation from a missing diagnostic. Uninstalling v0.1.0 alone does not revoke this approval. Withdrawal changes only
+the old publication state; it does not delete the Vault, its key, or other data.
+
+The old Tray settings file is `%LOCALAPPDATA%\Memocampus\tray-settings.json`. Back it up or rename that file explicitly
+before the first v0.2.0 Tray start. The v0.2.0 Tray does not migrate the old format and refuses to overwrite an
+unrecognized settings file. Do not delete the whole `%LOCALAPPDATA%\Memocampus` directory: it may contain Vaults, keys,
+backups, logs, and other user data.
+
+Install the v0.2.0 Chrome Extension and v0.2.0 Windows package as a matching pair. In the new Extension profile, select
+the intended Vault again. Create a new MCP Instance in the Tray, review its saved Vault target, and explicitly grant
+publication approval. Update the AI client's MCP connection to the new Instance endpoint and credentials. Old Profiles,
+approvals, tokens, and client connection settings are not migrated.
 
 ### CI: `.github/workflows/windows-dist.yml`
 

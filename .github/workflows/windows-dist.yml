@@ -37,7 +37,7 @@ on:
         required: false
         type: string
       extension_version:
-        description: "Optional. If set, extension/manifest.json must carry exactly this version"
+        description: "Optional for test runs; product packaging always requires the Windows release version"
         required: false
         type: string
 
@@ -97,9 +97,17 @@ jobs:
         shell: pwsh
         env:
           EXTENSION_VERSION: ${{ inputs.extension_version }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ inputs.channel }}
         run: |
           $argsList = @('scripts/package-extension.mjs', '--out', 'dist/extension')
-          if ($env:EXTENSION_VERSION) { $argsList += @('--expect-version', $env:EXTENSION_VERSION) }
+          if ($env:CHANNEL -eq 'product') {
+            if (-not $env:RELEASE_VERSION) { throw 'product extension packaging requires the Windows release version' }
+            if ($env:EXTENSION_VERSION -and $env:EXTENSION_VERSION -cne $env:RELEASE_VERSION) { throw 'extension_version must match the product version input' }
+            $argsList += @('--expect-version', $env:RELEASE_VERSION)
+          } elseif ($env:EXTENSION_VERSION) {
+            $argsList += @('--expect-version', $env:EXTENSION_VERSION)
+          }
           node @argsList
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v7.0.1

@@ -914,7 +914,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "memocampus-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "getrandom 0.4.3",
@@ -938,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "memocampus-native-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -964,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "memocampus-tray"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -974,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "memocampus-visible-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "memocampus-native-host",
  "rusqlite",

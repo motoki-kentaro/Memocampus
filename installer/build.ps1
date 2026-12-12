@@ -12,7 +12,7 @@
              refuses. Output: <OutDir>\product\Memocampus-Setup-x64.exe.
   Both write SHA256SUMS.txt and build-info.json. Neither signs the program (there is no certificate
   yet); build-info.json says "signed": false. Nothing is published, tagged or uploaded here.
-  The three executables must already be in installer\stage (installer\stage.ps1).
+  The three executables must already be in installer\stage (or -StageDir, populated by stage.ps1).
 #>
 [CmdletBinding()]
 param(
@@ -22,6 +22,7 @@ param(
   # When given (a release run), must be exactly v<Version>.
   [string]$Tag,
   [string]$OutDir,
+  [string]$StageDir,
   [string]$Iscc = 'C:\Program Files\Inno Setup 7\ISCC.exe',
   [string]$RequiredInno = '7.1.1',
   [string]$Commit
@@ -32,6 +33,7 @@ $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $root = Split-Path -Parent $here
 if (-not $OutDir) { $OutDir = Join-Path $root 'dist' }
+if (-not $StageDir) { $StageDir = Join-Path $here 'stage' }
 $TestExtensionId = 'abcdefghijklmnopabcdefghijklmnop'   # synthetic, test channel only, never a Web Store id
 
 function Fail([string]$why) { throw "BUILD REFUSED: $why" }
@@ -42,6 +44,21 @@ if ($Version -notmatch '^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]
 }
 foreach ($part in $Version.Split('.')) { if ([int]$part -gt 65535) { Fail "version part $part is above 65535" } }
 if ($Tag -and $Tag -ne "v$Version") { Fail "tag '$Tag' does not match version '$Version' (expected v$Version)" }
+
+# The product installer is a single release of the extension and all four Rust packages. Keep the
+# generic test channel usable with arbitrary test versions; product builds must agree with source.
+if ($Channel -eq 'product') {
+  foreach ($crate in 'native-host', 'mcp-server', 'tray', 'visible-store') {
+    $manifestPath = Join-Path $root "$crate\Cargo.toml"
+    $manifestText = Get-Content -LiteralPath $manifestPath -Raw
+    $match = [regex]::Match($manifestText, '(?m)^version\s*=\s*"([^"]+)"')
+    if (-not $match.Success -or $match.Groups[1].Value -cne $Version) {
+      Fail "$crate Cargo.toml version does not match product version $Version"
+    }
+  }
+  $extensionManifest = Get-Content -LiteralPath (Join-Path $root 'extension\manifest.json') -Raw | ConvertFrom-Json
+  if ($extensionManifest.version -cne $Version) { Fail "extension manifest version does not match product version $Version" }
+}
 
 # --- extension id by channel -----------------------------------------------------------------------------
 $idPattern = '^[a-p]{32}$'
@@ -65,10 +82,10 @@ if (-not (Test-Path -LiteralPath $Iscc -PathType Leaf)) { Fail "Inno Setup compi
 # and a program built by any other version is discarded.)
 
 # --- stage: exactly three files ------------------------------------------------------------------------
-$stage = Join-Path $here 'stage'
+$stage = [IO.Path]::GetFullPath($StageDir)
 $want = @('memocampus-mcp.exe', 'memocampus-native-host.exe', 'memocampus-tray.exe')
 $have = @(if (Test-Path -LiteralPath $stage) { Get-ChildItem -LiteralPath $stage -Force | ForEach-Object Name | Sort-Object })
-if (($have -join '|') -ne ($want -join '|')) { Fail "installer\stage must hold exactly the three executables (found: $($have -join ', '))" }
+if (($have -join '|') -ne ($want -join '|')) { Fail "the stage directory must hold exactly the three executables (found: $($have -join ', '))" }
 
 # --- no Visual C++ runtime dependency ---------------------------------------------------------------------
 # A clean Windows has no VCRUNTIME140.dll: the executables must link the C runtime statically

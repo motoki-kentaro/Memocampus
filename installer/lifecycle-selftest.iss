@@ -321,6 +321,33 @@ begin
   ResetAll;
 end;
 
+procedure RunGateMode;
+var
+  R: TLcResult;
+begin
+  R.Found := 0; R.Verified := 0; R.LeftAlone := 0; R.Closed := 0;
+  R.TimedOut := 0; R.Unclosable := 0; R.Incomplete := 0; R.Unknown := 0; R.Report := '';
+  LcRecordExitCode(R, 1, 0, True);
+  if (R.Closed = 1) and (R.Incomplete = 0) and LcMayContinue(R) then Say('PASS exit 0 clean close may continue') else Say('FAIL exit 0 clean close may continue');
+  R.Found := 0; R.Verified := 0; R.LeftAlone := 0; R.Closed := 0;
+  R.TimedOut := 0; R.Unclosable := 0; R.Incomplete := 0; R.Unknown := 0; R.Report := '';
+  LcRecordExitCode(R, 1, LcExitQuitIncomplete, True);
+  if (R.Incomplete = 1) and not LcMayContinue(R) then Say('PASS exit 7 incomplete is refused') else Say('FAIL exit 7 incomplete is refused');
+  R.Found := 0; R.Verified := 0; R.LeftAlone := 0; R.Closed := 0;
+  R.TimedOut := 0; R.Unclosable := 0; R.Incomplete := 0; R.Unknown := 0; R.Report := '';
+  LcRecordExitCode(R, 1, 23, True);
+  if (R.Incomplete = 1) and not LcMayContinue(R) and (Pos('exit code (23)', R.Report) > 0) then Say('PASS other non-zero exit is refused') else Say('FAIL other non-zero exit is refused');
+  R.Found := 0; R.Verified := 0; R.LeftAlone := 0; R.Closed := 0;
+  R.TimedOut := 0; R.Unclosable := 0; R.Incomplete := 0; R.Unknown := 0; R.Report := '';
+  LcRecordExitCode(R, 1, 0, False);
+  if (R.Unknown = 1) and not LcMayContinue(R) then Say('PASS exit code query failure is refused') else Say('FAIL exit code query failure is refused');
+  R.Found := 0; R.Verified := 0; R.LeftAlone := 0; R.Closed := 0;
+  R.TimedOut := 1; R.Unclosable := 0; R.Incomplete := 0; R.Unknown := 0; R.Report := '';
+  if not LcMayContinue(R) then Say('PASS timeout is refused') else Say('FAIL timeout is refused');
+  R.TimedOut := 0; R.Unclosable := 1;
+  if not LcMayContinue(R) then Say('PASS unclosable tray is refused') else Say('FAIL unclosable tray is refused');
+end;
+
 function InitializeSetup: Boolean;
 var
   Mode, LogFile, AppDir, Locked: String;
@@ -332,7 +359,9 @@ begin
   if LogFile = '' then Exit;
   Failures := 0;
   try
-    if Mode = 'registry' then begin
+    if Mode = 'gate' then begin
+      RunGateMode;
+    end else if Mode = 'registry' then begin
       Root := ExpandConstant('{param:SelfTestKey}');
       Dir := ExpandConstant('{param:SelfTestDir}');
       if (Dir = '') or (Copy(Root, 1, Length(Prefix)) <> Prefix) or (Pos('Chrome', Root) > 0) or (Pos('..', Root) > 0) or
@@ -354,8 +383,10 @@ begin
         R := LcCloseTrays(AppDir + '\memocampus-tray.exe', StrToIntDef(ExpandConstant('{param:WaitMs}'), 3000));
         Say('found ' + IntToStr(R.Found) + ' verified ' + IntToStr(R.Verified) + ' leftalone ' + IntToStr(R.LeftAlone) +
           ' closed ' + IntToStr(R.Closed) + ' timedout ' + IntToStr(R.TimedOut) + ' unclosable ' + IntToStr(R.Unclosable) +
-          ' incomplete ' + IntToStr(R.Incomplete));
+          ' incomplete ' + IntToStr(R.Incomplete) + ' unknown ' + IntToStr(R.Unknown));
         Say(R.Report);
+      end else if Mode = 'existing' then begin
+        Say('existing [' + LcExistingInstallFiles(AppDir) + ']');
       end else if Mode = 'locks' then begin
         Locked := LcLockedFiles(AppDir, StrToIntDef(ExpandConstant('{param:Tries}'), 2));
         Say('locked [' + Locked + ']');

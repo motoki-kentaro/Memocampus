@@ -22,6 +22,10 @@ $files = @(
   'installer/release-gate.json',
   'installer/ci-setup-inno.ps1',
   'extension/manifest.json',
+  'native-host/Cargo.toml',
+  'mcp-server/Cargo.toml',
+  'tray/Cargo.toml',
+  'visible-store/Cargo.toml',
   'scripts/package-extension.mjs',
   'native-host/.cargo/config.toml',
   'mcp-server/.cargo/config.toml',
@@ -46,6 +50,10 @@ function Invoke-DistChecks([string]$root, [bool]$quiet) {
   $inno = Get-Text $root 'installer/ci-setup-inno.ps1'
   $manifestText = Get-Text $root 'extension/manifest.json'
   $pkg = Get-Text $root 'scripts/package-extension.mjs'
+  $nativeToml = Get-Text $root 'native-host/Cargo.toml'
+  $mcpToml = Get-Text $root 'mcp-server/Cargo.toml'
+  $trayToml = Get-Text $root 'tray/Cargo.toml'
+  $visibleToml = Get-Text $root 'visible-store/Cargo.toml'
   $wfCode = ($wf -split "`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
 
   # --- Workflow: permissions, triggers, secrets ----------------------------------------------------------
@@ -84,13 +92,16 @@ function Invoke-DistChecks([string]$root, [bool]$quiet) {
   Check 'staging happens after the builds, with the shared target dir and a not-older-than time' ((($wfCode.IndexOf('stage.ps1')) -gt ($wfCode.LastIndexOf('cargo build --release --locked'))) -and ($wfCode -match 'stage\.ps1 -BuildDir \$env:CARGO_TARGET_DIR -NotOlderThan'))
   Check 'the compile follows staging and does not pass an extension id of its own' ((($wfCode.IndexOf('build.ps1')) -gt ($wfCode.IndexOf('stage.ps1'))) -and ($wfCode -notmatch '(?i)ExtensionId\s*=|-ExtensionId'))
   Check 'the setup program is built from the dispatch inputs through env (version, channel, tag)' (($wfCode -match 'APP_VERSION: \$\{\{ inputs\.version \}\}') -and ($wfCode -match 'CHANNEL: \$\{\{ inputs\.channel \}\}') -and ($wfCode -match 'Version = \$env:APP_VERSION; Channel = \$env:CHANNEL'))
+  $manifestVersion = (ConvertFrom-Json $manifestText).version
+  $cargoVersions = @($nativeToml, $mcpToml, $trayToml, $visibleToml | ForEach-Object { [regex]::Match($_, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value })
+  Check 'the v0.2.0 product sources share one version and the installer validates it' (($manifestVersion -ceq '0.2.0') -and ($cargoVersions.Count -eq 4) -and (@($cargoVersions | Where-Object { $_ -cne '0.2.0' }).Count -eq 0) -and ($build -match "if \(\`$Channel -eq 'product'\)") -and ($build -match 'Cargo\.toml version does not match product version') -and ($build -match 'extension manifest version does not match product version'))
   $up = @([regex]::Matches($wfCode, '(?s)- name: (Upload[^\n]*)\n\s+if: \$\{\{ inputs\.channel == ''(\w+)'' \}\}\n\s+uses: actions/upload-artifact@[^\n]*\n\s+with:\n\s+name: ([^\n]+)\n\s+path: ([^\n]+)'))
   $testUp = @($up | Where-Object { $_.Groups[2].Value -eq 'test' })
   $prodUp = @($up | Where-Object { $_.Groups[2].Value -eq 'product' })
   Check 'the test build is uploaded only for the test channel, named INSTALLER-TEST-NOT-FOR-DISTRIBUTION, from dist/test/' (($testUp.Count -eq 1) -and ($testUp[0].Groups[3].Value -ceq 'INSTALLER-TEST-NOT-FOR-DISTRIBUTION') -and ($testUp[0].Groups[4].Value -ceq 'dist/test/'))
   Check 'the release candidate is uploaded only for the product channel, under another name, from dist/product/' (($prodUp.Count -eq 1) -and ($prodUp[0].Groups[3].Value -ceq 'memocampus-windows-release-candidate') -and ($prodUp[0].Groups[4].Value -ceq 'dist/product/'))
   Check 'the extension ZIP is its own artifact; the setup program is not in it' (($wfCode -match 'name: chrome-extension-store-package\n\s+path: dist/extension/') )
-  Check 'the extension package step uses the isolated-copy packager and only an optional exact version' (($wfCode -match 'scripts/package-extension\.mjs') -and ($wfCode -notmatch 'set-host-profile\.mjs product'))
+  Check 'product extension packaging requires the release version; an optional override must agree' (($wfCode -match "if \(\`$env:CHANNEL -eq 'product'\)") -and ($wfCode -match "--expect-version', \`$env:RELEASE_VERSION") -and ($wfCode -match 'EXTENSION_VERSION -and \$env:EXTENSION_VERSION -cne \$env:RELEASE_VERSION') -and ($wfCode -notmatch 'set-host-profile\.mjs product'))
   Check 'the summary states unsigned, tray window tests not run, real installer E2E not run' (($wfCode -match 'UNSIGNED') -and ($wfCode -match 'NOT_RUN here') -and ($wfCode -match 'install / update / uninstall: NOT_RUN'))
   Check 'the workflow runs the static, negative, compile, Native Messaging and lifecycle checks' (($wfCode -match 'verify-static\.ps1\n') -and ($wfCode -match 'verify-static\.ps1 -Negative') -and ($wfCode -match 'verify-static\.ps1 -Compile') -and ($wfCode -match 'run-selftest\.ps1') -and ($wfCode -match 'run-lifecycle-test\.ps1 .*-SkipTrays') -and ($wfCode -match 'verify-dist\.ps1 -Negative') -and ($wfCode -match 'npm test'))
 
@@ -100,7 +111,7 @@ function Invoke-DistChecks([string]$root, [bool]$quiet) {
   Check 'build.ps1: the product channel needs a real id from the release gate, never the synthetic one' (($build -match 'if \(-not \$ExtensionId\) \{ Fail ''the release gate is closed') -and ($build -match 'if \(\$ExtensionId -eq \$TestExtensionId\) \{ Fail ''that is the synthetic') -and ($build -match '-cnotmatch \$idPattern') -and ($build -match '#?\$TestExtensionId = ''abcdefghijklmnopabcdefghijklmnop'''))
   Check 'build.ps1: the test channel always uses the synthetic id' ($build -match "\`$ExtensionId = \`$TestExtensionId")
   Check 'build.ps1: the compiler must be exactly the required Inno Setup version, read from the compile output' (($build -match "RequiredInno = '7\.1\.1'") -and ($build -match 'Compiler engine version: Inno Setup') -and ($build -match '\$innoVersion -ne \$RequiredInno'))
-  Check 'build.ps1: the stage must hold exactly the three executables' ($build -match "memocampus-mcp\.exe', 'memocampus-native-host\.exe', 'memocampus-tray\.exe'")
+  Check 'build.ps1: the selected stage must hold exactly the three executables' (($build -match "memocampus-mcp\.exe', 'memocampus-native-host\.exe', 'memocampus-tray\.exe'") -and ($build -match '\[string\]\$StageDir') -and ($build -match 'GetFullPath\(\$StageDir\)'))
   Check 'build.ps1: test = /DInstallerTestMode and no store link; product = /DStoreListing and no test mode' (($build -match "if \(\`$Channel -eq 'test'\) \{ \`$defs \+= '/DInstallerTestMode' \} else \{ \`$defs \+= '/DStoreListing' \}") -and (@([regex]::Matches($build, 'DInstallerTestMode')).Count -eq 1) -and (@([regex]::Matches($build, 'DStoreListing')).Count -eq 1))
   Check 'build.ps1: the two channels have different output folders and names' (($build -match "Join-Path \`$OutDir \`$Channel") -and ($build -match "'Memocampus-Setup-x64\.exe' \} else \{ 'Memocampus-Setup-x64-INSTALLER-TEST\.exe'") -and ($build -match 'NOT-FOR-DISTRIBUTION\.txt'))
   Check 'build.ps1: the program''s version resource is checked against the version' ($build -match 'FileVersion\.StartsWith\(\$Version\)')
