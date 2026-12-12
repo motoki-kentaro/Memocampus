@@ -118,8 +118,7 @@ test("encryption is the default: the spell is shown once, entered again in full,
   assert.equal($("#vault-onboarding").hidden, true);
   assert.deepEqual(spellLeftovers($), [], "the spell is gone from the page");
   assert.match($("#vault-message").textContent, /暗号化Vaultを作成し、使用を開始しました/);
-  assert.match($("#vault-message").textContent, /MCPへの公開は未承認/);
-  assert.equal($("#vault-publication").dataset.state, "pending");
+  assert.match($("#vault-mcp-approval-note").textContent, /MCPサーバー設定/);
   // The spell went to the host only in the creation answer and the commit; never to the service
   // worker (which owns the durable queue), and the page has no storage of its own.
   const carrying = host.requests.filter((message) => JSON.stringify(message).includes(TEST_SPELL));
@@ -263,7 +262,7 @@ test("an encrypted vault without a key here is recovered with its spell, and onl
   assert.equal($("#vault-recovery").hidden, true);
   assert.equal($("#vault-recovery-input").value, "", "the spell is not kept in the page");
   assert.match($("#vault-message").textContent, /ふっかつのじゅもんで復旧し、このWindowsユーザーで開けるようにしました/);
-  assert.equal($("#vault-publication").dataset.state, "pending");
+  assert.match($("#vault-mcp-approval-note").textContent, /MCPサーバー設定/);
   assert.ok(!JSON.stringify(host.workerMessages ?? []).includes(TEST_SPELL.slice(0, 12)));
 });
 

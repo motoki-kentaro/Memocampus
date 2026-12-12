@@ -3577,7 +3577,7 @@
     "description": "Side Panel, Vault settings (vault-client.js). The backup's format is not known."
   },
   "vaultRestoreNote": {
-    "message": "復元は常に新しいVaultとして作成します。既存のファイルやVaultは上書きしません。現在のVaultは、復元したVaultを「使い始める」まで変わりません。復元したVaultのMCPへの公開は、未承認から始まります。",
+    "message": "復元は常に新しいVaultとして作成します。既存のファイルやVaultは上書きしません。現在のVaultは、復元したVaultを「使い始める」まで変わりません。MCP Instanceの対象Vaultと公開承認は、タスクトレイのMemocampusから「MCPサーバー設定…」を開いて管理します。",
     "description": "Side Panel, Vault settings (vault-client.js). SAFETY: restoring (creating the restored file) and starting to use it are two separate steps; “Start using” quotes the start of the button label."
   },
   "vaultRestoreSourcePath": {
@@ -3638,7 +3638,7 @@
     }
   },
   "vaultRestoredStartNote": {
-    "message": "「使い始める」を押すと、このVaultをActive Vaultにします。MCPへの公開は未承認のままです。",
+    "message": "「使い始める」を押すと、このVaultをActive Vaultにします。MCP Instanceの対象Vaultと公開承認は、タスクトレイのMemocampusから「MCPサーバー設定…」を開いて管理します。",
     "description": "Side Panel, Vault settings (vault-client.js). SAFETY: nothing becomes active before the person chooses Start using."
   },
   "vaultPolicyCopyValid": {
@@ -3689,7 +3689,7 @@
     "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: the restored Vault is not active yet."
   },
   "vaultRestoreActivated": {
-    "message": "復元したVaultを使い始めました:\n$path$\nMCPへの公開は未承認です。必要なら下で承認してください。",
+    "message": "復元したVaultを使い始めました:\n$path$",
     "description": "Side Panel, Vault settings (vault-panel.js). [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -3821,7 +3821,7 @@
     }
   },
   "vaultConvertedActivateNote": {
-    "message": "「使い始める」を押すと、その時点までに変換元へ記録された内容も取り込んでから、このVaultをActive Vaultにします。MCPへの公開は未承認から始まります。",
+    "message": "「使い始める」を押すと、その時点までに変換元へ記録された内容も取り込んでから、このVaultをActive Vaultにします。MCP Instanceの対象Vaultと公開承認は、タスクトレイのMemocampusから「MCPサーバー設定…」を開いて管理します。",
     "description": "Side Panel, Vault settings (vault-client.js). SAFETY: switching happens only on Start using."
   },
   "vaultConvertedKeepNote": {
@@ -3899,7 +3899,7 @@
     "description": "Side Panel, Vault settings (vault-panel.js). SECRET: the Recovery Spell (ふっかつのじゅもん in Japanese) is a fixed product name; never translate it as recovery phrase or key. The spell itself is never part of any message."
   },
   "vaultConvertActivated": {
-    "message": "変換したVaultを使い始めました:\n$path$\n変換元のVaultは削除していません。MCPへの公開は未承認です。必要なら下で承認してください。",
+    "message": "変換したVaultを使い始めました:\n$path$\n変換元のVaultは削除していません。",
     "description": "Side Panel, Vault settings (vault-panel.js). [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -3924,58 +3924,9 @@
     "message": "暗号化を解除すると、閲覧履歴や画像が暗号化されずにディスクへ保存されます。確認のチェックを入れてから実行してください。",
     "description": "Side Panel, Vault settings (vault-panel.js). SAFETY (most important): nothing is sent until the acknowledgement is checked."
   },
-  "vaultPublicationConfirmed": {
-    "message": "MCPへの公開: 承認済み",
-    "description": "Side Panel, Vault settings (vault-client.js). State of the Vault shown: MCP clients may read what passes the privacy settings."
-  },
-  "vaultPublicationConfirmedRevision": {
-    "message": "MCPへの公開: 承認済み（プライバシー設定 改訂$revision$の時点で承認）",
-    "description": "Side Panel, Vault settings (vault-client.js). [revision] is a number.",
-    "placeholders": {
-      "revision": {
-        "content": "$1"
-      }
-    }
-  },
-  "vaultPublicationPending": {
-    "message": "MCPへの公開: 未承認",
-    "description": "Side Panel, Vault settings (vault-client.js). State of the Vault shown: MCP clients get nothing."
-  },
-  "vaultPublicationNoteConfirmed": {
-    "message": "MCPクライアントは、プライバシー設定を通過した記録と、MCP公開にした画像だけを読めます。設定の変更は次の読み取りから反映されます。",
-    "description": "Side Panel, Vault settings (vault-client.js). PRIVACY/MCP."
-  },
-  "vaultPublicationNotePending": {
-    "message": "MCPクライアントには、このVaultの内容を一切返しません。新規作成・切り替え・置き換えたVaultは、承認するまでこの状態です。",
-    "description": "Side Panel, Vault settings (vault-client.js). PRIVACY/MCP."
-  },
-  "vaultPublicationNoteUnusable": {
-    "message": "Vaultを開けないため、承認できません。",
-    "description": "Side Panel, Vault settings (vault-client.js). PRIVACY/MCP."
-  },
-  "vaultPublicationReview": {
-    "message": "このVaultを、MCPクライアント（Claudeなど）から読めるようにします。\n読めるのは、現在のプライバシー設定（保存しないグループ・MCPサーバに見せないグループ・基本保護）を通過した記録と、MCP公開にした画像だけです。\n承認の前に、下の「プライバシー設定」で内容を確認してください。承認は、このVaultファイルにだけ適用されます。",
-    "description": "Side Panel, Vault settings (vault-client.js). PRIVACY/MCP: what approving means. Group names as in the privacy dialog."
-  },
-  "vaultPublicationSourceUnknown": {
-    "message": "対象のVaultを確認できないため、MCPへの公開の設定は変更していません。表示を更新します。",
-    "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted."
-  },
-  "vaultPublicationApproved": {
-    "message": "このVaultをMCPに公開しました。プライバシー設定を通過した記録だけが読まれます。",
-    "description": "Side Panel, Vault settings (vault-panel.js). PRIVACY/MCP."
-  },
-  "vaultPublicationRevoked": {
-    "message": "このVaultのMCPへの公開を停止しました。MCPクライアントには内容を返しません。",
-    "description": "Side Panel, Vault settings (vault-panel.js). PRIVACY/MCP."
-  },
-  "vaultPublicationPolicyUnreadable": {
-    "message": "プライバシー設定を読み取れない（未初期化・破損・使用中など）ため、MCPへの公開を承認していません。下の「プライバシー設定」を確認してください。",
-    "description": "Side Panel, Vault settings (vault-panel.js). PRIVACY/MCP: fails closed. SAFETY: says what was NOT changed; must not read as if anything was changed or deleted."
-  },
-  "vaultPublicationCancelled": {
-    "message": "キャンセルしました。MCPへの公開は承認していません。",
-    "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted."
+  "vaultMcpApprovalTrayNote": {
+    "message": "MCPクライアントへの公開設定は、タスクトレイのMemocampusから「MCPサーバー設定…」を開いて行ってください。",
+    "description": "Side Panel, Vault settings (vault-panel.js). Directs the user to manage per-instance MCP publication in Tray."
   },
   "vaultStatusFailed": {
     "message": "Vaultの状態を取得できませんでした。",
@@ -4000,7 +3951,7 @@
     }
   },
   "vaultEncryptedCreated": {
-    "message": "暗号化Vaultを作成し、使用を開始しました:\n$path$\nMCPへの公開は未承認です。必要なら下で承認してください。",
+    "message": "暗号化Vaultを作成し、使用を開始しました:\n$path$",
     "description": "Side Panel, Vault settings (vault-panel.js). [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -4013,7 +3964,7 @@
     "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted."
   },
   "vaultRecovered": {
-    "message": "ふっかつのじゅもんで復旧し、このWindowsユーザーで開けるようにしました:\n$path$\nMCPへの公開は未承認です。",
+    "message": "ふっかつのじゅもんで復旧し、このWindowsユーザーで開けるようにしました:\n$path$",
     "description": "Side Panel, Vault settings (vault-panel.js). SECRET: the Recovery Spell (ふっかつのじゅもん in Japanese) is a fixed product name; never translate it as recovery phrase or key. The spell itself is never part of any message. [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -4053,15 +4004,6 @@
   },
   "vaultSwitchedConvert": {
     "message": "表示していたVault（$path$）は、もうActiveではありません。変換は開始していません。\n表示を最新の状態に更新しました。確認してから、もう一度実行してください。",
-    "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted. [path] is a file path shown as is.",
-    "placeholders": {
-      "path": {
-        "content": "$1"
-      }
-    }
-  },
-  "vaultSwitchedPublication": {
-    "message": "表示していたVault（$path$）は、もうActiveではありません。MCPへの公開の設定は変更していません。\n表示を最新の状態に更新しました。確認してから、もう一度実行してください。",
     "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted. [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -4159,18 +4101,6 @@
   "vaultCancelled": {
     "message": "キャンセルしました。",
     "description": "Side Panel, Vault settings (vault-panel.js). The location warning was cancelled; nothing was sent."
-  },
-  "vaultPublicationConfirmButton": {
-    "message": "MCPへの公開を確認して承認…",
-    "description": "Side Panel, Vault settings (sidepanel.html). Button: opens the explanation before approving."
-  },
-  "vaultPublicationRevokeButton": {
-    "message": "MCPへの公開を停止",
-    "description": "Side Panel, Vault settings (sidepanel.html). Button: MCP clients get nothing from this Vault afterwards."
-  },
-  "vaultPublicationApproveButton": {
-    "message": "確認した上で承認し、MCPに公開する",
-    "description": "Side Panel, Vault settings (sidepanel.html). Button: approves MCP access to this Vault file only."
   },
   "vaultCancelButton": {
     "message": "やめる",
@@ -4309,7 +4239,7 @@
     "description": "Side Panel, Vault settings (sidepanel.html). Expandable section; the copy is only shown."
   },
   "vaultRestoreActivateButton": {
-    "message": "このVaultを使い始める（MCPへの公開は未承認）",
+    "message": "このVaultを使い始める",
     "description": "Side Panel, Vault settings (sidepanel.html). Button: makes the restored Vault the Active Vault; quoted as Start using."
   },
   "vaultRestoreDiscardButton": {
@@ -4317,7 +4247,7 @@
     "description": "Side Panel, Vault settings (sidepanel.html). DESTRUCTIVE: deletes the restored file only; the Active Vault is not changed."
   },
   "vaultConvertActivateButton": {
-    "message": "変換したVaultを使い始める（MCPへの公開は未承認）",
+    "message": "変換したVaultを使い始める",
     "description": "Side Panel, Vault settings (sidepanel.html). Button: makes the converted Vault the Active Vault; quoted as Start using."
   },
   "vaultConvertKeepButton": {
@@ -6291,7 +6221,7 @@
     "description": "Message for the error code \"recording_state_unavailable\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
   },
   "errorMcpTargetPending": {
-    "message": "この開発版では、MCP連携を一時的に利用できません。ChromeプロファイルごとのVaultに合わせたMCP連携は、次の段階で提供します。MCPへの公開は承認されていません。",
+    "message": "MCP Instanceの対象Vaultと公開承認は、タスクトレイのMemocampusから「MCPサーバー設定…」を開いて管理してください。",
     "description": "Message for the error code \"mcp_target_pending\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
   },
   "errorHeldFull": {

@@ -128,6 +128,30 @@ test("no vault, busy vault, unknown codes and bad acks are temporary, never quar
   assert.deepEqual(deadLetters(storage), []);
 });
 
+test("key and mode refusals keep captured events queued: never dead-lettered or dropped", async () => {
+  const { classifyResponse } = await import("../../extension/event-queue.js");
+  const captured = { type: "visit", id: "e1", url: "https://a.test/", incognito: false };
+  const codes = ["key_unavailable", "vault_locked", "vault_decrypt_failed", "vault_mode_mismatch", "vault_encryption_unsupported", "config_invalid"];
+
+  // Preserve the original regression assertion: these Host refusals are temporary outcomes.
+  for (const code of codes) {
+    assert.deepEqual(classifyResponse(captured, { ok: false, eventId: "e1", error: code }), { kind: "temporary", code }, code);
+  }
+
+  // Also exercise the queue contract: a captured visit remains pending, with no dead letter or drop,
+  // until the Host can accept it.
+  for (const code of codes) {
+    const host = { send: async (event) => ({ ok: false, eventId: event.id, error: code }) };
+    const { storage, queue } = setup({ host });
+    const event = visit();
+    await queue.enqueue(event);
+    assert.equal(await queue.flush(), code, code);
+    assert.deepEqual(pending(storage), [event], `${code}: captured event remains queued`);
+    assert.deepEqual(deadLetters(storage), [], `${code}: refusal is not quarantined`);
+    assert.equal((await queue.status()).dropped, 0, `${code}: refusal is not counted as dropped`);
+  }
+});
+
 test("a timed-out send is temporary", async () => {
   const { storage, queue } = setup({ host: { send: () => new Promise(() => {}) }, timeoutMs: 20 });
   await queue.enqueue(visit());

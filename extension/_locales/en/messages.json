@@ -3577,7 +3577,7 @@
     "description": "Side Panel, Vault settings (vault-client.js). The backup's format is not known."
   },
   "vaultRestoreNote": {
-    "message": "A restore always creates a new Vault. Existing files and Vaults are not overwritten. The current Vault does not change until you choose “Start using” for the restored Vault. MCP access to the restored Vault starts as not approved.",
+    "message": "A restore always creates a new Vault. Existing files and Vaults are not overwritten. The current Vault does not change until you choose “Start using” for the restored Vault. Manage MCP instance targets and publication approval in Memocampus Tray under “MCP server settings…”.",
     "description": "Side Panel, Vault settings (vault-client.js). SAFETY: restoring (creating the restored file) and starting to use it are two separate steps; “Start using” quotes the start of the button label."
   },
   "vaultRestoreSourcePath": {
@@ -3638,7 +3638,7 @@
     }
   },
   "vaultRestoredStartNote": {
-    "message": "Choosing “Start using” makes this Vault the Active Vault. MCP access stays not approved.",
+    "message": "Choosing “Start using” makes this Vault the Active Vault. Manage MCP instance targets and publication approval in Memocampus Tray under “MCP server settings…”.",
     "description": "Side Panel, Vault settings (vault-client.js). SAFETY: nothing becomes active before the person chooses Start using."
   },
   "vaultPolicyCopyValid": {
@@ -3689,7 +3689,7 @@
     "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: the restored Vault is not active yet."
   },
   "vaultRestoreActivated": {
-    "message": "Started using the restored Vault:\n$path$\nMCP access is not approved. Approve it below if needed.",
+    "message": "Started using the restored Vault:\n$path$",
     "description": "Side Panel, Vault settings (vault-panel.js). [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -3821,7 +3821,7 @@
     }
   },
   "vaultConvertedActivateNote": {
-    "message": "Choosing “Start using” first brings in what was recorded in the source up to that moment, then makes this Vault the Active Vault. MCP access starts as not approved.",
+    "message": "Choosing “Start using” first brings in what was recorded in the source up to that moment, then makes this Vault the Active Vault. Manage MCP instance targets and publication approval in Memocampus Tray under “MCP server settings…”.",
     "description": "Side Panel, Vault settings (vault-client.js). SAFETY: switching happens only on Start using."
   },
   "vaultConvertedKeepNote": {
@@ -3899,7 +3899,7 @@
     "description": "Side Panel, Vault settings (vault-panel.js). SECRET: the Recovery Spell (ふっかつのじゅもん in Japanese) is a fixed product name; never translate it as recovery phrase or key. The spell itself is never part of any message."
   },
   "vaultConvertActivated": {
-    "message": "Started using the converted Vault:\n$path$\nThe source Vault was not deleted. MCP access is not approved. Approve it below if needed.",
+    "message": "Started using the converted Vault:\n$path$\nThe source Vault was not deleted.",
     "description": "Side Panel, Vault settings (vault-panel.js). [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -3924,58 +3924,9 @@
     "message": "Removing encryption stores browsing history and images on disk without encryption. Select the confirmation check box, then try again.",
     "description": "Side Panel, Vault settings (vault-panel.js). SAFETY (most important): nothing is sent until the acknowledgement is checked."
   },
-  "vaultPublicationConfirmed": {
-    "message": "MCP access: approved",
-    "description": "Side Panel, Vault settings (vault-client.js). State of the Vault shown: MCP clients may read what passes the privacy settings."
-  },
-  "vaultPublicationConfirmedRevision": {
-    "message": "MCP access: approved (as of privacy settings revision $revision$)",
-    "description": "Side Panel, Vault settings (vault-client.js). [revision] is a number.",
-    "placeholders": {
-      "revision": {
-        "content": "$1"
-      }
-    }
-  },
-  "vaultPublicationPending": {
-    "message": "MCP access: not approved",
-    "description": "Side Panel, Vault settings (vault-client.js). State of the Vault shown: MCP clients get nothing."
-  },
-  "vaultPublicationNoteConfirmed": {
-    "message": "MCP clients can read only records that pass the privacy settings and images made visible to MCP. Changes to the settings take effect from the next read.",
-    "description": "Side Panel, Vault settings (vault-client.js). PRIVACY/MCP."
-  },
-  "vaultPublicationNotePending": {
-    "message": "Nothing from this Vault is returned to MCP clients. A Vault that was newly created, switched to or replaced stays in this state until approved.",
-    "description": "Side Panel, Vault settings (vault-client.js). PRIVACY/MCP."
-  },
-  "vaultPublicationNoteUnusable": {
-    "message": "The Vault cannot be opened, so it cannot be approved.",
-    "description": "Side Panel, Vault settings (vault-client.js). PRIVACY/MCP."
-  },
-  "vaultPublicationReview": {
-    "message": "This makes this Vault readable by MCP clients (such as Claude).\nThey can read only records that pass the current privacy settings (the Never Save group, the Hide from MCP group and the basic protections) and images made visible to MCP.\nBefore approving, review them in “Privacy settings” below. The approval applies only to this Vault file.",
-    "description": "Side Panel, Vault settings (vault-client.js). PRIVACY/MCP: what approving means. Group names as in the privacy dialog."
-  },
-  "vaultPublicationSourceUnknown": {
-    "message": "The target Vault cannot be confirmed, so the MCP access setting was not changed. Refreshing the display.",
-    "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted."
-  },
-  "vaultPublicationApproved": {
-    "message": "This Vault is now visible to MCP. Only records that pass the privacy settings are read.",
-    "description": "Side Panel, Vault settings (vault-panel.js). PRIVACY/MCP."
-  },
-  "vaultPublicationRevoked": {
-    "message": "Stopped MCP access to this Vault. Nothing is returned to MCP clients.",
-    "description": "Side Panel, Vault settings (vault-panel.js). PRIVACY/MCP."
-  },
-  "vaultPublicationPolicyUnreadable": {
-    "message": "MCP access was not approved because the privacy settings cannot be read (not initialized, damaged, in use, or similar). Check “Privacy settings” below.",
-    "description": "Side Panel, Vault settings (vault-panel.js). PRIVACY/MCP: fails closed. SAFETY: says what was NOT changed; must not read as if anything was changed or deleted."
-  },
-  "vaultPublicationCancelled": {
-    "message": "Cancelled. MCP access was not approved.",
-    "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted."
+  "vaultMcpApprovalTrayNote": {
+    "message": "Manage MCP client publication in Memocampus Tray under “MCP server settings…”.",
+    "description": "Side Panel, Vault settings (vault-panel.js). Directs the user to manage per-instance MCP publication in Tray."
   },
   "vaultStatusFailed": {
     "message": "The Vault's state could not be retrieved.",
@@ -4000,7 +3951,7 @@
     }
   },
   "vaultEncryptedCreated": {
-    "message": "Created an encrypted Vault and started using it:\n$path$\nMCP access is not approved. Approve it below if needed.",
+    "message": "Created an encrypted Vault and started using it:\n$path$",
     "description": "Side Panel, Vault settings (vault-panel.js). [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -4013,7 +3964,7 @@
     "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted."
   },
   "vaultRecovered": {
-    "message": "Recovered with the Recovery Spell; this Windows user can now open the Vault:\n$path$\nMCP access is not approved.",
+    "message": "Recovered with the Recovery Spell; this Windows user can now open the Vault:\n$path$",
     "description": "Side Panel, Vault settings (vault-panel.js). SECRET: the Recovery Spell (ふっかつのじゅもん in Japanese) is a fixed product name; never translate it as recovery phrase or key. The spell itself is never part of any message. [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -4053,15 +4004,6 @@
   },
   "vaultSwitchedConvert": {
     "message": "The Vault that was shown ($path$) is no longer active. The conversion was not started.\nThe display was updated to the latest state. Check it, then try again.",
-    "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted. [path] is a file path shown as is.",
-    "placeholders": {
-      "path": {
-        "content": "$1"
-      }
-    }
-  },
-  "vaultSwitchedPublication": {
-    "message": "The Vault that was shown ($path$) is no longer active. The MCP access setting was not changed.\nThe display was updated to the latest state. Check it, then try again.",
     "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted. [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -4159,18 +4101,6 @@
   "vaultCancelled": {
     "message": "Cancelled.",
     "description": "Side Panel, Vault settings (vault-panel.js). The location warning was cancelled; nothing was sent."
-  },
-  "vaultPublicationConfirmButton": {
-    "message": "Review and approve MCP access…",
-    "description": "Side Panel, Vault settings (sidepanel.html). Button: opens the explanation before approving."
-  },
-  "vaultPublicationRevokeButton": {
-    "message": "Stop MCP access",
-    "description": "Side Panel, Vault settings (sidepanel.html). Button: MCP clients get nothing from this Vault afterwards."
-  },
-  "vaultPublicationApproveButton": {
-    "message": "I have reviewed it: approve MCP access",
-    "description": "Side Panel, Vault settings (sidepanel.html). Button: approves MCP access to this Vault file only."
   },
   "vaultCancelButton": {
     "message": "Cancel",
@@ -4309,7 +4239,7 @@
     "description": "Side Panel, Vault settings (sidepanel.html). Expandable section; the copy is only shown."
   },
   "vaultRestoreActivateButton": {
-    "message": "Start using this Vault (MCP access not approved)",
+    "message": "Start using this Vault",
     "description": "Side Panel, Vault settings (sidepanel.html). Button: makes the restored Vault the Active Vault; quoted as Start using."
   },
   "vaultRestoreDiscardButton": {
@@ -4317,7 +4247,7 @@
     "description": "Side Panel, Vault settings (sidepanel.html). DESTRUCTIVE: deletes the restored file only; the Active Vault is not changed."
   },
   "vaultConvertActivateButton": {
-    "message": "Start using the converted Vault (MCP access not approved)",
+    "message": "Start using the converted Vault",
     "description": "Side Panel, Vault settings (sidepanel.html). Button: makes the converted Vault the Active Vault; quoted as Start using."
   },
   "vaultConvertKeepButton": {
@@ -6291,7 +6221,7 @@
     "description": "Message for the error code \"recording_state_unavailable\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
   },
   "errorMcpTargetPending": {
-    "message": "MCP integration is temporarily unavailable in this development build. MCP integration for per-profile Vaults comes in the next step. MCP access is not approved.",
+    "message": "Manage the MCP instance target and publication approval in Memocampus Tray under “MCP server settings…”.",
     "description": "Message for the error code \"mcp_target_pending\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
   },
   "errorHeldFull": {

@@ -236,8 +236,8 @@ test("restoring: the backup is checked first, secrets are asked only as needed, 
   assert.equal(host.active, TARGET);
   assert.equal($("#vault-restored").hidden, true);
   assert.equal($("#vault-restored-policy-json").textContent, "");
-  assert.match($("#vault-message").textContent, /使い始めました[\s\S]*MCPへの公開は未承認/);
-  assert.match($("#vault-publication-state").textContent, /未承認/);
+  assert.match($("#vault-message").textContent, /使い始めました/);
+  assert.match($("#vault-mcp-approval-note").textContent, /MCPサーバー設定/);
   assert.equal($("#vault-restore-pick").disabled, false);
   // Only the restore requests carried the password and the spell.
   const carriers = host.requests.filter((message) => {

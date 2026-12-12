@@ -222,8 +222,8 @@ Automatic recording (visiting pages and "Record all tabs") is checked against th
 - The password is stored nowhere, so if you forget it, the backup cannot be restored.
 - A password-protected backup of an unencrypted Vault (format C) cannot be created while the Vault file is in SQLite's WAL mode. Memocampus itself never puts a Vault in WAL mode (it can happen, for example, if another tool changed the Vault file).
 - If you lose the spell while the Vault still opens, you can use "Reissue the Recovery Spell". Reissuing creates a **new** Vault with a new spell, whose backups you can then create. It does not replace the old spell: restoring the format B and D backups made before still needs the old spell.
-- "Restore from backup…" always restores into a **new** Vault. Existing files and the Vault in use are never overwritten. The Vault in use does not change until you press "Start using this Vault (MCP access not approved)".
-- MCP access to a restored, converted or newly created Vault starts as not approved.
+- "Restore from backup…" always restores into a **new** Vault. Existing files and the Vault in use are never overwritten. The Vault in use does not change until you press "Start using this Vault".
+- Making a Vault active does not change MCP instance publication settings. To use MCP, configure the instance's Vault target and approve publication in Tray.
 
 > [!WARNING]
 > A backup keeps all the data as it was when the backup was made. Data you delete from the Vault later remains in earlier backups. Be careful where you keep backup files and what you do with backups you no longer need. A normal backup of an unencrypted Vault (format A) is not encrypted.

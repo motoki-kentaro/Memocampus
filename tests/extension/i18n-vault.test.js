@@ -11,7 +11,7 @@ import vm from "node:vm";
 import { OTHER_SPELL, TEST_SPELL, extensionDir, loadSidePanel, pages, settle, tokenOf } from "./fake-dom.js";
 import { createI18n, withLocale } from "./i18n-mock.js";
 import {
-  describeConversionPending, describePolicyCopy, describePublication, describeReasons, describeRestorePending, describeStatus, describeVerdict, formatCounts, texts,
+  describeConversionPending, describePolicyCopy, describeReasons, describeRestorePending, describeStatus, describeVerdict, formatCounts, texts,
 } from "../../extension/vault-client.js";
 
 const JAPANESE = /[ぁ-んァ-ヶ一-龠（）「」、。・：]/u;
@@ -22,7 +22,7 @@ const catalog = (locale) => JSON.parse(readFileSync(path.join(extensionDir, "_lo
 
 /** Every element of the Vault section whose text a person can read (the fake DOM holds them by id). */
 const SHOWN = [
-  "vault-state", "vault-path", "vault-counts", "vault-verdict", "vault-publication-state", "vault-publication-note", "vault-publication-review-title",
+  "vault-state", "vault-path", "vault-counts", "vault-verdict", "vault-mcp-approval-note",
   "vault-creation-pending-text", "vault-encryption-note", "vault-backup-note", "vault-backup-password-note", "vault-backup-spell-note", "vault-default-path",
   "vault-convert-title", "vault-convert-note", "vault-convert-source", "vault-convert-pick", "vault-reissue-title", "vault-reissue-note", "vault-reissue-pick",
   "vault-onboarding-title", "vault-spell-lead", "vault-spell-caution", "vault-onboarding-path", "vault-spell-note", "vault-spell-check-title",
@@ -160,7 +160,7 @@ test("Vault creation: the same requests in both languages; the spell is never pa
   assert.match(ja.mismatch, /一致しません[\s\S]*Vaultの作成はまだ完了していません/);
   assert.equal(en.mismatch, "The spell entered does not match the Recovery Spell shown.\nCheck what you wrote down and enter it again (Vault creation is not yet complete).");
   assert.equal(en.tooShort, "The Recovery Spell has 43 characters (40 were entered).\nCheck what you wrote down and enter it again (Vault creation is not yet complete).");
-  assert.equal(en.done, "Created an encrypted Vault and started using it:\nC:\\Vaults\\memocampus.sqlite3\nMCP access is not approved. Approve it below if needed.");
+  assert.equal(en.done, "Created an encrypted Vault and started using it:\nC:\\Vaults\\memocampus.sqlite3");
   assert.ok(en.seen.includes("Discarded the partially created encrypted Vault. The Active Vault was not changed."));
   assert.ok(en.seen.includes("Recovery Spell"), "the title is the product name");
   assert.ok(en.seen.some((text) => /Recovery Spell/.test(text) && !/recovery phrase/i.test(text)));
@@ -183,11 +183,11 @@ test("Restore: the restored Vault is a separate step from using it, in both lang
   assert.match(en.restored.title, /^Restored \(not in use yet\): C:\\Restored\\memocampus-restored\.sqlite3\nEncrypted Vault/);
   assert.match(en.restored.title, /Visits: 1,234 · Snapshots: 0 · Images: 0/, "numbers in English format");
   assert.match(ja.restored.title, /閲覧 1,234件・スナップショット 0件・画像 0件/);
-  assert.match(en.restored.title, /Choosing “Start using” makes this Vault the Active Vault\. MCP access stays not approved\.$/);
+  assert.match(en.restored.title, /Choosing “Start using” makes this Vault the Active Vault\. Manage MCP instance targets and publication approval in Memocampus Tray/);
   assert.match(en.restored.policy, /revision 7\)\. It is not applied to the current privacy settings automatically\./);
   assert.equal(en.restored.message, "The restore is complete. Review the contents, then start using it or discard it.");
   assert.equal(en.discarded.message, "Discarded the restored Vault (or the interrupted restore). The Active Vault was not changed.");
-  assert.match(en.activated, /^Started using the restored Vault:\nC:\\Restored\\memocampus-restored\.sqlite3\nMCP access is not approved\./);
+  assert.equal(en.activated, "Started using the restored Vault:\nC:\\Restored\\memocampus-restored.sqlite3");
 });
 
 test("Removing encryption: the same acknowledgement is required in both languages and the same request is sent", async () => {
@@ -248,7 +248,7 @@ test("sidepanel.html: the Vault section's labels, buttons and accessible names i
   assert.equal(en("vaultEncryptChoice").textContent, "Encrypt (recommended)");
   assert.equal(en("vaultOpenPickButton").textContent, "Open existing Vault…");
   assert.equal(en("vaultRestorePickButton").textContent, "Restore from backup…");
-  assert.equal(en("vaultRestoreActivateButton").textContent, "Start using this Vault (MCP access not approved)");
+  assert.equal(en("vaultRestoreActivateButton").textContent, "Start using this Vault");
   assert.equal(en("vaultConvertKeepButton").textContent, "Save without switching and finish");
   assert.equal(en("vaultConvertDiscardButton").textContent, "Discard the converted Vault");
   assert.equal(en("vaultPathInputLabel").attrs.get("aria-label"), "Path of the Vault or of the backup folder");
@@ -296,9 +296,7 @@ test("states, verdicts, reasons and pending steps read in English; unknown or pr
     assert.equal(describeVerdict("needs_approval"), "This location may be risky");
     assert.equal(describeVerdict("constructor"), "constructor");
     assert.deepEqual(describeReasons(["sync_folder", "toString", "new_reason"]), ["It is inside a sync folder (OneDrive or similar)", "toString", "new_reason"]);
-    assert.equal(describePublication({ publication: "confirmed", publicationPolicyRevision: 12 }), "MCP access: approved (as of privacy settings revision 12)");
-    assert.equal(describePublication({ publication: "pending" }), "MCP access: not approved");
-    assert.equal(describePublication({ publication: "toString" }), "");
+    assert.match(catalog("en").vaultMcpApprovalTrayNote.message, /Memocampus Tray.*MCP server settings/);
     assert.equal(describePolicyCopy({ state: "valid", revision: "x" }), "This backup includes a copy of the privacy settings (revision ?). It is not applied to the current privacy settings automatically. Review it and, if needed, make the same settings in “Privacy settings”.");
     assert.equal(formatCounts({ visits: 12345, snapshots: 6, pages: 1, pageBlobs: 1 }), "Visits: 12,345 · Snapshots: 6 · Saved pages: 1 · Original MHTML files: 1");
     assert.equal(describeRestorePending({ phase: "restoring" }), "There is an interrupted restore.\nDiscard the partial file, then restore again.");
@@ -310,7 +308,7 @@ test("states, verdicts, reasons and pending steps read in English; unknown or pr
   // Japanese is unchanged.
   assert.equal(describeStatus({ state: "ready", overridden: true }), "開発用DB(MEMOCAMPUS_DB)を使用中（接続中）");
   assert.equal(formatCounts({ visits: 12345, snapshots: 6 }), "閲覧 12,345件・スナップショット 6件");
-  assert.equal(describePublication({ publication: "confirmed", publicationPolicyRevision: 12 }), "MCPへの公開: 承認済み（プライバシー設定 改訂12の時点で承認）");
+  assert.match(catalog("ja").vaultMcpApprovalTrayNote.message, /タスクトレイ.*MCPサーバー設定/);
   assert.equal(texts.SPELL_TITLE, "ふっかつのじゅもん（Recovery Spell）");
 });
 
@@ -580,7 +578,7 @@ test("re-issuing the spell: the same requests in both languages, the confirmatio
 test("Slice 3 keys: ja and en agree, Recovery Spell is the product name, and every security key says what it protects", () => {
   const ja = catalog("ja"), en = catalog("en");
   const vaultKeys = Object.keys(ja).filter((key) => key.startsWith("vault") && !["vaultItemsUnavailable"].includes(key));
-  assert.ok(vaultKeys.length >= 200, String(vaultKeys.length));
+  assert.ok(vaultKeys.length >= 192, String(vaultKeys.length));
   for (const key of vaultKeys) {
     assert.ok(en[key], key);
     assert.doesNotMatch(en[key].message, /recovery (phrase|key|code)|seed/i, key);
