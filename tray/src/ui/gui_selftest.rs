@@ -302,6 +302,34 @@ fn click_tab(page: usize) -> bool {
     got && post(tab, WM_LBUTTONDOWN, 0x1 /* MK_LBUTTON */, at) && post(tab, WM_LBUTTONUP, 0, at)
 }
 
+/// UAT-06-B2: the dialog's shown windows whose text has the mnemonic `letter` ("&b" or "&B").
+fn shown_with_mnemonic(letter: char) -> Vec<HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumChildWindows;
+    unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> windows_sys::core::BOOL {
+        // SAFETY: the vector `shown_with_mnemonic` passes, alive for the enumeration.
+        let found = unsafe { &mut *(found as *mut Vec<HWND>) };
+        found.push(hwnd);
+        1
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    // SAFETY: an enumeration of the dialog's own windows into a vector that outlives it.
+    unsafe {
+        EnumChildWindows(
+            dialog::current(),
+            Some(each),
+            &mut all as *mut Vec<HWND> as LPARAM,
+        )
+    };
+    let lower = format!("&{}", letter.to_ascii_lowercase());
+    let upper = format!("&{}", letter.to_ascii_uppercase());
+    all.into_iter()
+        .filter(|hwnd| {
+            let text = text_of(*hwnd);
+            visible(*hwnd) && (text.contains(&lower) || text.contains(&upper))
+        })
+        .collect()
+}
+
 /// A control's rectangle in the dialog's client coordinates.
 fn client_rect_of(control: HWND) -> RECT {
     let mut rect = RECT::default();
@@ -1769,6 +1797,50 @@ pub(super) fn run_admin_guards(
             )
             && click_tab(1)
             && wait_until(&|| page_of(tab) == 1 && visible(execute()), 5),
+    );
+    // UAT-06-B2 (drawing): a confirmation shown and left each ask for the tab control to be
+    // painted again (requests counted, never what the screen shows: the PO's test sees that); a
+    // resize (the tab control itself moves) asks for none. Back is "戻る(&B)" / "&Back", the one
+    // shown control with the mnemonic B (a posted Alt+B carries no keyboard state: the key itself
+    // is the PO's test); its command leaves the confirmation.
+    let repaints = dialog::page_repaints();
+    ok &= step(
+        "admin_guards_confirmation_asks_for_a_repaint_and_back_reads_back",
+        cmd(1)
+            && wait_until(
+                &|| {
+                    note().contains(&a.name)
+                        && enabled(execute())
+                        && dialog::page_repaints() > repaints
+                },
+                5,
+            )
+            && enabled(tab)
+            && text_of(execute()) == t(lang, Key::AdminConfirm)
+            && text_of(grant_button()) == t(lang, Key::AdminBack)
+            && t(lang, Key::AdminBack).contains("(&B)") == (lang == Lang::Ja)
+            && t(lang, Key::AdminBack).contains("&B")
+            && shown_with_mnemonic('b') == vec![grant_button()],
+    );
+    let shown = dialog::page_repaints();
+    let before_h = client_size().1;
+    let resized = resize(w, h - 1)
+        && wait_until(&|| client_size().1 == before_h - 1, 5)
+        && resize(w, h)
+        && wait_until(&|| client_size().1 == before_h && enabled(execute()), 5);
+    ok &= step(
+        "admin_guards_a_resize_asks_for_no_page_repaint",
+        resized && dialog::page_repaints() == shown && note().contains(&a.name),
+    );
+    ok &= step(
+        "admin_guards_back_leaves_the_confirmation_and_asks_for_a_repaint",
+        cmd(1)
+            && wait_until(
+                &|| note() == help && enabled(list) && dialog::page_repaints() > shown,
+                5,
+            )
+            && changes() == 0
+            && page_of(tab) == 1,
     );
 
     // R2-04: a new generation; its grant's EVENT_ADMIN follows a late one of generation 1.

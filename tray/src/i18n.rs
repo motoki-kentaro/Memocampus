@@ -368,7 +368,7 @@ catalog! {
         en: "Deletion of {id} is pending. The Tray settings change could not be saved.",
     }
     AdminConfirm { ja: "実行する(&E)", en: "&Execute" }
-    AdminBack { ja: "確認を戻る(&B)", en: "&Back" }
+    AdminBack { ja: "戻る(&B)", en: "&Back" }
     AdminConfirmResize { ja: "確認文と操作が見えるよう、ダイアログを広げてください。", en: "Enlarge the dialog so the full confirmation and action are visible." }
     AdminUnchecked { ja: "未確認", en: "Not checked" }
     AdminChecking { ja: "確認中…", en: "Checking…" }
@@ -755,6 +755,13 @@ mod tests {
                 assert!(ja.chars().any(is_japanese), "{key:?}: {ja}");
             }
         }
+    }
+
+    /// UAT-06-B2: the confirmation's Back reads "戻る" / "Back", Alt+B in both.
+    #[test]
+    fn the_confirmations_back_is_short_with_alt_b() {
+        assert_eq!(text(Lang::Ja, Key::AdminBack), "戻る(&B)");
+        assert_eq!(text(Lang::En, Key::AdminBack), "&Back");
     }
 
     #[test]
