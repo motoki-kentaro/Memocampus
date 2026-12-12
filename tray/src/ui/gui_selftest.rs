@@ -216,6 +216,92 @@ pub(super) fn focus() -> HWND {
     }
 }
 
+/// UAT-06-B2: the window a mouse click at the middle of `control` is for, found from the dialog
+/// down through its children as Windows finds it (`ChildWindowFromPointEx`, passing over hidden,
+/// disabled and transparent windows: a disabled window takes what is inside it, as with
+/// `WindowFromPoint`). Independent of other windows on the desktop; it shows the window hierarchy
+/// and its enabled states, never that a physical click is delivered (the PO's test does).
+fn hit_at_middle(control: HWND) -> HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        ChildWindowFromPointEx, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT,
+    };
+    let dialog = dialog::current();
+    let mut rect = RECT::default();
+    // SAFETY: a query about one of the dialog's controls into a struct of ours.
+    if control.is_null() || dialog.is_null() || unsafe { GetWindowRect(control, &mut rect) } == 0 {
+        return std::ptr::null_mut();
+    }
+    let screen = POINT {
+        x: (rect.left + rect.right) / 2,
+        y: (rect.top + rect.bottom) / 2,
+    };
+    let mut at = dialog;
+    // Never deeper than the dialog's windows go (a cycle is not expected; this bounds it).
+    for _ in 0..8 {
+        let mut point = screen;
+        // SAFETY: queries about the dialog's own windows; the point is ours.
+        let child = unsafe {
+            ScreenToClient(at, &mut point);
+            ChildWindowFromPointEx(
+                at,
+                point,
+                CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
+            )
+        };
+        if child.is_null() || child == at {
+            return at;
+        }
+        at = child;
+    }
+    at
+}
+
+/// UAT-06-B2: `control` can take a click: it and every window it is in up to the dialog are
+/// enabled, the hit test at its middle finds it, and it answers that point as its client area.
+fn reachable(control: HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetParent, HTCLIENT, WM_NCHITTEST};
+    let dialog = dialog::current();
+    let mut at = control;
+    let mut chain_enabled = !control.is_null() && !dialog.is_null();
+    while chain_enabled && at != dialog {
+        chain_enabled = enabled(at);
+        // SAFETY: a query about one of the dialog's windows.
+        at = unsafe { GetParent(at) };
+        chain_enabled &= !at.is_null();
+    }
+    chain_enabled &= enabled(dialog);
+    let mut rect = RECT::default();
+    // SAFETY: a query about the control into a struct of ours, then a hit-test question to it
+    // (answered by its thread).
+    let client = chain_enabled
+        && unsafe { GetWindowRect(control, &mut rect) } != 0
+        && unsafe {
+            let x = ((rect.left + rect.right) / 2) as i16 as u16 as isize;
+            let y = ((rect.top + rect.bottom) / 2) as i16 as u16 as isize;
+            SendMessageW(control, WM_NCHITTEST, 0, x | (y << 16))
+        } == HTCLIENT as isize;
+    client && hit_at_middle(control) == control
+}
+
+/// UAT-06-B2: a click on tab `page` of the dialog's tab control, as its own mouse handling gets
+/// it (a press and release at the tab's middle): the tab control asks the dialog first
+/// (`TCN_SELCHANGING`), then moves its selection. A message to the tab control: never evidence
+/// that a physical click is delivered.
+fn click_tab(page: usize) -> bool {
+    use windows_sys::Win32::UI::Controls::TCM_GETITEMRECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP};
+    let tab = dialog::control(ids::TAB);
+    let mut rect = RECT::default();
+    // SAFETY: a query to the dialog's tab control into a struct of this process (written before
+    // the call returns).
+    let got = !tab.is_null()
+        && unsafe { SendMessageW(tab, TCM_GETITEMRECT, page, &mut rect as *mut RECT as LPARAM) }
+            != 0;
+    let at = (((rect.left + rect.right) / 2) as u16 as isize)
+        | ((((rect.top + rect.bottom) / 2) as u16 as isize) << 16);
+    got && post(tab, WM_LBUTTONDOWN, 0x1 /* MK_LBUTTON */, at) && post(tab, WM_LBUTTONUP, 0, at)
+}
+
 /// A control's rectangle in the dialog's client coordinates.
 fn client_rect_of(control: HWND) -> RECT {
     let mut rect = RECT::default();
@@ -1213,6 +1299,15 @@ pub(super) fn run_admin(
             && retrieved(),
     );
     dialog::reserve_confirm_room(0);
+    // UAT-06-B2: the Token's regeneration, confirmed and fitting: the tab control (its parent)
+    // stays enabled and the button takes the mouse.
+    ok &= step(
+        "connect_regeneration_confirmation_button_takes_the_mouse",
+        resize(1300, 870)
+            && wait_until(&|| enabled(rotation_button), 5)
+            && enabled(tab)
+            && reachable(rotation_button),
+    );
     ok &= step(
         "connect_regeneration_clears_old_token_and_restarts_only_after_success",
         resize(1300, 870)
@@ -1493,6 +1588,16 @@ pub(super) fn run_admin_guards(
         "admin_guards_grant_confirmation_shown",
         cmd(1) && wait_until(&|| note().contains(&a.name), 5) && enabled(execute()),
     );
+    // UAT-06-B2: confirming, the tab control (the buttons' parent) stays enabled, and Execute and
+    // Back (enabled by their own conditions) are found by the hit test at their middle.
+    ok &= step(
+        "admin_guards_grant_confirmation_buttons_take_the_mouse",
+        enabled(tab)
+            && enabled(execute())
+            && enabled(grant_button())
+            && reachable(execute())
+            && reachable(grant_button()),
+    );
     let (turns, changes_refused, _) = dialog::page_probes();
     // Armed once for the three keys (arming again before the UI thread takes one would not add).
     fault::arm(Fault::PageKeyCtrlHeld, 3);
@@ -1519,6 +1624,21 @@ pub(super) fn run_admin_guards(
             && dialog::page_probes().1 > changes_refused
             && page_of(tab) == 1
             && selected(list) == Some(0)
+            && note().contains(&a.name),
+    );
+    // UAT-06-B2: a click on a tab (the tab control's own mouse handling) is refused before the
+    // selection moves (`TCN_SELCHANGING`); the page shown, the selection and the lock stay.
+    let refused_before = dialog::page_probes().1;
+    ok &= step(
+        "admin_guards_confirmation_refuses_a_click_on_a_tab",
+        click_tab(2)
+            && wait_until(&|| dialog::page_probes().1 > refused_before, 5)
+            && page_of(tab) == 1
+            && visible(execute())
+            && !visible(dialog::control(ids::page(2, 7, 4)))
+            && selected(list) == Some(0)
+            && !enabled(list)
+            && enabled(tab)
             && note().contains(&a.name),
     );
 
@@ -1591,6 +1711,11 @@ pub(super) fn run_admin_guards(
             && wait_until(&|| note().contains(&a.name), 5)
             && wait_until(&|| !enabled(execute()) && notice() == resize_hint, 5),
     );
+    // UAT-06-B2: Execute is refused (it does not fit), Back takes the mouse; the tab stays enabled.
+    ok &= step(
+        "admin_guards_revoke_confirmation_back_takes_the_mouse",
+        enabled(tab) && !enabled(execute()) && reachable(grant_button()),
+    );
     cmd(0);
     settle();
     ok &= step(
@@ -1632,6 +1757,18 @@ pub(super) fn run_admin_guards(
             tab_click(1);
             page_of(tab) == 1
         },
+    );
+    // UAT-06-B2: and a click on a tab turns it again (the same handling that refused it above).
+    let done_before = dialog::page_probes().2;
+    ok &= step(
+        "admin_guards_a_click_on_a_tab_turns_the_page_after_the_confirmation",
+        click_tab(2)
+            && wait_until(
+                &|| page_of(tab) == 2 && dialog::page_probes().2 > done_before,
+                5,
+            )
+            && click_tab(1)
+            && wait_until(&|| page_of(tab) == 1 && visible(execute()), 5),
     );
 
     // R2-04: a new generation; its grant's EVENT_ADMIN follows a late one of generation 1.
@@ -1899,13 +2036,35 @@ pub(super) fn run_delete(
                 && wait_until(&|| fault::taken(Fault::SaveSlow) == 1, 10)
                 && intent().contains(&a.id),
         );
+        // UAT-06-B2: while the deletion runs (held in its save) the tab control stays enabled, yet
+        // a click on a tab is refused, the instances cannot be chosen, Execute and Back are
+        // disabled and a second Execute that reaches the handler does nothing.
+        let tab = dialog::control(ids::TAB);
+        let refused_before = dialog::page_probes().1;
+        let busy = started
+            && step(
+                "delete_running_keeps_the_tab_enabled_and_refuses_pages_and_a_second_execute",
+                wait_until(
+                    &|| {
+                        !enabled(list())
+                            && !enabled(dialog::control(ids::page(1, 1, 0)))
+                            && !enabled(dialog::control(ids::page(1, 1, 1)))
+                    },
+                    5,
+                ) && enabled(tab)
+                    && click_tab(2)
+                    && wait_until(&|| dialog::page_probes().1 > refused_before, 5)
+                    && page_of(tab) == 1
+                    && execute()
+                    && fault::taken(Fault::SaveSlow) == 1,
+            );
         if started {
             wake.send(Msg::SendWhileBusy(super::WM_ENDSESSION, 1, 1));
         } else {
             fault::release(Fault::SaveSlow);
             wake.send(Msg::Quit);
         }
-        return started;
+        return started && busy;
     }
     let help = t(lang, Key::AdminHelp);
     let wait_help = || wait_until(&|| note() == help, 5);
@@ -1962,6 +2121,14 @@ pub(super) fn run_delete(
         wake.send(Msg::Quit);
         return false;
     }
+    // UAT-06-B2: the deletion's confirmation: the tab control stays enabled, Execute and Back take
+    // the mouse.
+    ok &= step(
+        "delete_confirmation_buttons_take_the_mouse",
+        enabled(dialog::control(ids::TAB))
+            && reachable(dialog::control(ids::page(1, 1, 0)))
+            && reachable(dialog::control(ids::page(1, 1, 1))),
+    );
 
     // An external change after confirmation reaches the Controller's fresh basis check.
     let mut external = before.clone();

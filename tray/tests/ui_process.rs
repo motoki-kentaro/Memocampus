@@ -1191,6 +1191,7 @@ fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
         "connect_tab_departure_expires_a_pending_display",
         "connect_late_result_does_not_return_on_reopening_the_tab",
         "connect_regeneration_requires_a_visible_confirmation",
+        "connect_regeneration_confirmation_button_takes_the_mouse",
         "connect_regeneration_clears_old_token_and_restarts_only_after_success",
         "admin_gui_explicit_regrant",
         "admin_gui_revoke_without_stopping",
@@ -1228,6 +1229,7 @@ fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
         "delete_unsaved_instance_rejected",
         "delete_dirty_draft_rejected_for_saved_instance",
         "delete_unfit_confirmation_refuses_direct_command",
+        "delete_confirmation_buttons_take_the_mouse",
         "delete_external_edit_refuses_stale_confirmation",
         "delete_failed_save_keeps_intent_and_exposes_retry",
         "delete_retry_converges_and_selects_the_remaining_instance",
@@ -1286,7 +1288,9 @@ fn the_access_tab_guards_hold_at_the_handlers_on_the_ui_thread() {
         "admin_guards_removed_b_direct_commands_confirm_and_send_nothing",
         "admin_guards_back_to_a",
         "admin_guards_grant_confirmation_shown",
+        "admin_guards_grant_confirmation_buttons_take_the_mouse",
         "admin_guards_confirmation_locks_page_keys_tab_and_selection",
+        "admin_guards_confirmation_refuses_a_click_on_a_tab",
         "admin_guards_grant_unfit_click_refused",
         "admin_guards_grant_fits_after_resize",
         "admin_guards_stale_fit_is_measured_again_at_the_click",
@@ -1294,10 +1298,12 @@ fn the_access_tab_guards_hold_at_the_handlers_on_the_ui_thread() {
         "admin_guards_grant_unfit_again_click_refused",
         "admin_guards_back_leaves_the_unfit_confirmation",
         "admin_guards_revoke_confirmation_unfit_from_its_start",
+        "admin_guards_revoke_confirmation_back_takes_the_mouse",
         "admin_guards_revoke_unfit_click_refused_and_cancel_leaves_it",
         "admin_guards_unmeasured_confirmation_refused",
         "admin_guards_measured_again_it_fits_then_back",
         "admin_guards_pages_turn_again_after_the_confirmation",
+        "admin_guards_a_click_on_a_tab_turns_the_page_after_the_confirmation",
         "admin_guards_dialog_reopened",
         "admin_guards_generation_2_grant_confirmed",
         "admin_guards_older_generation_event_keeps_the_newer_request",
@@ -1390,6 +1396,10 @@ fn repeated_session_end_does_not_extend_the_deadline_during_deletion() {
     assert_eq!(status.code(), Some(7), "{log}");
     assert!(
         log.contains("selftest step=delete_session_end_after_forget_before_save ok"),
+        "{log}"
+    );
+    assert!(
+        log.contains("selftest step=delete_running_keeps_the_tab_enabled_and_refuses_pages_and_a_second_execute ok"),
         "{log}"
     );
     assert!(log.contains("quit_supervisors count=2"), "{log}");

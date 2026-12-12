@@ -82,7 +82,7 @@ use windows_sys::Win32::UI::Controls::{
     LVCOLUMNW, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
     LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
     LVM_SETITEMTEXTW, LVN_ITEMCHANGED, NMHDR, NMLISTVIEW, TCITEMW, TCM_ADJUSTRECT, TCM_GETCURSEL,
-    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, WC_LISTVIEWW, WC_TABCONTROLW,
+    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, TCN_SELCHANGING, WC_LISTVIEWW, WC_TABCONTROLW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -91,10 +91,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetDlgItem, GetNextDlgTabItem, GetWindowLongPtrW, IsChild, LoadIconW, MoveWindow,
     PostMessageW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, SystemParametersInfoW, BM_GETCHECK, BM_SETCHECK, DLGTEMPLATE,
-    GWLP_USERDATA, MINMAXINFO, MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_GETMINMAXINFO, WM_INITDIALOG, WM_KEYDOWN, WM_NCDESTROY, WM_NEXTDLGCTL,
-    WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SIZE,
+    DWLP_MSGRESULT, GWLP_USERDATA, MINMAXINFO, MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_INITDIALOG, WM_KEYDOWN, WM_NCDESTROY,
+    WM_NEXTDLGCTL, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SIZE,
 };
 
 /// Posted to the owner (the tray's hidden window): `wparam` the generation, `lparam` an `EVENT_*`.
@@ -1588,6 +1588,17 @@ unsafe extern "system" fn dialog_proc(
                         on_user_selection();
                     }
                 }
+                // UAT-06-B2: the tab control stays enabled (its pages' controls are its
+                // children: a disabled parent takes the mouse from an enabled confirmation
+                // button); a page change asked for while an administration operation is locked
+                // is refused here, before the tab control moves its selection.
+                TCN_SELCHANGING if header.idFrom == ids::TAB as usize => {
+                    if page_change_refused() {
+                        // SAFETY: our own dialog; DLGPROC's result of a notification goes there.
+                        unsafe { SetWindowLongPtrW(dialog, DWLP_MSGRESULT as i32, 1) };
+                        return 1;
+                    }
+                }
                 TCN_SELCHANGE if header.idFrom == ids::TAB as usize => on_page_change(),
                 _ => {}
             }
@@ -2275,7 +2286,9 @@ impl Gui {
         }
         wanted.extend([
             (self.list, !locked),
-            (self.tab, !locked),
+            // UAT-06-B2: never disabled (the pages' controls are its children); page changes are
+            // refused where they are asked for (`TCN_SELCHANGING`, `turn_page`, `on_page_change`).
+            (self.tab, true),
             (
                 self.add,
                 can_save && self.draft.is_some() && count < crate::settings::MAX_INSTANCES,
@@ -3535,6 +3548,17 @@ fn next_page(page: usize, count: usize, forward: bool) -> usize {
     } else {
         (page % count + count - 1) % count
     }
+}
+
+/// Whether a page change the tab control asks for (`TCN_SELCHANGING`: a click on a tab, its own
+/// keys) is refused: while an administration operation is locked, and when the dialog's state
+/// cannot be read (fail closed).
+fn page_change_refused() -> bool {
+    let refused = with_gui(|gui| gui.admin_operation_locked()) != Some(false);
+    if refused {
+        PAGE_CHANGES_REFUSED.fetch_add(1, Ordering::SeqCst);
+    }
+    refused
 }
 
 /// The user chose another page.
