@@ -723,7 +723,12 @@ fn left_behind_then_switched(
     std::fs::write(&manifest, saved).unwrap();
     let keys_before = keys(tmp);
     let a_config = active_of(tmp).unwrap();
-    assert_eq!(Path::new(&a_config.active_vault), a);
+    // The host records the path as the file system resolves it (short names, case and the
+    // `\\?\` prefix resolved), while `a` is built from the temporary directory as given.
+    assert_eq!(
+        Path::new(&a_config.active_vault),
+        memocampus_native_host::mcp_publication::canonical_path(a).unwrap()
+    );
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
