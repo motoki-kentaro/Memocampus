@@ -1005,22 +1005,61 @@ fn the_icons_are_one_design_in_four_state_colours() {
         IconKind::Error,
     ];
     let icons: Vec<Vec<u8>> = kinds.iter().map(|k| icon_rgba(*k)).collect();
-    for icon in &icons {
+    // The M as it is meant to be drawn, pixel for pixel: these 15 x 15 pixels at (8, 8) of the
+    // 32 x 32 icon (117 of them), and nothing else of the icon in the letter's colour.
+    const EXPECTED_M: [&str; 15] = [
+        "###.........###",
+        "###.........###",
+        "###.........###",
+        "######...######",
+        "######...######",
+        "######...######",
+        "###...###...###",
+        "###...###...###",
+        "###...###...###",
+        "###.........###",
+        "###.........###",
+        "###.........###",
+        "###.........###",
+        "###.........###",
+        "###.........###",
+    ];
+    let mut expected = vec![false; (ICON_SIZE * ICON_SIZE) as usize];
+    for (y, row) in EXPECTED_M.iter().enumerate() {
+        for (x, cell) in row.bytes().enumerate() {
+            expected[(y + 8) * ICON_SIZE as usize + x + 8] = cell == b'#';
+        }
+    }
+    assert_eq!(expected.iter().filter(|&&on| on).count(), 117);
+    // The M: black on the yellow of starting and stopping, white on the others.
+    let letters = [
+        [255, 255, 255],
+        [0, 0, 0],
+        [255, 255, 255],
+        [0, 0, 0],
+        [255, 255, 255],
+    ];
+    let letter_at = |icon: &Vec<u8>, letter: [u8; 3]| {
+        icon.chunks(4)
+            .map(|p| p[..3] == letter && p[3] == 255)
+            .collect::<Vec<_>>()
+    };
+    for ((icon, letter), kind) in icons.iter().zip(letters).zip(kinds) {
         assert_eq!(icon.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
         assert_eq!(icon[3], 0);
         let centre = ((ICON_SIZE / 2 * ICON_SIZE + ICON_SIZE / 2) * 4) as usize;
         assert_eq!(icon[centre + 3], 255);
-        let white = icon
-            .chunks(4)
-            .filter(|p| p[..3] == [255, 255, 255] && p[3] == 255)
-            .count();
-        assert!(white > 30, "the M is drawn: {white}");
+        assert!(letter_at(icon, letter) == expected, "{kind:?}: the M");
     }
     let colour_at = |icon: &Vec<u8>| {
         let at = ((10 * ICON_SIZE + 6) * 4) as usize;
         icon[at..at + 3].to_vec()
     };
     assert_eq!(colour_at(&icons[1]), colour_at(&icons[3]));
+    // Okabe-Ito yellow, blue and vermilion.
+    assert_eq!(colour_at(&icons[1]), [0xF0, 0xE4, 0x42]);
+    assert_eq!(colour_at(&icons[2]), [0x00, 0x72, 0xB2]);
+    assert_eq!(colour_at(&icons[4]), [0xD5, 0x5E, 0x00]);
     let mut distinct = vec![
         colour_at(&icons[0]),
         colour_at(&icons[1]),
