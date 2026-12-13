@@ -1117,8 +1117,13 @@ fn the_settings_dialog_shows_the_instances_read_only_and_follows_keyboard_resize
         "gui_notices_for_another_generation_change_nothing",
         "gui_resize_lays_out_again_and_keeps_the_minimum",
         "gui_notes_are_whole_at_the_minimum_size",
+        "gui_wrapped_texts_are_whole_at_the_minimum_size",
+        "gui_page_scrolls_only_when_needed_at_the_minimum_size",
+        "gui_high_dpi_page_scrolls_when_needed_and_reaches_its_last_row",
         "gui_dpi_changes_keep_the_window_selection_page_and_one_font",
+        "gui_dpi_changes_ask_for_every_control_to_be_repainted",
         "gui_dpi_changes_leave_no_gdi_object",
+        "gui_dpi_first_round_leaves_no_gdi_object",
         "gui_enter_does_nothing",
         "gui_escape_closes_and_frees_its_font",
         "gui_reopens_new_and_closes_with_its_close_button",
@@ -1133,6 +1138,20 @@ fn the_settings_dialog_shows_the_instances_read_only_and_follows_keyboard_resize
             "{step}: {log}"
         );
     }
+    // UAT-11-B2: where the page had to scroll at 192 DPI (a work area smaller than the dialog's
+    // minimum there: the self-test logs whether it did), Tab onto a row out of view scrolls it into
+    // view and another page starts at its top.
+    if log.contains("page_scroll dpi=192 exercised=true") {
+        for step in [
+            "gui_tab_onto_a_row_out_of_view_scrolls_it_into_view",
+            "gui_another_page_is_shown_from_its_top",
+        ] {
+            assert!(
+                log.contains(&format!("selftest step={step} ok")),
+                "{step}: {log}"
+            );
+        }
+    }
     assert!(!log.contains("FAIL"), "{log}");
     assert_manifest_in_effect(&log);
     assert!(log.contains("common_controls=true"), "{log}");
@@ -1141,6 +1160,9 @@ fn the_settings_dialog_shows_the_instances_read_only_and_follows_keyboard_resize
         line.starts_with("selftest gdi_")
             || line.starts_with("selftest first_focus")
             || line.starts_with("selftest minimum")
+            || line.starts_with("selftest page_scroll")
+            || line.starts_with("selftest tab_reveal")
+            || line.starts_with("selftest confirm_not_shown")
     }) {
         eprintln!("{line}");
     }
@@ -1166,6 +1188,13 @@ fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
     let registry = Isolated::new("dialog-admin");
     let apps = Temp::new("dialog-admin-app");
     let app = app_with_two(&apps, false);
+    let mut fixture = settings::load(&app).unwrap();
+    fixture.instances[0].vault_path = apps
+        .0
+        .join(format!("Alpha-{}.sqlite3", "0123456789".repeat(9)))
+        .to_string_lossy()
+        .into_owned();
+    settings::save(&app, &fixture).unwrap();
     let original = fs::read(settings::path(&app)).unwrap();
     let mut run = tray(
         "serve",
@@ -1192,9 +1221,11 @@ fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
         "connect_late_result_does_not_return_on_reopening_the_tab",
         "connect_regeneration_requires_a_visible_confirmation",
         "connect_regeneration_confirmation_button_takes_the_mouse",
+        "connect_regeneration_not_shown_now_is_refused_and_shown_again_is_not",
         "connect_regeneration_clears_old_token_and_restarts_only_after_success",
         "admin_gui_explicit_regrant",
         "admin_gui_revoke_without_stopping",
+        "admin_gui_revoke_other_target_for_the_same_instance",
     ] {
         assert!(
             log.contains(&format!("selftest step={name} ok")),
@@ -1202,6 +1233,13 @@ fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
         );
     }
     assert!(!log.contains("FAIL"), "{log}");
+    // UAT11-02: what each state of a confirmation not shown met (shown with `--nocapture`).
+    for line in log
+        .lines()
+        .filter(|line| line.starts_with("selftest confirm_not_shown"))
+    {
+        eprintln!("{line}");
+    }
     let fixture = "a".repeat(64);
     let requests = fs::read_to_string(run._dir.0.join("admin.jsonl")).unwrap();
     assert!(!log.contains(&fixture));
@@ -1209,6 +1247,16 @@ fn the_access_tab_confirms_and_runs_isolated_publication_actions() {
     assert!(!log.contains(&"b".repeat(64)) && !requests.contains(&"b".repeat(64)));
     assert_eq!(requests.matches("\"op\":\"read_token\"").count(), 6);
     assert_eq!(requests.matches("\"op\":\"regenerate_token\"").count(), 1);
+    let revokes: Vec<_> = requests
+        .lines()
+        .filter(|line| line.contains("\"op\":\"revoke\""))
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect();
+    assert_eq!(revokes.len(), 2);
+    for revoke in revokes {
+        assert_eq!(revoke["request"]["instanceId"], A);
+        assert!(revoke["request"].get("vaultPath").is_none());
+    }
     assert_eq!(fs::read(settings::path(&app)).unwrap(), original);
     assert!(!app.join(format!("stub-approved-{A}")).exists());
     assert!(!app.join(format!("stub-approved-{B}")).exists());
@@ -1302,13 +1350,18 @@ fn the_access_tab_guards_hold_at_the_handlers_on_the_ui_thread() {
         "admin_guards_revoke_unfit_click_refused_and_cancel_leaves_it",
         "admin_guards_unmeasured_confirmation_refused",
         "admin_guards_measured_again_it_fits_then_back",
+        "admin_guards_high_dpi_confirmation_fits_shown_at_once_and_execute_enabled",
+        "admin_guards_high_dpi_back_leaves_the_confirmation",
         "admin_guards_pages_turn_again_after_the_confirmation",
         "admin_guards_a_click_on_a_tab_turns_the_page_after_the_confirmation",
         "admin_guards_confirmation_asks_for_a_repaint_and_back_reads_back",
+        "admin_guards_confirmation_asks_for_the_disabled_list_frame_to_be_repainted",
         "admin_guards_a_resize_asks_for_no_page_repaint",
         "admin_guards_back_leaves_the_confirmation_and_asks_for_a_repaint",
+        "admin_guards_back_asks_for_the_enabled_list_frame_to_be_repainted",
         "admin_guards_dialog_reopened",
         "admin_guards_generation_2_grant_confirmed",
+        "admin_guards_confirmation_not_shown_now_is_refused_and_shown_again_is_not",
         "admin_guards_older_generation_event_keeps_the_newer_request",
         "admin_guards_duplicate_events_send_nothing_more_and_the_lock_ends",
         "admin_guards_save_unknown",
@@ -1321,7 +1374,26 @@ fn the_access_tab_guards_hold_at_the_handlers_on_the_ui_thread() {
             "{name}: {log}"
         );
     }
+    // UAT-11-B2: where the page scrolled at 192 DPI with the confirmation shown, a click with the
+    // page scrolled away from it asked for nothing and scrolled it back.
+    if log.contains("scrollable=true")
+        && !log.contains("admin_confirmation the page end still shows the whole confirmation")
+    {
+        assert!(
+            log.contains(
+                "selftest step=admin_guards_scrolled_away_click_refused_and_scrolled_back ok"
+            ),
+            "{log}"
+        );
+    }
     assert!(!log.contains("FAIL"), "{log}");
+    // What the confirmation at 192 DPI met (shown with `--nocapture`).
+    for line in log.lines().filter(|line| {
+        line.starts_with("selftest admin_confirmation")
+            || line.starts_with("selftest confirm_not_shown")
+    }) {
+        eprintln!("{line}");
+    }
     let record = fs::read_to_string(run._dir.0.join("admin.jsonl")).unwrap_or_default();
     let count = |op: &str, id: &str| {
         record

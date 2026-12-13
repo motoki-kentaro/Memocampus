@@ -256,31 +256,102 @@ pub struct RowRects {
     pub button: Option<Rect>,
 }
 
-/// The rows of a page laid out top-down inside `display` (the tab control's page area). Each row
-/// gets the same height whatever the page's height: a page never stretches its rows apart.
-pub fn page(display: Rect, dpi: u32, line_px: i32, rows: &[RowKind]) -> Vec<RowRects> {
-    let s = |logical| scale(logical, dpi);
-    let pad = s(PAGE_PADDING);
+/// The widths of a page's columns inside `display` (UAT-11-B1): the dialog measures each label at
+/// `label_w`, each header title at `half_w` and each single value at `value_w`, the widths
+/// `page_fitted` gives those controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Columns {
+    pub inner_x: i32,
+    pub inner_w: i32,
+    pub label_w: i32,
+    pub value_x: i32,
+    pub value_w: i32,
+    pub half_w: i32,
+}
+
+pub fn columns(display: Rect, dpi: u32) -> Columns {
+    let pad = scale(PAGE_PADDING, dpi);
+    let gap = scale(GAP, dpi);
     let inner_x = display.x + pad;
     let inner_w = (display.w - 2 * pad).max(0);
-    let label_w = s(LABEL_WIDTH).min(inner_w / 3);
-    let gap = s(GAP);
+    let label_w = scale(LABEL_WIDTH, dpi).min(inner_w / 3);
     let value_x = inner_x + label_w + gap;
     let value_w = (inner_x + inner_w - value_x).max(0);
     let half_w = ((value_w - gap) / 2).max(0);
+    Columns {
+        inner_x,
+        inner_w,
+        label_w,
+        value_x,
+        value_w,
+        half_w,
+    }
+}
+
+/// What the dialog measured for one row at this layout (UAT-11-B1): the lines its label (a
+/// header's titles) takes at its column's width, and the lines its value takes (a single row's
+/// read-only value, which wraps). A row with no entry, or a 0, takes one line of each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fit {
+    pub label: u8,
+    pub value: u8,
+}
+
+impl Default for Fit {
+    fn default() -> Self {
+        Fit { label: 1, value: 1 }
+    }
+}
+
+/// The rows of a page laid out top-down inside `display` (the tab control's page area). Each row
+/// gets the same height whatever the page's height: a page never stretches its rows apart.
+pub fn page(display: Rect, dpi: u32, line_px: i32, rows: &[RowKind]) -> Vec<RowRects> {
+    page_fitted(display, dpi, line_px, rows, &[])
+}
+
+/// `page`, with each row as high as what was measured for it (`fits`, by row): a label of more
+/// lines than one, or a single row's value of more lines, makes its row taller (UAT-11-B1: no text
+/// is cut; the page scrolls instead, UAT-11-B2). With no fits, exactly `page`.
+pub fn page_fitted(
+    display: Rect,
+    dpi: u32,
+    line_px: i32,
+    rows: &[RowKind],
+    fits: &[Fit],
+) -> Vec<RowRects> {
+    let s = |logical| scale(logical, dpi);
+    let pad = s(PAGE_PADDING);
+    let Columns {
+        inner_x,
+        inner_w,
+        label_w,
+        value_x,
+        value_w,
+        half_w,
+    } = columns(display, dpi);
+    let gap = s(GAP);
     let edit_h = edit_height(line_px, dpi);
     let line = line_px.max(1);
     let mut y = display.y + pad;
     let button_h = s(BUTTON_HEIGHT);
     let mut out = Vec::with_capacity(rows.len());
-    for kind in rows {
+    for (at, kind) in rows.iter().enumerate() {
+        let fit = fits.get(at).copied().unwrap_or_default();
+        let label_lines = i32::from(fit.label.max(1));
+        let value_lines = i32::from(fit.value.max(1));
+        let label_h = line * label_lines;
         let dual = |h: i32| {
             [
                 Some(Rect::new(value_x, y, half_w, h)),
                 Some(Rect::new(value_x + half_w + gap, y, half_w, h)),
             ]
         };
-        let beside = Rect::new(inner_x, y + (edit_h - line) / 2, label_w, line);
+        // One line is centred on its value's line, as before; a longer label starts at the top.
+        let beside = if label_lines == 1 {
+            Rect::new(inner_x, y + (edit_h - line) / 2, label_w, line)
+        } else {
+            Rect::new(inner_x, y, label_w, label_h)
+        };
         let (label, values, button, height) = match *kind {
             RowKind::Actions => {
                 let part = ((inner_w - 3 * gap) / 4).max(0);
@@ -295,21 +366,24 @@ pub fn page(display: Rect, dpi: u32, line_px: i32, rows: &[RowKind]) -> Vec<RowR
                 )
             }
             RowKind::Header => (
-                Rect::new(inner_x, y, label_w, line),
+                Rect::new(inner_x, y, label_w, label_h),
                 [
-                    Some(Rect::new(value_x, y, half_w, line)),
-                    Some(Rect::new(value_x + half_w + gap, y, half_w, line)),
+                    Some(Rect::new(value_x, y, half_w, label_h)),
+                    Some(Rect::new(value_x + half_w + gap, y, half_w, label_h)),
                 ],
                 None,
-                line,
+                label_h,
             ),
-            RowKind::Single => (
-                beside,
-                [Some(Rect::new(value_x, y, value_w, edit_h)), None],
-                None,
-                edit_h,
-            ),
-            RowKind::Dual => (beside, dual(edit_h), None, edit_h),
+            RowKind::Single => {
+                let h = line * value_lines + s(EDIT_PADDING);
+                (
+                    beside,
+                    [Some(Rect::new(value_x, y, value_w, h)), None],
+                    None,
+                    h.max(label_h),
+                )
+            }
+            RowKind::Dual => (beside, dual(edit_h), None, edit_h.max(label_h)),
             RowKind::DualButton => {
                 let button = Rect::new(
                     value_x,
@@ -321,12 +395,12 @@ pub fn page(display: Rect, dpi: u32, line_px: i32, rows: &[RowKind]) -> Vec<RowR
                     beside,
                     dual(edit_h),
                     Some(button),
-                    edit_h + s(ROW_GAP) + button_h,
+                    (edit_h + s(ROW_GAP) + button_h).max(label_h),
                 )
             }
             RowKind::TallDual(lines) => {
                 let h = line * i32::from(lines.max(1)) + s(EDIT_PADDING);
-                (beside, dual(h), None, h)
+                (beside, dual(h), None, h.max(label_h))
             }
             RowKind::Note(lines) => {
                 let h = line * i32::from(lines.max(1));
@@ -359,35 +433,173 @@ pub fn page_height(dpi: u32, line_px: i32, rows: &[RowKind]) -> i32 {
     bottom + scale(PAGE_PADDING, dpi)
 }
 
-/// Whether an Access confirmation can be carried out at this layout (review round 2, R2-01): the
-/// page area and the note's width are real, the note's text was measured (`note_measured`), every
-/// row fits the page area, and the actions row's execute button (`rows[actions]`'s label) lies
-/// wholly inside it with a real size. Anything not known is "does not fit" (fail closed).
+/// The height rows laid out from `top` (by `page` or `page_fitted`) take, the page's padding
+/// below them included: what the page's content needs, whatever the area shows of it.
+pub fn content_height(rows: &[RowRects], top: i32, dpi: u32) -> i32 {
+    let bottom = rows
+        .iter()
+        .flat_map(|row| {
+            std::iter::once(row.label)
+                .chain(row.values.iter().flatten().copied())
+                .chain(row.button)
+        })
+        .map(|rect| rect.bottom())
+        .max();
+    match bottom {
+        Some(bottom) => (bottom + scale(PAGE_PADDING, dpi) - top).max(0),
+        None => 0,
+    }
+}
+
+/// What a confirmation must show at once (UAT-11-B2): from the top of its action row (Execute
+/// and Back) to the bottom of its note, in the rows' coordinates. `None` without both rows.
+pub fn confirm_span(rows: &[RowRects], actions: usize, note: usize) -> Option<(i32, i32)> {
+    let (actions, note) = (rows.get(actions)?, rows.get(note)?);
+    let parts = |row: &RowRects| {
+        std::iter::once(row.label)
+            .chain(row.values.iter().flatten().copied())
+            .chain(row.button)
+            .collect::<Vec<_>>()
+    };
+    let all: Vec<Rect> = parts(actions).into_iter().chain(parts(note)).collect();
+    let top = all.iter().map(|rect| rect.y).min()?;
+    let bottom = all.iter().map(Rect::bottom).max()?;
+    Some((top, bottom))
+}
+
+/// Whether a confirmation can be carried out at this layout (review round 2, R2-01; UAT-11-B2 for
+/// a page that scrolls). `view` is the page's area: its content's width, and the height it shows
+/// at once. It fits when the note's text was measured (`note_measured`), the area and the note's
+/// width are real, every button of the action row (Execute and Back) has a real size inside the
+/// content's width, and the action row and the note (`confirm_span`) can be shown at once: their
+/// span is no taller than the area. The rest of the page is not part of the confirmation: it may
+/// be scrolled to. Anything not known is "does not fit" (fail closed).
+#[allow(clippy::too_many_arguments)]
 pub fn confirm_fits(
-    display: Rect,
+    view: Rect,
     dpi: u32,
     line_px: i32,
     rows: &[RowKind],
+    fits: &[Fit],
     actions: usize,
+    note: usize,
     note_measured: bool,
 ) -> bool {
-    let note_width = display.w - 2 * scale(PAGE_PADDING, dpi);
-    if !note_measured || display.w <= 0 || display.h <= 0 || note_width <= 0 || line_px <= 0 {
+    let note_width = view.w - 2 * scale(PAGE_PADDING, dpi);
+    if !note_measured || view.w <= 0 || view.h <= 0 || note_width <= 0 || line_px <= 0 {
         return false;
     }
-    if page_height(dpi, line_px, rows) > display.h {
-        return false;
+    let laid = page_fitted(view, dpi, line_px, rows, fits);
+    let buttons_whole = laid.get(actions).is_some_and(|row| {
+        std::iter::once(row.label)
+            .chain(row.values.iter().flatten().copied())
+            .chain(row.button)
+            .all(|button| {
+                button.w > 0 && button.h > 0 && button.x >= view.x && button.right() <= view.right()
+            })
+    });
+    let note_real = laid
+        .get(note)
+        .is_some_and(|row| row.label.w > 0 && row.label.h > 0);
+    buttons_whole
+        && note_real
+        && confirm_span(&laid, actions, note).is_some_and(|(top, bottom)| bottom - top <= view.h)
+}
+
+/// The furthest a page of `content` pixels can be scrolled in an area `view` pixels high: 0 when
+/// it fits (no scroll bar is shown then).
+pub fn max_scroll(content: i32, view: i32) -> i32 {
+    (content - view.max(0)).max(0)
+}
+
+/// Whether a page of `content` pixels needs a scroll bar in an area `view` pixels high.
+pub fn needs_scroll(content: i32, view: i32) -> bool {
+    max_scroll(content, view) > 0
+}
+
+/// `position` kept inside what the page can be scrolled to (after a resize, a DPI change or a
+/// shorter page, a position past the end is moved back to it).
+pub fn clamp_scroll(position: i32, content: i32, view: i32) -> i32 {
+    position.clamp(0, max_scroll(content, view))
+}
+
+/// The least scroll from `position` that shows `top..bottom` (content coordinates) in an area
+/// `view` high; a span taller than the area is shown from its top. Clamped to the page.
+pub fn reveal(position: i32, view: i32, top: i32, bottom: i32, content: i32) -> i32 {
+    let view = view.max(0);
+    let wanted = if top < position || bottom - top > view {
+        top
+    } else if bottom > position + view {
+        bottom - view
+    } else {
+        position
+    };
+    clamp_scroll(wanted, content, view)
+}
+
+/// Whether `top..bottom` (content coordinates) is wholly shown at `position` in an area `view`
+/// high.
+pub fn shows(position: i32, view: i32, top: i32, bottom: i32) -> bool {
+    top >= position && bottom <= position + view.max(0) && top <= bottom
+}
+
+/// The position a scroll-bar request leads to (`SB_*` as `request`), from `position`: a line is
+/// `line` pixels, a page the area's height less one line (at least one line); a thumb drag or
+/// position goes to `track`. Clamped to the page.
+pub fn scroll_request(
+    position: i32,
+    request: ScrollRequest,
+    line: i32,
+    view: i32,
+    content: i32,
+) -> i32 {
+    let line = line.max(1);
+    let page = (view - line).max(line);
+    let wanted = match request {
+        ScrollRequest::LineUp => position - line,
+        ScrollRequest::LineDown => position + line,
+        ScrollRequest::PageUp => position - page,
+        ScrollRequest::PageDown => position + page,
+        ScrollRequest::Top => 0,
+        ScrollRequest::Bottom => i32::MAX,
+        ScrollRequest::To(track) => track,
+        ScrollRequest::Wheel(lines) => position.saturating_sub(lines.saturating_mul(line)),
+    };
+    clamp_scroll(wanted, content, view)
+}
+
+/// A request to scroll a page (from its scroll bar or the mouse wheel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollRequest {
+    LineUp,
+    LineDown,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+    /// A thumb dragged (or released) at this position.
+    To(i32),
+    /// The wheel turned by this many lines (positive: away from the user, up the page).
+    Wheel(i32),
+}
+
+/// The lines a wheel turn of `delta` (with what was left of earlier turns, `carry`) scrolls, at
+/// `per_notch` lines a notch (Windows' setting; `u32::MAX` is "a page", taken as `page_lines`),
+/// and what is left for the next turn: a high-resolution wheel's small deltas add up.
+pub fn wheel_lines(delta: i32, carry: i32, per_notch: u32, page_lines: i32) -> (i32, i32) {
+    const NOTCH: i32 = 120;
+    let per = if per_notch == u32::MAX {
+        page_lines.max(1)
+    } else {
+        i32::try_from(per_notch).unwrap_or(3)
+    };
+    if per == 0 {
+        return (0, 0);
     }
-    let laid = page(display, dpi, line_px, rows);
-    laid.get(actions).is_some_and(|row| {
-        let button = row.label;
-        button.w > 0
-            && button.h > 0
-            && button.x >= display.x
-            && button.y >= display.y
-            && button.right() <= display.right()
-            && button.bottom() <= display.bottom()
-    })
+    let total = carry.saturating_add(delta);
+    let lines = total.saturating_mul(per) / NOTCH;
+    let used = lines.saturating_mul(NOTCH) / per;
+    (lines, total - used)
 }
 
 /// The width of the list's name column: what the state column and a vertical scroll bar leave.
@@ -749,11 +961,13 @@ mod tests {
         }
     }
 
-    /// Review round 2 (R2-01): a confirmation is carried out only at a layout known to show its
-    /// whole page: an unmeasured note, a page area or note width of zero or less, a page taller
-    /// than its area, or a missing actions row all say "does not fit".
+    /// Review round 2 (R2-01), for a page that scrolls (UAT-11-B2): a confirmation is carried out
+    /// only at a layout known to show its action row and its whole note at once: an unmeasured
+    /// note, an area or note width of zero or less, a span (action row to note) taller than the
+    /// area, a button cut at the side, or a missing row all say "does not fit". The rest of the
+    /// page no longer has to fit the area: it can be scrolled to.
     #[test]
-    fn a_confirmation_fits_only_a_measured_page_area_that_shows_every_row() {
+    fn a_confirmation_fits_only_a_measured_area_that_shows_its_actions_and_whole_note_at_once() {
         let access = |note: u8| {
             [
                 RowKind::Header,
@@ -772,32 +986,277 @@ mod tests {
         };
         for dpi in DPIS {
             let rows = access(3);
+            let laid = page(
+                Rect::new(0, 0, scale(700, dpi), 10_000),
+                dpi,
+                line(dpi),
+                &rows,
+            );
+            let (top, bottom) = confirm_span(&laid, 1, 2).expect("both rows");
+            let span = bottom - top;
+            assert_eq!(top, laid[1].label.y);
+            assert_eq!(bottom, laid[2].label.bottom());
             let tall = page_height(dpi, line(dpi), &rows);
-            let roomy = Rect::new(4, 30, scale(700, dpi), tall + 10);
-            assert!(confirm_fits(roomy, dpi, line(dpi), &rows, 1, true), "{dpi}");
+            assert!(span < tall, "{dpi}: the span is part of the page");
+            let roomy = Rect::new(0, 0, scale(700, dpi), tall + 10);
+            assert!(
+                confirm_fits(roomy, dpi, line(dpi), &rows, &[], 1, 2, true),
+                "{dpi}"
+            );
+            // UAT-11-B2: a page taller than its area, whose span is shown whole, fits (the rest
+            // is scrolled to); exactly the span's height fits, one pixel less does not.
+            let exact = Rect::new(0, 0, roomy.w, span);
+            assert!(span < tall - 1);
+            assert!(
+                confirm_fits(exact, dpi, line(dpi), &rows, &[], 1, 2, true),
+                "{dpi}"
+            );
+            let short = Rect::new(0, 0, roomy.w, span - 1);
+            assert!(!confirm_fits(short, dpi, line(dpi), &rows, &[], 1, 2, true));
             // Not measured: never.
-            assert!(!confirm_fits(roomy, dpi, line(dpi), &rows, 1, false));
-            // One pixel short of the page's height.
-            let short = Rect::new(4, 30, roomy.w, tall - 1);
-            assert!(!confirm_fits(short, dpi, line(dpi), &rows, 1, true));
-            // A longer note in the same area no longer fits.
-            assert!(!confirm_fits(roomy, dpi, line(dpi), &access(30), 1, true));
+            assert!(!confirm_fits(
+                roomy,
+                dpi,
+                line(dpi),
+                &rows,
+                &[],
+                1,
+                2,
+                false
+            ));
+            // A longer note in the same span area no longer fits.
+            assert!(!confirm_fits(
+                exact,
+                dpi,
+                line(dpi),
+                &access(30),
+                &[],
+                1,
+                2,
+                true
+            ));
             // A note width of zero or less (the page narrower than its padding), whatever the
             // height; and an area of no size at all.
             let pad = scale(PAGE_PADDING, dpi);
             for w in [2 * pad, 2 * pad - 1, 0] {
-                let narrow = Rect::new(4, 30, w, 10_000);
+                let narrow = Rect::new(0, 0, w, 10_000);
                 assert!(
-                    !confirm_fits(narrow, dpi, line(dpi), &rows, 1, true),
+                    !confirm_fits(narrow, dpi, line(dpi), &rows, &[], 1, 2, true),
                     "{dpi} {w}"
                 );
             }
-            let none = Rect::new(4, 30, 0, 0);
-            assert!(!confirm_fits(none, dpi, line(dpi), &rows, 1, true));
-            // No line height, or no actions row.
-            assert!(!confirm_fits(roomy, dpi, 0, &rows, 1, true));
-            assert!(!confirm_fits(roomy, dpi, line(dpi), &rows, 99, true));
+            let none = Rect::new(0, 0, 0, 0);
+            assert!(!confirm_fits(none, dpi, line(dpi), &rows, &[], 1, 2, true));
+            // No line height, no actions row, no note row, or a note row that is not a note.
+            assert!(!confirm_fits(roomy, dpi, 0, &rows, &[], 1, 2, true));
+            assert!(!confirm_fits(
+                roomy,
+                dpi,
+                line(dpi),
+                &rows,
+                &[],
+                99,
+                2,
+                true
+            ));
+            assert!(!confirm_fits(
+                roomy,
+                dpi,
+                line(dpi),
+                &rows,
+                &[],
+                1,
+                99,
+                true
+            ));
+            // Connect: the action row (7) and the note (10) with two rows between them.
+            let connect = [
+                RowKind::Header,
+                RowKind::Dual,
+                RowKind::Single,
+                RowKind::Single,
+                RowKind::Single,
+                RowKind::Single,
+                RowKind::Single,
+                RowKind::Actions,
+                RowKind::Note(3),
+                RowKind::Single,
+                RowKind::Note(6),
+                RowKind::Note(3),
+            ];
+            let laid = page(Rect::new(0, 0, roomy.w, 10_000), dpi, line(dpi), &connect);
+            let (top, bottom) = confirm_span(&laid, 7, 10).unwrap();
+            assert_eq!((top, bottom), (laid[7].label.y, laid[10].label.bottom()));
+            let exact = Rect::new(0, 0, roomy.w, bottom - top);
+            assert!(confirm_fits(
+                exact,
+                dpi,
+                line(dpi),
+                &connect,
+                &[],
+                7,
+                10,
+                true
+            ));
+            let short = Rect::new(0, 0, roomy.w, bottom - top - 1);
+            assert!(!confirm_fits(
+                short,
+                dpi,
+                line(dpi),
+                &connect,
+                &[],
+                7,
+                10,
+                true
+            ));
         }
+    }
+
+    /// UAT-11-B1: a label measured longer than its column, or a single row's value of more lines,
+    /// makes only its own row taller (never overlapping the next); with nothing measured the page
+    /// is exactly as before.
+    #[test]
+    fn measured_labels_and_values_make_only_their_rows_taller_and_never_overlap() {
+        for dpi in DPIS {
+            let area = Rect::new(0, 0, scale(420, dpi), 10_000);
+            let plain = page(area, dpi, line(dpi), &LONGEST);
+            assert_eq!(page_fitted(area, dpi, line(dpi), &LONGEST, &[]), plain);
+            let ones = [Fit::default(); 10];
+            assert_eq!(page_fitted(area, dpi, line(dpi), &LONGEST, &ones), plain);
+            let mut fits = [Fit::default(); 10];
+            fits[0] = Fit { label: 2, value: 1 }; // the header's titles
+            fits[2] = Fit { label: 3, value: 1 }; // a dual row's label
+            fits[5] = Fit { label: 1, value: 4 }; // a single row's value
+            fits[7] = Fit { label: 2, value: 2 };
+            let tall = page_fitted(area, dpi, line(dpi), &LONGEST, &fits);
+            let l = line(dpi);
+            assert_eq!(tall[0].label.h, 2 * l);
+            for value in tall[0].values.iter().flatten() {
+                assert_eq!(value.h, 2 * l);
+            }
+            assert_eq!(tall[2].label.h, 3 * l);
+            assert_eq!(tall[2].label.y, tall[2].values[0].unwrap().y);
+            assert_eq!(
+                tall[5].values[0].unwrap().h,
+                4 * l + scale(EDIT_PADDING, dpi)
+            );
+            assert_eq!(tall[7].label.h, 2 * l);
+            assert_eq!(
+                tall[7].values[0].unwrap().h,
+                2 * l + scale(EDIT_PADDING, dpi)
+            );
+            // Each row starts below everything of the row before it; none overlaps another.
+            let parts = |row: &RowRects| {
+                std::iter::once(row.label)
+                    .chain(row.values.iter().flatten().copied())
+                    .chain(row.button)
+                    .collect::<Vec<_>>()
+            };
+            for pair in tall.windows(2) {
+                let above = parts(&pair[0]).iter().map(Rect::bottom).max().unwrap();
+                for rect in parts(&pair[1]) {
+                    assert!(rect.y >= above, "{dpi}: {pair:?}");
+                }
+            }
+            for row in &tall {
+                for value in row.values.iter().flatten() {
+                    assert!(
+                        !value.overlaps(&row.label) || row.label.w == 0,
+                        "{dpi}: {row:?}"
+                    );
+                }
+            }
+            assert!(
+                content_height(&tall, area.y, dpi) > content_height(&plain, area.y, dpi),
+                "{dpi}"
+            );
+            assert_eq!(
+                content_height(&plain, area.y, dpi),
+                page_height(dpi, line(dpi), &LONGEST)
+            );
+            // The columns the dialog measures at are the ones the rows get.
+            let c = columns(area, dpi);
+            assert_eq!(plain[1].label.w, c.label_w);
+            assert_eq!(plain[1].values[0].unwrap().w, c.half_w);
+            assert_eq!(plain[5].values[0].unwrap().w, c.value_w);
+            assert_eq!(plain[0].values[0].unwrap().w, c.half_w);
+        }
+        assert_eq!(content_height(&[], 0, 96), 0);
+    }
+
+    /// UAT-11-B2: the page scrolls only when its content is taller than its area; a position is
+    /// always kept inside what can be scrolled to (after a resize, a DPI change, a shorter page).
+    #[test]
+    fn a_page_scrolls_only_when_taller_than_its_area_and_its_position_stays_inside() {
+        assert_eq!(max_scroll(500, 600), 0);
+        assert_eq!(max_scroll(600, 600), 0);
+        assert!(!needs_scroll(600, 600));
+        assert!(needs_scroll(601, 600));
+        assert_eq!(max_scroll(900, 600), 300);
+        assert_eq!(max_scroll(900, -5), 900);
+        assert_eq!(clamp_scroll(-10, 900, 600), 0);
+        assert_eq!(clamp_scroll(250, 900, 600), 250);
+        assert_eq!(clamp_scroll(400, 900, 600), 300);
+        // The area grew (maximized): the same position is moved back; the page fits: 0.
+        assert_eq!(clamp_scroll(300, 900, 800), 100);
+        assert_eq!(clamp_scroll(300, 900, 1000), 0);
+        // Scroll-bar requests.
+        use ScrollRequest::*;
+        assert_eq!(scroll_request(0, LineDown, 20, 600, 900), 20);
+        assert_eq!(scroll_request(0, LineUp, 20, 600, 900), 0);
+        assert_eq!(scroll_request(0, PageDown, 20, 600, 900), 300);
+        assert_eq!(scroll_request(100, PageDown, 20, 600, 900), 300);
+        assert_eq!(scroll_request(300, PageUp, 20, 600, 900), 0);
+        assert_eq!(scroll_request(150, Top, 20, 600, 900), 0);
+        assert_eq!(scroll_request(0, Bottom, 20, 600, 900), 300);
+        assert_eq!(scroll_request(0, To(123), 20, 600, 900), 123);
+        assert_eq!(scroll_request(0, To(9_999), 20, 600, 900), 300);
+        assert_eq!(scroll_request(100, Wheel(3), 20, 600, 900), 40);
+        assert_eq!(scroll_request(100, Wheel(-3), 20, 600, 900), 160);
+        assert_eq!(scroll_request(0, Wheel(i32::MIN), 20, 600, 900), 300);
+        // A page that fits does not move at all.
+        for request in [LineDown, PageDown, Bottom, To(50), Wheel(-10)] {
+            assert_eq!(scroll_request(0, request, 20, 600, 500), 0, "{request:?}");
+        }
+        // A page shorter than a line still moves a line at most.
+        assert_eq!(scroll_request(0, PageDown, 20, 10, 900), 20);
+    }
+
+    /// UAT-11-B2 (Tab and Shift+Tab, a confirmation's start): the least scroll that shows a span.
+    #[test]
+    fn revealing_a_span_scrolls_the_least_and_a_taller_one_shows_its_top() {
+        // Already shown: no move.
+        assert_eq!(reveal(100, 300, 150, 250, 1000), 100);
+        assert!(shows(100, 300, 150, 250));
+        assert!(shows(100, 300, 100, 400));
+        assert!(!shows(100, 300, 99, 200));
+        assert!(!shows(100, 300, 150, 401));
+        // Below: its bottom at the area's bottom. Above: its top at the area's top.
+        assert_eq!(reveal(0, 300, 350, 420, 1000), 120);
+        assert_eq!(reveal(500, 300, 100, 150, 1000), 100);
+        // Taller than the area: its top.
+        assert_eq!(reveal(0, 300, 400, 900, 1000), 400);
+        // Never past the page's end, never before its start.
+        assert_eq!(reveal(0, 300, 950, 1000, 1000), 700);
+        assert_eq!(reveal(0, 300, 990, 1000, 900), 600);
+        assert_eq!(reveal(50, 300, -10, 20, 1000), 0);
+        for (top, bottom) in [(0, 10), (290, 300), (500, 650), (980, 1000)] {
+            let at = reveal(0, 300, top, bottom, 1000);
+            assert!(shows(at, 300, top, bottom), "{top}..{bottom}");
+        }
+    }
+
+    #[test]
+    fn wheel_turns_add_up_to_lines_and_keep_what_is_left() {
+        assert_eq!(wheel_lines(120, 0, 3, 10), (3, 0));
+        assert_eq!(wheel_lines(-240, 0, 3, 10), (-6, 0));
+        // A high-resolution wheel: 40 is a line at 3 lines a notch.
+        assert_eq!(wheel_lines(30, 0, 3, 10), (0, 30));
+        assert_eq!(wheel_lines(30, 30, 3, 10), (1, 20));
+        // "A page a notch".
+        assert_eq!(wheel_lines(120, 0, u32::MAX, 12), (12, 0));
+        // Scrolling turned off.
+        assert_eq!(wheel_lines(120, 0, 0, 12), (0, 0));
     }
 
     #[test]

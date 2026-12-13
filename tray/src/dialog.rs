@@ -72,29 +72,36 @@ use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontIndirectW, DeleteObject, DrawTextW, GetDC, GetDeviceCaps, GetMonitorInfoW,
-    GetStockObject, GetTextMetricsW, InvalidateRect, MonitorFromPoint, MonitorFromWindow,
+    GetStockObject, GetTextMetricsW, MapWindowPoints, MonitorFromPoint, MonitorFromWindow,
     RedrawWindow, ReleaseDC, SelectObject, DEFAULT_GUI_FONT, DT_CALCRECT, DT_EXPANDTABS,
     DT_NOPREFIX, DT_WORDBREAK, HFONT, LOGPIXELSY, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, TEXTMETRICW,
+    MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
+    TEXTMETRICW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    LVCOLUMNW, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
-    LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
-    LVM_SETITEMTEXTW, LVN_ITEMCHANGED, NMHDR, NMLISTVIEW, TCITEMW, TCM_ADJUSTRECT, TCM_GETCURSEL,
-    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, TCN_SELCHANGING, WC_LISTVIEWW, WC_TABCONTROLW,
+    SetScrollInfo, LVCOLUMNW, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETNEXTITEM,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVN_ITEMCHANGED, NMHDR, NMLISTVIEW, TCITEMW,
+    TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, TCN_SELCHANGING,
+    WC_LISTVIEWW, WC_TABCONTROLW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateDialogIndirectParamW, CreateWindowExW, DestroyWindow, GetClientRect,
-    GetCursorPos, GetDlgItem, GetNextDlgTabItem, GetWindowLongPtrW, IsChild, LoadIconW, MoveWindow,
-    PostMessageW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, SystemParametersInfoW, BM_GETCHECK, BM_SETCHECK, DLGTEMPLATE,
-    DWLP_MSGRESULT, GWLP_USERDATA, MINMAXINFO, MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_INITDIALOG, WM_KEYDOWN, WM_NCDESTROY,
-    WM_NEXTDLGCTL, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SIZE,
+    AdjustWindowRectEx, CreateDialogIndirectParamW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    GetAncestor, GetClientRect, GetCursorPos, GetDlgItem, GetNextDlgTabItem, GetParent,
+    GetScrollInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsChild, LoadCursorW, LoadIconW, MoveWindow, PostMessageW, RegisterClassExW,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    SystemParametersInfoW, BM_GETCHECK, BM_SETCHECK, DLGTEMPLATE, DWLP_MSGRESULT, GA_ROOT,
+    GWLP_USERDATA, IDC_ARROW, MINMAXINFO, MSG, NONCLIENTMETRICSW, SB_BOTTOM, SB_LINEDOWN,
+    SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
+    SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SM_CXVSCROLL, SPI_GETNONCLIENTMETRICS,
+    SPI_GETWHEELSCROLLLINES, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_GETDLGCODE,
+    WM_GETMINMAXINFO, WM_INITDIALOG, WM_KEYDOWN, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NEXTDLGCTL,
+    WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WM_VSCROLL, WNDCLASSEXW,
 };
 
 /// Posted to the owner (the tray's hidden window): `wparam` the generation, `lparam` an `EVENT_*`.
@@ -166,10 +173,13 @@ pub mod ids {
     pub const DISCARD: i32 = 108;
     pub const NOTICE: i32 = 109;
     pub const RECOVER: i32 = 110;
+    /// UAT-11-B2: the page area that scrolls, the tab control's child and the parent of every
+    /// page's controls.
+    pub const PAGES: i32 = 111;
     /// Page `page`'s row `row`: its label (a note's text) is part 0, its values (the header's two
     /// titles) parts 1 and 2 (an editable row's draft is part 1), the name of a two-value row's
     /// second value (for screen readers) part 3, and a row's button (the target's Browse) part 4.
-    /// The page's controls are children of the tab control.
+    /// The page's controls are children of the page area (`PAGES`), the tab control's child.
     pub const fn page(page: usize, row: usize, part: usize) -> i32 {
         1000 + 100 * page as i32 + PARTS as i32 * row as i32 + part as i32
     }
@@ -181,6 +191,7 @@ pub mod ids {
     pub fn all() -> Vec<i32> {
         let mut all = vec![
             CLOSE, LIST_LABEL, LIST, TAB, STATUS, EMPTY, OK, APPLY, ADD, DISCARD, NOTICE, RECOVER,
+            PAGES,
         ];
         for (page_at, (tab, _)) in crate::dialog_model::TABS.iter().enumerate() {
             for row in 0..crate::dialog_model::rows(*tab).len() {
@@ -668,6 +679,11 @@ fn on_regeneration_button(dialog: HWND, back: bool) {
     if CONNECT_ASK.with(|slot| slot.borrow().is_some()) {
         return;
     }
+    // R2-01: carried out only as it is measured right now (as the Access page's, above).
+    if !back && with_gui(|gui| gui.regeneration_context.is_some()).unwrap_or(false) {
+        relayout(dialog);
+    }
+    let mut reveal_to = None;
     let generation = generation_of(dialog);
     let context = connect_context(generation);
     let allowed = regeneration_allowed(generation);
@@ -677,7 +693,15 @@ fn on_regeneration_button(dialog: HWND, back: bool) {
             if back || !allowed || gui.regeneration_context != context {
                 gui.confirm = None;
                 gui.regeneration_context = None;
+            } else if gui.confirm_ready()
+                && !gui.confirm_shown_now()
+                && !CONNECT_ASK.with(|slot| slot.borrow().is_some())
+            {
+                // UAT-11-B2: as on the Access page: scrolled into view, to be confirmed again.
+                gui.message = Some(t(gui.lang, Key::AdminConfirmScroll));
+                reveal_to = gui.confirm_reveal();
             } else if gui.confirm_ready() && !CONNECT_ASK.with(|slot| slot.borrow().is_some()) {
+                gui.clear_scroll_hint();
                 let context = gui
                     .regeneration_context
                     .take()
@@ -714,6 +738,9 @@ fn on_regeneration_button(dialog: HWND, back: bool) {
     .unwrap_or(Decision::Nothing);
     carry_out(dialog, decision);
     relayout(dialog);
+    if let Some(position) = reveal_to {
+        scroll_to(position);
+    }
 }
 
 pub fn admin_grant_target_matches(generation: u64, ask: &AdminAsk) -> bool {
@@ -1004,6 +1031,62 @@ static PAGE_CHANGES_DONE: AtomicU64 = AtomicU64::new(0);
 /// shown or left, or its pages' controls moved with the tab control in place. Counts the request,
 /// never that the screen is right.
 static PAGE_REPAINTS: AtomicU64 = AtomicU64::new(0);
+/// UAT-11-B3 (self-test probe): repaints of the whole window, every control and its frame
+/// included, asked for after a DPI change (`change_dpi`). Counts the request, never that the
+/// screen is right.
+static DPI_REPAINTS: AtomicU64 = AtomicU64::new(0);
+/// UAT-11-B3 (self-test probe): repaints of the instance list's own frame asked for after it was
+/// enabled or disabled (`run`; UAT11-05: the list's alone, another control's are not counted).
+/// Counts the request, never that the screen is right.
+static LIST_FRAME_REPAINTS: AtomicU64 = AtomicU64::new(0);
+/// UAT-11-B2 (self-test probe): scrolls of the page shown carried out (`scroll_to`).
+static SCROLLS: AtomicU64 = AtomicU64::new(0);
+
+/// UAT-11-B2: posted to the dialog itself after a key in it (`page_key`): the control the key
+/// gave the focus to is scrolled into view (`reveal_focus`).
+const WM_REVEAL_FOCUS: u32 = WM_APP + 31;
+/// UAT-11-B1: posted to the dialog itself when a page's texts changed (`run`): they are measured
+/// and laid out again (`relayout`), once for any number of changes.
+const WM_RELAYOUT: u32 = WM_APP + 32;
+
+thread_local! {
+    /// A `WM_RELAYOUT` is posted and not yet handled (a layout in between does its work).
+    static RELAYOUT_POSTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The page area's scroll as the last layout or scroll left it: position, the height it shows,
+/// the height of the page's content (self-test; written on the dialog's thread, read by the
+/// self-test's). A position of -1: no layout yet.
+static PAGE_SCROLL: [AtomicI32; 3] = [AtomicI32::new(-1), AtomicI32::new(0), AtomicI32::new(0)];
+
+fn publish_scroll(position: i32, view: i32, content: i32) {
+    for (slot, value) in PAGE_SCROLL.iter().zip([position, view, content]) {
+        slot.store(value, Ordering::SeqCst);
+    }
+}
+
+/// The page area's scroll now, as (position, the height it shows, the height of the page's
+/// content), from the last layout or scroll (self-test).
+pub fn page_scroll() -> Option<(i32, i32, i32)> {
+    let [position, view, content] = [0, 1, 2].map(|at| PAGE_SCROLL[at].load(Ordering::SeqCst));
+    (position >= 0 && !current().is_null()).then_some((position, view, content))
+}
+
+/// The scrolls of the page shown carried out so far (self-test).
+pub fn scrolls() -> u64 {
+    SCROLLS.load(Ordering::SeqCst)
+}
+
+/// The whole window's repaints asked for after a DPI change so far (self-test).
+pub fn dpi_repaints() -> u64 {
+    DPI_REPAINTS.load(Ordering::SeqCst)
+}
+
+/// The frame repaints of the instance list asked for so far, after it was enabled or disabled
+/// (self-test).
+pub fn list_frame_repaints() -> u64 {
+    LIST_FRAME_REPAINTS.load(Ordering::SeqCst)
+}
 
 /// The tab control's repaints asked for so far (self-test).
 pub fn page_repaints() -> u64 {
@@ -1088,13 +1171,19 @@ pub fn control(id: i32) -> HWND {
     if dialog.is_null() {
         return dialog;
     }
-    // SAFETY: looks up a child of our own dialog (or of its tab control) by id; changes nothing.
+    // SAFETY: looks up a child of our own dialog (or of its tab control, or of its page area) by
+    // id; changes nothing.
     unsafe {
         let direct = GetDlgItem(dialog, id);
         if !direct.is_null() {
             return direct;
         }
-        GetDlgItem(GetDlgItem(dialog, ids::TAB), id)
+        let tab = GetDlgItem(dialog, ids::TAB);
+        let in_tab = GetDlgItem(tab, id);
+        if !in_tab.is_null() {
+            return in_tab;
+        }
+        GetDlgItem(GetDlgItem(tab, ids::PAGES), id)
     }
 }
 
@@ -1540,6 +1629,18 @@ unsafe extern "system" fn dialog_proc(
             relayout(dialog);
             1
         }
+        WM_RELAYOUT => {
+            if RELAYOUT_POSTED.with(Cell::get) && !DYING.with(Cell::get) {
+                relayout(dialog);
+            }
+            1
+        }
+        WM_REVEAL_FOCUS => {
+            if !DYING.with(Cell::get) {
+                reveal_focus();
+            }
+            1
+        }
         WM_GETMINMAXINFO => {
             let Some(dpi) = with_gui(|gui| gui.dpi) else {
                 return 0;
@@ -1774,6 +1875,25 @@ struct Gui {
     laid_out_confirming: bool,
     placed_tab: Option<Rect>,
     placed: HashMap<usize, Rect>,
+    /// UAT-11-B2: the page area (the pages' controls' parent, inside the tab control), how far the
+    /// page shown is scrolled, the height the area shows and the height the page's content needs
+    /// (both from the last layout), and what is left of the wheel's last turns.
+    pages_host: HWND,
+    scroll: i32,
+    view_h: i32,
+    content_h: i32,
+    wheel_carry: i32,
+    /// UAT-11-B2: what a confirmation must show at once (its action row to the bottom of its
+    /// note), in the page's content coordinates, from the last layout; `None` when there is no
+    /// confirmation (or it could not be laid out).
+    confirm_span: Option<(i32, i32)>,
+    /// The control a keyboard focus change was last revealed for (`reveal_focus`).
+    revealed: usize,
+    /// The page shown's controls where its content puts them (not scrolled), from the last layout:
+    /// a scroll moves them by its position, without measuring again (`scroll_to`).
+    shown_rects: Vec<(HWND, Rect)>,
+    /// The content width each page was laid out for last (`relayout` measures it there first).
+    page_widths: Vec<i32>,
 }
 
 /// The state of a check box.
@@ -1856,6 +1976,128 @@ impl Gui {
             && self.confirm_measured.as_deref() == Some(self.admin_confirmation_text().as_str())
     }
 
+    /// UAT-11-B2: the confirmation's action row and its whole note are shown at once now (at the
+    /// page's scroll, from the last layout). Not known is "not shown" (fail closed).
+    fn confirm_in_view(&self) -> bool {
+        self.confirm.is_some()
+            && self
+                .confirm_span
+                .is_some_and(|(top, bottom)| layout::shows(self.scroll, self.view_h, top, bottom))
+    }
+
+    /// UAT11-02: the confirmation is shown on the screen now, as the window's own state tells, and
+    /// not only at the page's scroll: the dialog is shown and not minimized; the tab control shows
+    /// the confirmation's page (the page the dialog keeps, and the tab Windows has selected); the
+    /// note and Execute and Back are shown (each with every ancestor: `IsWindowVisible`) and lie
+    /// inside the page area; the note holds the confirmation's text, in the dialog's font, every
+    /// line of it shown. Anything that cannot be asked or does not answer: not shown (fail
+    /// closed). Windows of other applications above it are not looked at.
+    fn confirm_shown_now(&self) -> bool {
+        self.confirm_in_view() && self.confirm_on_screen()
+    }
+
+    /// The confirmation's page, note, Execute and Back.
+    fn confirm_controls(&self) -> Option<(usize, HWND, HWND, HWND)> {
+        if self.regeneration_context.is_some() {
+            let rows = self.pages.get(CONNECT_PAGE)?;
+            let actions = rows.get(CONNECT_ACTIONS)?;
+            let note = rows.get(CONNECT_CONFIRM_NOTE)?.label;
+            Some((CONNECT_PAGE, note, actions.button, actions.label))
+        } else {
+            let rows = self.pages.get(ACCESS_PAGE)?;
+            let actions = rows.get(ADMIN_ACTIONS_ROW)?;
+            let note = rows.get(ADMIN_NOTE_ROW)?.label;
+            Some((ACCESS_PAGE, note, actions.label, actions.values[0]))
+        }
+    }
+
+    fn confirm_on_screen(&self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, WM_GETFONT};
+        let Some((page, note, execute, back)) = self.confirm_controls() else {
+            return false;
+        };
+        let controls = [note, execute, back];
+        if self.confirm.is_none()
+            || self.page != page
+            || self.tab.is_null()
+            || self.pages_host.is_null()
+            || controls.iter().any(|hwnd| hwnd.is_null())
+        {
+            return false;
+        }
+        // SAFETY: questions about our own windows; the rectangles are ours.
+        unsafe {
+            let dialog = GetAncestor(self.tab, GA_ROOT);
+            if dialog.is_null()
+                || IsWindowVisible(dialog) == 0
+                || IsIconic(dialog) != 0
+                || SendMessageW(self.tab, TCM_GETCURSEL, 0, 0) != page as isize
+                || controls.iter().any(|hwnd| IsWindowVisible(*hwnd) == 0)
+            {
+                return false;
+            }
+            // The page area's client rectangle on the screen; each control's rectangle inside it.
+            let mut area = RECT::default();
+            if GetClientRect(self.pages_host, &mut area) == 0 || area.right <= 0 || area.bottom <= 0
+            {
+                return false;
+            }
+            let mut corners = [
+                POINT { x: 0, y: 0 },
+                POINT {
+                    x: area.right,
+                    y: area.bottom,
+                },
+            ];
+            windows_sys::Win32::Foundation::SetLastError(0);
+            if MapWindowPoints(
+                self.pages_host,
+                std::ptr::null_mut(),
+                corners.as_mut_ptr(),
+                2,
+            ) == 0
+                && windows_sys::Win32::Foundation::GetLastError() != 0
+            {
+                return false;
+            }
+            for hwnd in controls {
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect) == 0
+                    || rect.right <= rect.left
+                    || rect.bottom <= rect.top
+                    || rect.left < corners[0].x
+                    || rect.top < corners[0].y
+                    || rect.right > corners[1].x
+                    || rect.bottom > corners[1].y
+                {
+                    return false;
+                }
+            }
+            SendMessageW(note, WM_GETFONT, 0, 0) as HFONT == self.font.handle
+                && window_text(note) == self.admin_confirmation_text()
+                && shows_whole(note)
+        }
+    }
+
+    /// The scroll that shows the confirmation's action row and whole note (`None` without one).
+    fn confirm_reveal(&self) -> Option<i32> {
+        let (top, bottom) = self.confirm_span?;
+        Some(layout::reveal(
+            self.scroll,
+            self.view_h,
+            top,
+            bottom,
+            self.content_h,
+        ))
+    }
+
+    /// The request to scroll a confirmation into view is done with once it is carried out.
+    fn clear_scroll_hint(&mut self) {
+        if self.message.as_deref() == Some(t(self.lang, Key::AdminConfirmScroll).as_str()) {
+            self.message = None;
+        }
+    }
+
     /// R2-06: `id` is an instance of the saved settings the dialog's snapshot was made from (one
     /// the manager still lists after it left the settings, e.g. while it stops, is not).
     fn saved_in_basis(&self, id: &str) -> bool {
@@ -1922,7 +2164,13 @@ impl Gui {
                 &confirm.saved_target,
                 self.admin_view().map(|view| &view.state),
             ),
-            AdminAction::Withdraw => fill(self.lang, Key::AdminConfirmRevoke, &[("name", name)]),
+            // UAT11-01: the saved vault the withdrawal is matched against (`confirmation_matches`,
+            // and the selection the tray checks before it sends), shown in full like the others.
+            AdminAction::Withdraw => fill(
+                self.lang,
+                Key::AdminConfirmRevoke,
+                &[("name", name), ("target", &confirm.saved_target)],
+            ),
             AdminAction::Delete => fill(
                 self.lang,
                 Key::DeleteConfirm,
@@ -2588,11 +2836,13 @@ fn run(plan: Plan) {
         // SAFETY: a message to our own tab control (it sends no notification for it).
         unsafe { SendMessageW(tab, TCM_SETCURSEL, page, 0) };
     }
+    let texts_on: Vec<HWND> = plan.texts.iter().map(|(hwnd, _)| *hwnd).collect();
     for (hwnd, text) in plan.texts {
         let text = wide(&text);
         // SAFETY: one of our own controls; the text lives for the call.
         unsafe { SetWindowTextW(hwnd, text.as_ptr()) };
     }
+    relayout_for_texts(&texts_on);
     for (hwnd, on) in plan.checks {
         // SAFETY: one of our own check boxes.
         unsafe { SendMessageW(hwnd, BM_SETCHECK, usize::from(on) * BST_CHECKED, 0) };
@@ -2604,7 +2854,29 @@ fn run(plan: Plan) {
     let disabled_any = plan.enables.iter().any(|(_, on)| !on);
     for (hwnd, on) in plan.enables {
         // SAFETY: one of our own controls.
-        unsafe { EnableWindow(hwnd, i32::from(on)) };
+        let was_disabled = unsafe { EnableWindow(hwnd, i32::from(on)) } != 0;
+        // UAT-11-B3: enabling or disabling repaints a control's client area only; its frame (the
+        // list's themed border, drawn for the state it has) kept the old state's colour until the
+        // window was painted again. A control whose state changed has its frame marked to be
+        // painted again (at the next WM_PAINT; nothing painted here).
+        if was_disabled == on {
+            // SAFETY: one of our own controls; no rectangle or region (the whole of it).
+            let asked = unsafe {
+                RedrawWindow(
+                    hwnd,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    RDW_INVALIDATE | RDW_FRAME,
+                )
+            } != 0;
+            // SAFETY: a question about one of our own controls.
+            if asked
+                && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(hwnd) }
+                    == ids::LIST
+            {
+                LIST_FRAME_REPAINTS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
     if let (true, Some((dialog, list))) = (disabled_any, plan.fallback) {
         // A focus left on a control just disabled (Apply, while its save runs) goes to the list,
@@ -2633,6 +2905,25 @@ fn run(plan: Plan) {
     });
     if expired {
         clear_connect();
+    }
+}
+
+/// UAT-11-B1: a page's texts changed (a value, a note): its rows may need other heights, so the
+/// page is measured and laid out again, after this message (posted once for any number of
+/// changes; a layout before it is handled does its work).
+fn relayout_for_texts(changed: &[HWND]) {
+    let Some((dialog, host)) = with_gui(|gui| (gui.dialog, gui.pages_host)) else {
+        return;
+    };
+    // SAFETY: questions about our own controls.
+    let on_page = changed
+        .iter()
+        .any(|hwnd| !hwnd.is_null() && unsafe { GetParent(*hwnd) } == host);
+    if on_page && !RELAYOUT_POSTED.with(|posted| posted.replace(true)) {
+        // SAFETY: a message to our own dialog, handled by its procedure.
+        if unsafe { PostMessageW(dialog, WM_RELAYOUT, 0, 0) } == 0 {
+            RELAYOUT_POSTED.with(|posted| posted.set(false));
+        }
     }
 }
 
@@ -2953,6 +3244,7 @@ fn on_admin_button(dialog: HWND, button: usize) {
     if button == 0 && with_gui(|gui| gui.confirm.is_some()).unwrap_or(false) {
         relayout(dialog);
     }
+    let mut reveal_to = None;
     let decision = with_gui(|gui| {
         if gui.regeneration_context.is_some() {
             return Decision::Nothing;
@@ -2992,10 +3284,20 @@ fn on_admin_button(dialog: HWND, button: usize) {
                 0 if !gui.confirm_ready() => {
                     gui.message = Some(t(gui.lang, Key::AdminConfirmResize));
                 }
+                // UAT-11-B2: it fits, but the page is scrolled so that the action row and the
+                // whole note are not shown at once now: nothing is asked for; they are scrolled
+                // into view, to be confirmed again. UAT11-02: nor while the window does not
+                // show them now (hidden, minimized, another page, a control hidden or outside the
+                // page area, the note not whole): checked here, whatever the button's state.
+                0 if !gui.confirm_shown_now() => {
+                    gui.message = Some(t(gui.lang, Key::AdminConfirmScroll));
+                    reveal_to = gui.confirm_reveal();
+                }
                 0 if confirm.generation == generation
                     && confirmation_matches(&confirm, &id, &target, revision, epoch)
                     && gui.saved_in_basis(&id) =>
                 {
+                    gui.clear_scroll_hint();
                     if confirm.action == AdminAction::Delete
                         && (gui.page != ACCESS_PAGE || !gui.deletion_allowed(&id))
                     {
@@ -3079,6 +3381,9 @@ fn on_admin_button(dialog: HWND, button: usize) {
     .unwrap_or(Decision::Nothing);
     carry_out(dialog, decision);
     relayout(dialog);
+    if let Some(position) = reveal_to {
+        scroll_to(position);
+    }
 }
 
 /// Cancel, Esc or the close button (Slice 2C-4): unsaved changes are thrown away only when Cancel
@@ -3498,7 +3803,7 @@ pub fn page_key(message: &MSG) -> bool {
         GetKeyState, VK_CONTROL, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_TAB,
     };
     let dialog = current();
-    if dialog.is_null() || message.message != WM_KEYDOWN {
+    if dialog.is_null() || (message.message != WM_KEYDOWN && message.message != WM_SYSKEYDOWN) {
         return false;
     }
     // SAFETY: questions about our own windows and the keyboard state of this thread.
@@ -3509,6 +3814,15 @@ pub fn page_key(message: &MSG) -> bool {
             GetKeyState(i32::from(VK_SHIFT)) < 0,
         )
     };
+    // UAT-11-B2: once the key has done its work (Tab, Shift+Tab, a mnemonic, an arrow), the
+    // control with the focus is scrolled into view (`reveal_focus`, after this message).
+    if ours {
+        // SAFETY: a message to our own dialog, handled by its procedure.
+        unsafe { PostMessageW(dialog, WM_REVEAL_FOCUS, 0, 0) };
+    }
+    if message.message != WM_KEYDOWN {
+        return false;
+    }
     let key = message.wParam as u16;
     let forward = match key {
         k if k == VK_TAB => !shift,
@@ -3591,6 +3905,11 @@ fn on_page_change() {
         }
         if let Ok(page) = usize::try_from(page) {
             if page < TABS.len() {
+                // UAT-11-B2: a page shown starts at its top (no scroll of another page's).
+                if gui.page != page {
+                    gui.scroll = 0;
+                    gui.wheel_carry = 0;
+                }
                 gui.page = page;
             }
         }
@@ -3610,6 +3929,10 @@ fn on_page_change() {
         } else {
             clear_connect();
             run(plan);
+            // UAT-11-B2: the page shown gets its own scroll bar (its height, not the last page's).
+            if let Some(dialog) = with_gui(|gui| gui.dialog) {
+                relayout(dialog);
+            }
         }
     }
 }
@@ -3685,6 +4008,16 @@ mod api {
         // SAFETY: as documented; a null or foreign window gives 0.
         let dpi = unsafe { call(hwnd) };
         (dpi != 0).then_some(dpi)
+    }
+
+    pub fn system_metric_for_dpi(index: i32, dpi: u32) -> Option<i32> {
+        let found = user32(b"GetSystemMetricsForDpi\0")?;
+        // SAFETY: the documented signature of GetSystemMetricsForDpi (Windows 10 1607).
+        let call: unsafe extern "system" fn(i32, u32) -> i32 =
+            unsafe { std::mem::transmute::<Found, _>(found) };
+        // SAFETY: as documented; an unknown index gives 0.
+        let value = unsafe { call(index, dpi) };
+        (value > 0).then_some(value)
     }
 
     pub fn nonclient_metrics_for_dpi(
@@ -3775,15 +4108,9 @@ fn work_area(hwnd: HWND) -> Option<Rect> {
     }
 }
 
-/// How many lines `text` takes when wrapped at `width` in `font` (as a static wraps it), at least
-/// `least` (review round 1, S2C3-05: a note is laid out for its measured height, never cut). `least`
-/// when it cannot be measured.
-fn lines_needed(hwnd: HWND, font: HFONT, text: &str, width: i32, line_px: i32, least: u8) -> u8 {
-    measured_lines(hwnd, font, text, width, line_px, least).unwrap_or(least)
-}
-
-/// The lines `text` needs at `width`, or `None` when it could not be measured (no width, no line
-/// height, no DC, or nothing drawn): R2-01, an unmeasured confirmation is never carried out.
+/// The lines `text` needs at `width` as a static wraps it (a label, a header's title: UAT-11-B1),
+/// or `None` when it could not be measured (no width, no line height, no DC, or nothing drawn).
+/// The notes, the confirmation's among them, are counted by their edits (`edit_lines`).
 fn measured_lines(
     hwnd: HWND,
     font: HFONT,
@@ -3870,8 +4197,12 @@ fn make_font(dpi: u32) -> Font {
 fn free_font(font: Font) {
     if font.owned {
         // SAFETY: a font this module made, no longer used by any control.
-        unsafe { DeleteObject(font.handle as _) };
-        FONTS_OWNED.fetch_sub(1, Ordering::SeqCst);
+        let deleted = unsafe { DeleteObject(font.handle as _) } != 0;
+        // UAT11-03: counted as gone only once Windows deleted it; a font it could not delete stays
+        // counted (the self-test's count of fonts left then shows it), never taken as freed.
+        if deleted {
+            FONTS_OWNED.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -4005,6 +4336,15 @@ fn build(dialog: HWND, lang: Lang) -> Result<(), ()> {
         laid_out_confirming: false,
         placed_tab: None,
         placed: HashMap::new(),
+        pages_host: made.pages_host,
+        scroll: 0,
+        view_h: 0,
+        content_h: 0,
+        wheel_carry: 0,
+        confirm_span: None,
+        revealed: 0,
+        shown_rects: Vec::new(),
+        page_widths: Vec::new(),
     };
     let (font_handle, controls) = (gui.font.handle, gui.controls());
     GUI.with(|slot| *slot.borrow_mut() = Some(gui));
@@ -4039,6 +4379,7 @@ struct Made {
     discard: HWND,
     recover: HWND,
     tab: HWND,
+    pages_host: HWND,
     empty: HWND,
     pages: Vec<Vec<PageRow>>,
     editors: Vec<(HWND, Field)>,
@@ -4066,6 +4407,17 @@ unsafe extern "system" fn tab_proc(
             unsafe { SendMessageW(data as HWND, WM_COMMAND, wparam, lparam) };
             0
         }
+        // UAT-11-B2: the wheel over the row of tabs scrolls the page shown.
+        WM_MOUSEWHEEL => {
+            // SAFETY: a query about our own tab control's child, and a message to it.
+            unsafe {
+                let host = GetDlgItem(hwnd, ids::PAGES);
+                if !host.is_null() {
+                    SendMessageW(host, WM_MOUSEWHEEL, wparam, lparam);
+                }
+            }
+            0
+        }
         WM_NCDESTROY => {
             // SAFETY: our own subclass of this window, still alive during WM_NCDESTROY.
             unsafe { RemoveWindowSubclass(hwnd, Some(tab_proc), TAB_SUBCLASS_ID) };
@@ -4079,6 +4431,136 @@ unsafe extern "system" fn tab_proc(
 
 /// The id of the dialog's subclass of its tab control.
 const TAB_SUBCLASS_ID: usize = 0x4D44;
+
+/// UAT-11-B2: the class of the page area, the window inside the tab control's page area that holds
+/// every page's controls and scrolls them (Windows' own vertical scroll bar). It is never
+/// disabled (UAT-06-B2: a disabled parent would take the mouse from its controls), takes no focus
+/// and no Tab stop of its own (`WS_EX_CONTROLPARENT`: Tab goes into its controls).
+const PAGES_CLASS: &str = "Memocampus.SettingsPages";
+
+/// Registers the page area's class once in the process (a second registration of the same class,
+/// a later window's, is refused by Windows and is no failure).
+fn pages_class() -> Vec<u16> {
+    let name = wide(PAGES_CLASS);
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        // SAFETY: a class of this module with a procedure of this module; the name is copied by
+        // Windows; the brush is a system colour (never deleted).
+        unsafe {
+            let class = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(pages_proc),
+                hInstance: GetModuleHandleW(std::ptr::null()),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+                // COLOR_BTNFACE + 1: the colour the pages' statics and read-only edits are drawn on.
+                hbrBackground: (15 + 1) as _,
+                lpszClassName: name.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            RegisterClassExW(&class);
+        }
+    });
+    name
+}
+
+/// The page area's procedure: its controls' notifications go to the dialog (as the tab control's
+/// subclass does, `tab_proc`); its scroll bar and the mouse wheel scroll the page shown.
+unsafe extern "system" fn pages_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> isize {
+    match msg {
+        WM_COMMAND => {
+            // SAFETY: the dialog this window is in (its root), alive while its child is.
+            unsafe { SendMessageW(GetAncestor(hwnd, GA_ROOT), WM_COMMAND, wparam, lparam) };
+            0
+        }
+        WM_VSCROLL => {
+            let request = match (wparam & 0xFFFF) as i32 {
+                SB_LINEUP => layout::ScrollRequest::LineUp,
+                SB_LINEDOWN => layout::ScrollRequest::LineDown,
+                SB_PAGEUP => layout::ScrollRequest::PageUp,
+                SB_PAGEDOWN => layout::ScrollRequest::PageDown,
+                SB_TOP => layout::ScrollRequest::Top,
+                SB_BOTTOM => layout::ScrollRequest::Bottom,
+                SB_THUMBTRACK | SB_THUMBPOSITION => {
+                    // The 32-bit position (the message's own is 16 bits).
+                    // SAFETY: a query about our own window's scroll bar into a struct of ours.
+                    let mut info: SCROLLINFO = unsafe { std::mem::zeroed() };
+                    info.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+                    info.fMask = SIF_TRACKPOS;
+                    if unsafe { GetScrollInfo(hwnd, SB_VERT, &mut info) } == 0 {
+                        return 0;
+                    }
+                    layout::ScrollRequest::To(info.nTrackPos)
+                }
+                _ => return 0,
+            };
+            scroll_page(request);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = i32::from(((wparam >> 16) & 0xFFFF) as u16 as i16);
+            scroll_wheel(delta);
+            0
+        }
+        // A multiline edit in a dialog tells its parent of Esc with WM_CLOSE: it is the dialog's
+        // (as Cancel, `on_cancel`), never this window's own end (the default would destroy it,
+        // and every page's control with it).
+        WM_CLOSE => {
+            // SAFETY: the dialog this window is in (its root), alive while its child is.
+            unsafe { PostMessageW(GetAncestor(hwnd, GA_ROOT), WM_CLOSE, 0, 0) };
+            0
+        }
+        // SAFETY: the default handling of a window of our class.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// UAT-11-B1/B2: a read-only edit of more lines (a note, a single row's value that wraps, the
+/// applied Host names). A multiline edit asks a dialog for every key (`DLGC_WANTALLKEYS`): Tab,
+/// Shift+Tab, Enter and Esc would stay in it and do nothing (nothing can be typed there), so they
+/// are left to the dialog, as a one-line value leaves them (the arrows and the selection keys
+/// stay the edit's, to read and select its text). With `WHEEL_TO_PAGE` as its data (one with no
+/// scroll bar of its own), the wheel over it scrolls the page (it would take it and do nothing
+/// with it); one with a scroll bar of its own keeps the wheel.
+unsafe extern "system" fn wheel_to_page(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    data: usize,
+) -> isize {
+    const DLGC_WANTTAB: isize = 0x2;
+    const DLGC_WANTALLKEYS: isize = 0x4;
+    match msg {
+        WM_GETDLGCODE => {
+            // SAFETY: the next handler of the chain (the edit's own procedure).
+            let code = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            code & !(DLGC_WANTALLKEYS | DLGC_WANTTAB)
+        }
+        WM_MOUSEWHEEL if data == WHEEL_TO_PAGE => {
+            // SAFETY: our own control's parent, the page area.
+            unsafe { SendMessageW(GetParent(hwnd), WM_MOUSEWHEEL, wparam, lparam) };
+            0
+        }
+        WM_NCDESTROY => {
+            // SAFETY: our own subclass of this window, still alive during WM_NCDESTROY.
+            unsafe { RemoveWindowSubclass(hwnd, Some(wheel_to_page), WHEEL_SUBCLASS_ID) };
+            // SAFETY: the next handler of the chain.
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+        // SAFETY: the next handler of the chain (the edit's own procedure).
+        _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+    }
+}
+
+const WHEEL_SUBCLASS_ID: usize = 0x4D45;
+/// `wheel_to_page`'s data for an edit with no scroll bar of its own.
+const WHEEL_TO_PAGE: usize = 1;
 
 /// Makes the window's controls, in their tab order: the list's label and the list, the tab control
 /// with its pages' controls (their parent, so that they are drawn on it and Tab goes through them
@@ -4098,6 +4580,19 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
             edit,
             "",
             WS_TABSTOP | ES_READONLY | ES_AUTOHSCROLL | extra,
+            WS_EX_CLIENTEDGE,
+            id,
+        ))
+    };
+    // UAT-11-B1: a single row's read-only value: it wraps (no horizontal scrolling), as many lines
+    // high as its text takes (`relayout`), so a long value (a path, a state's explanation) is
+    // shown whole. A Tab stop, as the one-line value it replaces.
+    let wrapping = |parent: HWND, id: i32| {
+        made(child(
+            parent,
+            edit,
+            "",
+            WS_TABSTOP | ES_READONLY | ES_MULTILINE,
             WS_EX_CLIENTEDGE,
             id,
         ))
@@ -4183,6 +4678,25 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
             return None;
         }
     }
+    // UAT-11-B2: the page area, inside the tab control's page area (placed by `relayout`), the
+    // parent of every page's controls: it scrolls them when a page is taller than it.
+    let class = pages_class();
+    let host = made(child(
+        tab,
+        class.as_ptr(),
+        "",
+        WS_VISIBLE | WS_CLIPCHILDREN,
+        WS_EX_CONTROLPARENT,
+        ids::PAGES,
+    ))?;
+    // UAT-11-B1: a note, and a single row's read-only value, wrap (a long path, a word longer
+    // than the line, too) and are as high as the lines they take (`relayout` counts them with the
+    // control itself); the wheel over them scrolls the page.
+    let wraps = |hwnd: HWND| {
+        // SAFETY: a subclass of our own edit, on its thread; removed when it goes.
+        unsafe { SetWindowSubclass(hwnd, Some(wheel_to_page), WHEEL_SUBCLASS_ID, WHEEL_TO_PAGE) };
+        hwnd
+    };
     let null: HWND = std::ptr::null_mut();
     let mut pages = Vec::with_capacity(TABS.len());
     for (page_at, (tab_kind, _)) in TABS.iter().enumerate() {
@@ -4194,7 +4708,7 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                 RowKind::Actions if page_at == CONNECT_PAGE => {
                     let make = |part, key| {
                         made(child(
-                            tab,
+                            host,
                             button,
                             &t(lang, key),
                             WS_TABSTOP | BS_PUSHBUTTON,
@@ -4213,7 +4727,7 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                 }
                 RowKind::Actions => PageRow {
                     label: made(child(
-                        tab,
+                        host,
                         button,
                         &t(lang, Key::AdminRefresh),
                         WS_TABSTOP | BS_PUSHBUTTON,
@@ -4222,7 +4736,7 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                     ))?,
                     values: [
                         made(child(
-                            tab,
+                            host,
                             button,
                             &t(lang, Key::AdminGrant),
                             WS_TABSTOP | BS_PUSHBUTTON,
@@ -4230,7 +4744,7 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                             id(1),
                         ))?,
                         made(child(
-                            tab,
+                            host,
                             button,
                             &t(lang, Key::AdminRevoke),
                             WS_TABSTOP | BS_PUSHBUTTON,
@@ -4242,7 +4756,7 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                     second_name: null,
                     edit: None,
                     button: made(child(
-                        tab,
+                        host,
                         button,
                         &t(lang, Key::DeleteInstance),
                         WS_TABSTOP | BS_PUSHBUTTON,
@@ -4254,17 +4768,12 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                     label: null,
                     values: [
                         label(
-                            tab,
+                            host,
                             &t(lang, row.label.unwrap_or(Key::DialogColumnSaved)),
                             id(1),
-                            SS_ENDELLIPSIS,
+                            0,
                         )?,
-                        label(
-                            tab,
-                            &t(lang, Key::DialogColumnApplied),
-                            id(2),
-                            SS_ENDELLIPSIS,
-                        )?,
+                        label(host, &t(lang, Key::DialogColumnApplied), id(2), 0)?,
                     ],
                     holds_values: false,
                     second_name: null,
@@ -4274,9 +4783,9 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                 // The server's start with the tray: a check box, named by its own text (its
                 // row's label is left empty, so it is not said twice).
                 RowKind::Single if row.edit == Some(Field::ServerAutostart) => {
-                    let caption = label(tab, "", id(0), SS_ENDELLIPSIS)?;
+                    let caption = label(host, "", id(0), SS_ENDELLIPSIS)?;
                     let check = made(child(
-                        tab,
+                        host,
                         button,
                         &text,
                         WS_TABSTOP | BS_AUTOCHECKBOX,
@@ -4294,8 +4803,8 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                     }
                 }
                 RowKind::Single => PageRow {
-                    label: label(tab, &text, id(0), SS_ENDELLIPSIS)?,
-                    values: [value(tab, id(1), 0)?, null],
+                    label: label(host, &text, id(0), 0)?,
+                    values: [wraps(wrapping(host, id(1))?), null],
                     holds_values: true,
                     second_name: null,
                     edit: None,
@@ -4306,19 +4815,19 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                     // one), the first control after it; the second value gets its own name, a
                     // static of no size just before it; then the row's button.
                     let lines = matches!(row.kind, RowKind::TallDual(_));
-                    let caption = label(tab, &text, id(0), SS_ENDELLIPSIS)?;
+                    let caption = label(host, &text, id(0), 0)?;
                     let first = match row.edit {
                         Some(field) => {
-                            let control = editable(tab, id(1), lines)?;
+                            let control = editable(host, id(1), lines)?;
                             editors.push((control, field));
                             control
                         }
-                        None => value(tab, id(1), 0)?,
+                        None => value(host, id(1), 0)?,
                     };
                     let applied_name = fill(lang, Key::DialogAppliedOf, &[("field", &text)]);
-                    let second_name = label(tab, &applied_name, id(3), 0)?;
+                    let second_name = label(host, &applied_name, id(3), 0)?;
                     let second = value(
-                        tab,
+                        host,
                         id(2),
                         if lines {
                             ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL
@@ -4326,9 +4835,17 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                             0
                         },
                     )?;
+                    if lines {
+                        // The applied Host names: read only, of more lines, with a scroll bar of
+                        // its own (it keeps the wheel): Tab goes on from it (`wheel_to_page`).
+                        // SAFETY: a subclass of our own edit, on its thread; removed when it goes.
+                        unsafe {
+                            SetWindowSubclass(second, Some(wheel_to_page), WHEEL_SUBCLASS_ID, 0)
+                        };
+                    }
                     let row_button = if row.kind == RowKind::DualButton {
                         made(child(
-                            tab,
+                            host,
                             button,
                             &t(lang, Key::DialogBrowse),
                             WS_TABSTOP | BS_PUSHBUTTON,
@@ -4348,7 +4865,14 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
                     }
                 }
                 RowKind::Note(_) => PageRow {
-                    label: label(tab, &text, id(0), 0)?,
+                    label: wraps(made(child(
+                        host,
+                        edit,
+                        &text,
+                        ES_READONLY | ES_MULTILINE,
+                        0,
+                        id(0),
+                    ))?),
                     values: [null, null],
                     holds_values: false,
                     second_name: null,
@@ -4360,7 +4884,7 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
         }
         pages.push(rows);
     }
-    let empty = label(tab, "", ids::EMPTY, 0)?;
+    let empty = label(host, "", ids::EMPTY, 0)?;
     // In the tab order after the pages (Tab goes from the list into the page shown): Add and the
     // taking back (under the list), the draft's line, the status line, OK, Cancel and Apply.
     let add = push(dialog, &t(lang, Key::DialogAdd), ids::ADD)?;
@@ -4382,6 +4906,7 @@ fn make_controls(dialog: HWND, lang: Lang) -> Option<Made> {
         discard,
         recover,
         tab,
+        pages_host: host,
         empty,
         pages,
         editors,
@@ -4399,8 +4924,16 @@ fn move_to(hwnd: HWND, rect: Rect) {
 }
 
 /// Lays every control out for the window's client area and DPI now (`dialog_layout`).
+///
+/// UAT-11-B1/B2: the frame (the list, the tab control, the bottom lines) is laid out for the
+/// client area as before; the pages' controls are laid out in the page area (`PAGES`) for its
+/// width only, each row as high as its texts need (measured: a label or a header's title that
+/// wraps, a note and a single row's read-only value counted in lines by the edit itself), and the
+/// page shown scrolls when it is taller than the area (Windows' own scroll bar, shown only then;
+/// the width it takes is taken from the page's).
 fn relayout(dialog: HWND) {
-    let Some((dpi, line_px, frame_controls, tab, list)) = with_gui(|gui| {
+    RELAYOUT_POSTED.with(|posted| posted.set(false));
+    let Some((dpi, line_px, frame_controls, tab, list, host)) = with_gui(|gui| {
         (
             gui.dpi,
             gui.line_px,
@@ -4419,6 +4952,7 @@ fn relayout(dialog: HWND) {
             ],
             gui.tab,
             gui.list,
+            gui.pages_host,
         )
     }) else {
         return;
@@ -4442,7 +4976,7 @@ fn relayout(dialog: HWND) {
     ]) {
         move_to(hwnd, rect);
     }
-    // The page area of the tab control, in its own client coordinates (the pages' parent).
+    // The page area of the tab control, in its own client coordinates: the page area's place.
     let mut area = RECT {
         left: 0,
         top: 0,
@@ -4457,104 +4991,231 @@ fn relayout(dialog: HWND) {
         area.right - area.left,
         area.bottom - area.top,
     );
-    // Each note as high as its text needs at this width and font (measured: a note is never cut,
-    // whatever the language, the DPI or the text size; its rows' kind is the least).
-    let Some((font, lang, admin_note, regenerate)) = with_gui(|gui| {
-        (
-            gui.font.handle,
-            gui.lang,
-            gui.admin_confirmation_text(),
-            gui.regeneration_context.is_some(),
-        )
+    move_to(host, display);
+    let view_h = display.h;
+    let Some(state) = with_gui(|gui| LayoutState {
+        font: gui.font.handle,
+        admin_note: gui.admin_confirmation_text(),
+        regenerate: gui.regeneration_context.is_some(),
+        confirming: gui.confirm.is_some(),
+        was_confirming: gui.laid_out_confirming,
+        has_selection: gui.has_selection(),
+        page: gui.page,
+        scroll: gui.scroll,
+        widths: gui.page_widths.clone(),
+        pages: gui
+            .pages
+            .iter()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| (row.label, row.values, row.edit))
+                    .collect()
+            })
+            .collect(),
     }) else {
         return;
     };
-    let note_width = display.w - 2 * layout::scale(layout::PAGE_PADDING, dpi);
-    // R2-01: whether the Access page's confirmation note was really measured (a width of zero or
-    // less, no DC, or nothing drawn is "not measured": its confirmation is not carried out).
-    let mut admin_note_measured = false;
-    let kinds: Vec<Vec<RowKind>> = TABS
-        .iter()
-        .map(|(tab_kind, _)| {
-            model::rows(*tab_kind)
-                .iter()
-                .enumerate()
-                .map(|(at, row)| match (row.kind, row.label) {
-                    (RowKind::Note(least), Some(key)) => {
-                        if (!regenerate && *tab_kind == model::Tab::Access && at == ADMIN_NOTE_ROW)
-                            || (regenerate
-                                && *tab_kind == model::Tab::Connect
-                                && at == CONNECT_CONFIRM_NOTE)
-                        {
-                            let measured = if fault::take(Fault::ConfirmNoteUnmeasured) {
-                                None // as when no DC can be had, or nothing is drawn
-                            } else {
-                                measured_lines(
-                                    dialog,
-                                    font,
-                                    &admin_note,
-                                    note_width,
-                                    line_px,
-                                    least,
-                                )
-                            };
-                            admin_note_measured = measured.is_some();
-                            RowKind::Note(measured.unwrap_or(least))
-                        } else {
-                            RowKind::Note(lines_needed(
-                                dialog,
-                                font,
-                                &t(lang, key),
-                                note_width,
-                                line_px,
-                                least,
-                            ))
-                        }
+    // R2-01: the confirmation's note is measured with the text it is to show (put on it now, as
+    // the plan would: the notice of this change is ours and ignored), never with what it showed.
+    let confirmation_page = if state.regenerate {
+        CONNECT_PAGE
+    } else {
+        ACCESS_PAGE
+    };
+    let (action_row, note_row) = if state.regenerate {
+        (CONNECT_ACTIONS, CONNECT_CONFIRM_NOTE)
+    } else {
+        (ADMIN_ACTIONS_ROW, ADMIN_NOTE_ROW)
+    };
+    let confirm_note = state
+        .pages
+        .get(confirmation_page)
+        .and_then(|rows| rows.get(note_row))
+        .map(|row| row.0)
+        .filter(|hwnd| !hwnd.is_null());
+    if let Some(note) = confirm_note {
+        if window_text(note) != state.admin_note {
+            let text = wide(&state.admin_note);
+            let ours = Ours::hold();
+            // SAFETY: our own control; the text lives for the call.
+            unsafe { SetWindowTextW(note, text.as_ptr()) };
+            drop(ours);
+            with_gui(|gui| {
+                gui.texts.insert(note as usize, state.admin_note.clone());
+            });
+        }
+    }
+    let measure = |page_at: usize, width: i32| {
+        measure_page(
+            dialog,
+            &state,
+            page_at,
+            width,
+            dpi,
+            line_px,
+            (page_at == confirmation_page).then_some(note_row),
+        )
+    };
+    let bar = scroll_bar_width(dpi);
+    // Each page at the area's whole width, or at the width its scroll bar leaves when it is taller
+    // than the area (with an instance shown). Measured first at the width it had (as it is shown
+    // now: in a steady state nothing is resized, so nothing flickers), again only when that width
+    // turns out to be the other one.
+    let (whole_w, narrow_w) = (display.w, (display.w - bar).max(0));
+    let mut laid: Vec<MeasuredPage> = (0..state.pages.len())
+        .map(|page_at| {
+            let narrow_before = state.widths.get(page_at) == Some(&narrow_w) && narrow_w < whole_w;
+            let first = measure(page_at, if narrow_before { narrow_w } else { whole_w });
+            let scrolls = state.has_selection && layout::needs_scroll(first.content, view_h);
+            match (narrow_before, scrolls) {
+                (false, true) => measure(page_at, narrow_w),
+                (true, false) => {
+                    let whole = measure(page_at, whole_w);
+                    if state.has_selection && layout::needs_scroll(whole.content, view_h) {
+                        first
+                    } else {
+                        whole
                     }
-                    (kind, _) => kind,
-                })
-                .collect()
+                }
+                _ => first,
+            }
         })
         .collect();
+    let current = state.page.min(laid.len().saturating_sub(1));
+    let content_of = |page: &MeasuredPage| if state.has_selection { page.content } else { 0 };
+    let mut content = laid.get(current).map_or(0, content_of);
+    let mut scroll = layout::clamp_scroll(state.scroll, content, view_h);
+    set_scroll_bar(host, content, view_h, scroll);
+    // The scroll bar Windows shows (or hides) takes the width it takes: the page shown is laid out
+    // for the width really left (once; a page measured narrower than it can be is only shorter).
+    let mut inside = RECT::default();
+    // SAFETY: our own page area.
+    unsafe { GetClientRect(host, &mut inside) };
+    if let Some(page) = laid.get(current) {
+        if inside.right > 0 && inside.right != page.width {
+            laid[current] = measure(current, inside.right);
+            content = laid.get(current).map_or(0, content_of);
+            scroll = layout::clamp_scroll(scroll, content, view_h);
+            set_scroll_bar(host, content, view_h, scroll);
+        }
+    }
+    // The confirmation: what it must show at once, whether that fits the area, and (as it starts)
+    // the scroll that shows it.
     // The self-test's stand-in for a note longer than this window shows (`reserve_confirm_room`):
-    // the room it reserves is taken from the page area the confirmation must fit. Always 0
-    // outside a self-test run.
+    // the room it reserves is taken from the height the confirmation must fit. Always 0 outside a
+    // self-test run.
     let reserve = if fault::enabled() {
         CONFIRM_RESERVE.load(Ordering::SeqCst).max(0)
     } else {
         0
     };
-    let fit_area = Rect::new(display.x, display.y, display.w, display.h - reserve);
-    let confirmation_page = if regenerate {
-        CONNECT_PAGE
-    } else {
-        ACCESS_PAGE
-    };
-    let action_row = if regenerate {
-        CONNECT_ACTIONS
-    } else {
-        ADMIN_ACTIONS_ROW
-    };
-    let access_fits = kinds.get(confirmation_page).is_some_and(|rows| {
-        CONFIRM_ROOM.store(
-            display.h - layout::page_height(dpi, line_px, rows),
-            Ordering::SeqCst,
-        );
-        layout::confirm_fits(
-            fit_area,
+    let mut span = None;
+    let mut access_fits = false;
+    if let Some(page) = laid.get(confirmation_page) {
+        let rects = layout::page_fitted(
+            Rect::new(0, 0, page.width, view_h),
             dpi,
             line_px,
-            rows,
+            &page.kinds,
+            &page.fits,
+        );
+        span = layout::confirm_span(&rects, action_row, note_row);
+        if let Some((top, bottom)) = span {
+            CONFIRM_ROOM.store(view_h - (bottom - top), Ordering::SeqCst);
+        }
+        access_fits = layout::confirm_fits(
+            Rect::new(0, 0, page.width, view_h - reserve),
+            dpi,
+            line_px,
+            &page.kinds,
+            &page.fits,
             action_row,
-            admin_note_measured,
-        )
-    });
+            note_row,
+            page.note_measured,
+        );
+    }
+    if state.confirming && !state.was_confirming && current == confirmation_page {
+        if let Some((top, bottom)) = span {
+            scroll = layout::reveal(scroll, view_h, top, bottom, content);
+            set_scroll_bar(host, content, view_h, scroll);
+        }
+    }
+    let moves = with_gui(|gui| {
+        gui.scroll = scroll;
+        gui.view_h = view_h;
+        gui.content_h = content;
+        publish_scroll(scroll, view_h, content);
+        gui.confirm_span = if state.confirming { span } else { None };
+        gui.page_widths = laid.iter().map(|page| page.width).collect();
+        let mut moves: Vec<(HWND, Rect)> = Vec::new();
+        let mut shown: Vec<(HWND, Rect)> = Vec::new();
+        for (at, page) in laid.iter().enumerate() {
+            let rects = layout::page_fitted(
+                Rect::new(0, 0, page.width, view_h),
+                gui.dpi,
+                gui.line_px,
+                &page.kinds,
+                &page.fits,
+            );
+            let offset = if at == current { -scroll } else { 0 };
+            let mut place = |hwnd: HWND, rect: Rect| {
+                if at == current {
+                    shown.push((hwnd, rect));
+                }
+                moves.push((hwnd, Rect::new(rect.x, rect.y + offset, rect.w, rect.h)));
+            };
+            for (row, rect) in gui.pages[at].iter().zip(rects) {
+                if !row.label.is_null() {
+                    place(row.label, rect.label);
+                }
+                for (hwnd, place_at) in row.values.iter().zip(rect.values) {
+                    if let (false, Some(place_at)) = (hwnd.is_null(), place_at) {
+                        place(*hwnd, place_at);
+                    }
+                }
+                if let (false, Some(place_at)) = (row.button.is_null(), rect.button) {
+                    place(row.button, place_at);
+                }
+            }
+        }
+        gui.shown_rects = shown;
+        let pad = layout::scale(layout::PAGE_PADDING, gui.dpi);
+        moves.push((
+            gui.empty,
+            Rect::new(pad, pad, display.w - 2 * pad, display.h - 2 * pad),
+        ));
+        // UAT-06-B2: whether this layout follows a confirmation shown or left (its page's texts,
+        // shown controls and enabled states all changed just before), or moved any of the pages'
+        // controls while the tab control stayed where it was. A resize moves the tab control too
+        // and is not counted here.
+        let confirming = gui.confirm.is_some();
+        let confirmation_changed = confirming != gui.laid_out_confirming;
+        gui.laid_out_confirming = confirming;
+        let tab_same = gui.placed_tab == Some(frame.tab);
+        let mut pages_moved = false;
+        for (hwnd, rect) in &moves {
+            pages_moved |= gui.placed.insert(*hwnd as usize, *rect) != Some(*rect);
+        }
+        gui.placed_tab = Some(frame.tab);
+        (moves, confirmation_changed || (tab_same && pages_moved))
+    })
+    .unwrap_or_default();
+    let (moves, repaint) = moves;
+    for (hwnd, rect) in moves {
+        move_to(hwnd, rect);
+    }
+    // R2-01, checked once more where it is shown: the note placed shows every line of its text
+    // (the edit's own count, at its own size), else the confirmation is not carried out.
+    let access_fits = access_fits
+        && confirm_note.is_some_and(|note| {
+            !state.confirming || (window_text(note) == state.admin_note && shows_whole(note))
+        });
     if let Some(plan) = with_gui(|gui| {
         let confirming = gui.confirm.is_some();
         // A confirmation's fit is only ever what was measured just now, for the note measured
         // (`admin_note`, read with this layout); without a confirmation nothing is measured.
         let fits = !confirming || access_fits;
-        let measured = (confirming && fits).then(|| admin_note.clone());
+        let measured = (confirming && fits).then(|| state.admin_note.clone());
         let resize_hint = t(gui.lang, Key::AdminConfirmResize);
         let changed = gui.confirm_fits != fits
             || gui.confirm_measured != measured
@@ -4578,54 +5239,6 @@ fn relayout(dialog: HWND) {
     .flatten()
     {
         run(plan);
-    }
-    let moves = with_gui(|gui| {
-        let mut moves: Vec<(HWND, Rect)> = Vec::new();
-        for (at, kinds) in kinds.iter().enumerate() {
-            let rects = layout::page(display, gui.dpi, gui.line_px, kinds);
-            for (row, rect) in gui.pages[at].iter().zip(rects) {
-                if !row.label.is_null() {
-                    moves.push((row.label, rect.label));
-                }
-                for (hwnd, place) in row.values.iter().zip(rect.values) {
-                    if let (false, Some(place)) = (hwnd.is_null(), place) {
-                        moves.push((*hwnd, place));
-                    }
-                }
-                if let (false, Some(place)) = (row.button.is_null(), rect.button) {
-                    moves.push((row.button, place));
-                }
-            }
-        }
-        let pad = layout::scale(layout::PAGE_PADDING, gui.dpi);
-        moves.push((
-            gui.empty,
-            Rect::new(
-                display.x + pad,
-                display.y + pad,
-                display.w - 2 * pad,
-                display.h - 2 * pad,
-            ),
-        ));
-        // UAT-06-B2: whether this layout follows a confirmation shown or left (its page's texts,
-        // shown controls and enabled states all changed just before), or moved any of the pages'
-        // controls while the tab control stayed where it was. A resize moves the tab control too
-        // and is not counted here.
-        let confirming = gui.confirm.is_some();
-        let confirmation_changed = confirming != gui.laid_out_confirming;
-        gui.laid_out_confirming = confirming;
-        let tab_same = gui.placed_tab == Some(frame.tab);
-        let mut pages_moved = false;
-        for (hwnd, rect) in &moves {
-            pages_moved |= gui.placed.insert(*hwnd as usize, *rect) != Some(*rect);
-        }
-        gui.placed_tab = Some(frame.tab);
-        (moves, confirmation_changed || (tab_same && pages_moved))
-    })
-    .unwrap_or_default();
-    let (moves, repaint) = moves;
-    for (hwnd, rect) in moves {
-        move_to(hwnd, rect);
     }
     // UAT-06-B2: the page's controls changed one by one (texts, shown or hidden, enabled, moved),
     // each repainting only itself, and what was under or around them can stay on the screen (old
@@ -4656,6 +5269,407 @@ fn relayout(dialog: HWND) {
         SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, name as LPARAM);
         SendMessageW(list, LVM_SETCOLUMNWIDTH, 1, state as LPARAM);
     }
+}
+
+/// What `relayout` reads of the window's state once, before it measures (outside the borrow:
+/// measuring sends messages to the controls).
+struct LayoutState {
+    font: HFONT,
+    admin_note: String,
+    regenerate: bool,
+    confirming: bool,
+    was_confirming: bool,
+    has_selection: bool,
+    page: usize,
+    scroll: i32,
+    /// The content width each page was laid out for last.
+    widths: Vec<i32>,
+    /// Each page's rows.
+    pages: Vec<Vec<RowHandles>>,
+}
+
+/// One row's controls for measuring: its label (a note's edit), its values, and the field its
+/// first value edits.
+type RowHandles = (HWND, [HWND; 2], Option<Field>);
+
+/// A page measured at one width (UAT-11-B1): its rows' kinds (each note with the lines it takes),
+/// what was measured for each row, the height its content needs, and whether its confirmation's
+/// note was really measured (R2-01).
+struct MeasuredPage {
+    width: i32,
+    kinds: Vec<RowKind>,
+    fits: Vec<layout::Fit>,
+    content: i32,
+    note_measured: bool,
+}
+
+/// Measures page `page_at` for a content width of `width`: each label and header title as its
+/// static wraps it, each note and single row's value with the edit itself (sized to its width
+/// first). `confirm_note` is the row of the page's confirmation note, measured fail closed.
+fn measure_page(
+    dialog: HWND,
+    state: &LayoutState,
+    page_at: usize,
+    width: i32,
+    dpi: u32,
+    line_px: i32,
+    confirm_note: Option<usize>,
+) -> MeasuredPage {
+    let columns = layout::columns(Rect::new(0, 0, width, 0), dpi);
+    let mut note_measured = false;
+    let mut kinds = Vec::new();
+    let mut fits = Vec::new();
+    let tab_kind = TABS.get(page_at).map(|(kind, _)| *kind);
+    let model_rows = tab_kind.map_or(&[][..], model::rows);
+    let handles = state.pages.get(page_at).map_or(&[][..], Vec::as_slice);
+    for (at, (row, (label, values, edit))) in model_rows.iter().zip(handles).enumerate() {
+        let text_lines = |hwnd: HWND, width: i32| {
+            if hwnd.is_null() {
+                return 1;
+            }
+            measured_lines(dialog, state.font, &window_text(hwnd), width, line_px, 1).unwrap_or(1)
+        };
+        let mut fit = layout::Fit::default();
+        let kind = match row.kind {
+            RowKind::Note(least) => {
+                if confirm_note == Some(at) {
+                    // UAT11-04: counted only by the note in the dialog's font now (a note in
+                    // another font, or none, would count other lines): else unmeasured.
+                    // SAFETY: a question to our own edit.
+                    let in_font = !label.is_null()
+                        && unsafe {
+                            SendMessageW(
+                                *label,
+                                windows_sys::Win32::UI::WindowsAndMessaging::WM_GETFONT,
+                                0,
+                                0,
+                            )
+                        } as HFONT
+                            == state.font;
+                    let measured = if fault::take(Fault::ConfirmNoteUnmeasured) || !in_font {
+                        None // as when no line can be counted, or there is no width
+                    } else {
+                        edit_lines(*label, columns.inner_w)
+                    };
+                    note_measured = measured.is_some();
+                    RowKind::Note(measured.unwrap_or(least).max(least))
+                } else {
+                    RowKind::Note(
+                        edit_lines(*label, columns.inner_w)
+                            .unwrap_or(least)
+                            .max(least),
+                    )
+                }
+            }
+            RowKind::Header => {
+                fit.label = text_lines(values[0], columns.half_w)
+                    .max(text_lines(values[1], columns.half_w));
+                RowKind::Header
+            }
+            RowKind::Single if *edit == Some(Field::ServerAutostart) => RowKind::Single,
+            RowKind::Single => {
+                fit.label = text_lines(*label, columns.label_w);
+                fit.value = edit_lines(values[0], columns.value_w).unwrap_or(1);
+                RowKind::Single
+            }
+            kind @ (RowKind::Dual | RowKind::DualButton | RowKind::TallDual(_)) => {
+                fit.label = text_lines(*label, columns.label_w);
+                kind
+            }
+            kind @ RowKind::Actions => kind,
+        };
+        kinds.push(kind);
+        fits.push(fit);
+    }
+    let rects = layout::page_fitted(Rect::new(0, 0, width, 0), dpi, line_px, &kinds, &fits);
+    MeasuredPage {
+        width,
+        content: layout::content_height(&rects, 0, dpi),
+        kinds,
+        fits,
+        note_measured,
+    }
+}
+
+/// A control's text now.
+fn window_text(hwnd: HWND) -> String {
+    // SAFETY: questions about one of our own controls, into a buffer of the length it gives.
+    unsafe {
+        let length = GetWindowTextLengthW(hwnd);
+        if length <= 0 {
+            return String::new();
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+        String::from_utf16_lossy(&buffer[..copied.max(0) as usize])
+    }
+}
+
+/// The lines a multiline edit wraps its text into at a width of `width` (UAT-11-B1): the edit is
+/// given that width (its height and place stay) and counts them itself, so a word longer than
+/// the line (a path) is counted as the edit breaks it. `None` when there is no width, or it
+/// counts none.
+fn edit_lines(hwnd: HWND, width: i32) -> Option<u8> {
+    const EM_GETLINECOUNT: u32 = 0xBA;
+    if hwnd.is_null() || width <= 0 {
+        return None;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: our own control: its size, then a question to it.
+    let lines = unsafe {
+        // UAT11-04: counted only at the width asked for: the edit's size not known, not given,
+        // or another than asked is no count (fail closed), never one at the width it had.
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return None;
+        }
+        if SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            width,
+            (rect.bottom - rect.top).max(1),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        ) == 0
+        {
+            return None;
+        }
+        let mut now = RECT::default();
+        if GetWindowRect(hwnd, &mut now) == 0 || now.right - now.left != width {
+            return None;
+        }
+        SendMessageW(hwnd, EM_GETLINECOUNT, 0, 0)
+    };
+    (lines > 0).then(|| u8::try_from(lines).unwrap_or(u8::MAX))
+}
+
+/// Whether a multiline edit shows every line of its text where it is now (R2-01, UAT-11-B1): its
+/// first line is the first one shown, and the last character's line ends inside its formatting
+/// rectangle. Asked of the edit itself, with its own font.
+pub(crate) fn shows_whole(hwnd: HWND) -> bool {
+    const EM_GETFIRSTVISIBLELINE: u32 = 0xCE;
+    const EM_GETRECT: u32 = 0xB2;
+    const EM_POSFROMCHAR: u32 = 0xD6;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_GETFONT;
+    if hwnd.is_null() {
+        return false;
+    }
+    let length = window_text(hwnd).encode_utf16().count();
+    // SAFETY: questions to one of our own edits; its DC is released at once, the font selected
+    // into it put back; the rectangle is ours.
+    unsafe {
+        if SendMessageW(hwnd, EM_GETFIRSTVISIBLELINE, 0, 0) != 0 {
+            return false;
+        }
+        let mut format = RECT::default();
+        SendMessageW(hwnd, EM_GETRECT, 0, &mut format as *mut RECT as LPARAM);
+        // UAT11-04: no formatting rectangle, no font of its own (the system's would be measured),
+        // no DC, a font that cannot be selected, no metrics, no place for the last character:
+        // not shown whole (fail closed).
+        if format.bottom <= format.top || format.right <= format.left {
+            return false;
+        }
+        let font = SendMessageW(hwnd, WM_GETFONT, 0, 0);
+        if font == 0 {
+            return false;
+        }
+        let dc = GetDC(hwnd);
+        if dc.is_null() {
+            return false;
+        }
+        let before = SelectObject(dc, font as _);
+        let measured = if before.is_null() || before as isize == -1 {
+            false // HGDI_ERROR or none: nothing selected, nothing to put back
+        } else {
+            let mut metrics: TEXTMETRICW = std::mem::zeroed();
+            let measured = GetTextMetricsW(dc, &mut metrics) != 0;
+            SelectObject(dc, before);
+            let height = metrics.tmHeight;
+            measured && height > 0 && {
+                let last = if length == 0 {
+                    Some((format.left, format.top))
+                } else {
+                    // The last character's top left corner, in the client area (x the low word,
+                    // y the high word); -1 when the edit has no place for it.
+                    let at = SendMessageW(hwnd, EM_POSFROMCHAR, length - 1, 0);
+                    (at != -1).then(|| {
+                        (
+                            i32::from((at & 0xFFFF) as u16 as i16),
+                            i32::from(((at >> 16) & 0xFFFF) as u16 as i16),
+                        )
+                    })
+                };
+                last.is_some_and(|(left, top)| {
+                    left >= format.left
+                        && left < format.right
+                        && top >= format.top
+                        && top + height <= format.bottom
+                })
+            }
+        };
+        ReleaseDC(hwnd, dc);
+        measured
+    }
+}
+
+/// The width of a vertical scroll bar at `dpi`.
+fn scroll_bar_width(dpi: u32) -> i32 {
+    api::system_metric_for_dpi(SM_CXVSCROLL, dpi).unwrap_or_else(|| {
+        // SAFETY: a question about the system's metrics.
+        let system = unsafe { GetSystemMetrics(SM_CXVSCROLL) };
+        let system_dpi = window_dpi(std::ptr::null_mut());
+        (i64::from(system) * i64::from(dpi) / i64::from(system_dpi.max(1))) as i32
+    })
+}
+
+/// The page area's scroll bar for a page of `content` pixels in an area `view` high, at
+/// `position`: Windows shows it only when the page is taller than the area.
+fn set_scroll_bar(host: HWND, content: i32, view: i32, position: i32) {
+    let info = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+        nMin: 0,
+        nMax: (content - 1).max(0),
+        nPage: u32::try_from(view.max(0)).unwrap_or(0),
+        nPos: position,
+        nTrackPos: 0,
+    };
+    // SAFETY: our own page area; the struct lives for the call.
+    unsafe { SetScrollInfo(host, SB_VERT as _, &info, 1) };
+}
+
+/// Scrolls the page shown to `position` (clamped to it): its controls are moved by the scroll (no
+/// layout or measuring again), the scroll bar follows, and the page area is painted again.
+fn scroll_to(position: i32) {
+    let Some((host, moves)) = with_gui(|gui| {
+        let position = layout::clamp_scroll(position, gui.content_h, gui.view_h);
+        if position == gui.scroll {
+            return None;
+        }
+        gui.scroll = position;
+        publish_scroll(position, gui.view_h, gui.content_h);
+        let moves: Vec<(HWND, Rect)> = gui
+            .shown_rects
+            .iter()
+            .map(|(hwnd, rect)| (*hwnd, Rect::new(rect.x, rect.y - position, rect.w, rect.h)))
+            .collect();
+        for (hwnd, rect) in &moves {
+            gui.placed.insert(*hwnd as usize, *rect);
+        }
+        set_scroll_bar(gui.pages_host, gui.content_h, gui.view_h, position);
+        Some((gui.pages_host, moves))
+    })
+    .flatten() else {
+        return;
+    };
+    for (hwnd, rect) in moves {
+        // SAFETY: one of our own controls; painted with the page area below.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+            )
+        };
+    }
+    // SAFETY: our own page area and its controls, painted again now.
+    unsafe {
+        RedrawWindow(
+            host,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        )
+    };
+    SCROLLS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// A scroll-bar request (or the wheel's lines) for the page shown.
+fn scroll_page(request: layout::ScrollRequest) {
+    if let Some(position) = with_gui(|gui| {
+        layout::scroll_request(gui.scroll, request, gui.line_px, gui.view_h, gui.content_h)
+    }) {
+        scroll_to(position);
+    }
+}
+
+/// The wheel turned by `delta` over the page area (or a control in it that passes it on).
+fn scroll_wheel(delta: i32) {
+    let mut per_notch: u32 = 3;
+    // SAFETY: the user's setting, into a u32 of ours.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            &mut per_notch as *mut u32 as *mut c_void,
+            0,
+        )
+    };
+    let lines = with_gui(|gui| {
+        let page_lines = gui.view_h / gui.line_px.max(1);
+        let (lines, carry) = layout::wheel_lines(delta, gui.wheel_carry, per_notch, page_lines);
+        gui.wheel_carry = carry;
+        lines
+    })
+    .unwrap_or(0);
+    if lines != 0 {
+        scroll_page(layout::ScrollRequest::Wheel(lines));
+    }
+}
+
+/// UAT-11-B2: after a key in the dialog (Tab, Shift+Tab, a mnemonic), the control that has the
+/// focus now is scrolled into view if it is in the page area and not shown whole; a control of a
+/// confirmation (its action row, its note) shows the whole confirmation. Only a focus that moved
+/// is revealed: a scroll of the person's own is not undone while the focus stays.
+fn reveal_focus() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    // SAFETY: the focus of this thread.
+    let focus = unsafe { GetFocus() };
+    let Some((host, position, view, content, span)) = with_gui(|gui| {
+        if focus.is_null() || gui.revealed == focus as usize {
+            return None;
+        }
+        gui.revealed = focus as usize;
+        Some((
+            gui.pages_host,
+            gui.scroll,
+            gui.view_h,
+            gui.content_h,
+            gui.confirm_span,
+        ))
+    })
+    .flatten() else {
+        return;
+    };
+    // SAFETY: questions about our own windows; the points are ours.
+    let (top, bottom) = unsafe {
+        if IsChild(host, focus) == 0 {
+            return;
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(focus, &mut rect);
+        let mut corners = [
+            POINT {
+                x: rect.left,
+                y: rect.top,
+            },
+            POINT {
+                x: rect.right,
+                y: rect.bottom,
+            },
+        ];
+        MapWindowPoints(std::ptr::null_mut(), host, corners.as_mut_ptr(), 2);
+        (corners[0].y + position, corners[1].y + position)
+    };
+    let (top, bottom) = match span {
+        Some((first, last)) if top < last && bottom > first => (first, last),
+        _ => (top, bottom),
+    };
+    scroll_to(layout::reveal(position, view, top, bottom, content));
 }
 
 /// The window's DPI changed (or, while it is placed, turned out to be another): the font for the
@@ -4713,8 +5727,23 @@ fn change_dpi(dialog: HWND, raw: u32, suggested: Option<RECT>) {
         },
     }
     relayout(dialog);
-    // SAFETY: our own window.
-    unsafe { InvalidateRect(dialog, std::ptr::null(), 1) };
+    // UAT-11-B3: every control's font changed without a repaint (WM_SETFONT above), and a control
+    // made smaller keeps what it showed (Windows copies its old pixels when it is moved): the
+    // dialog clips its children, so invalidating the dialog alone left them, the list's caption in
+    // the old size most of all, on the screen. The whole window, every control and its frame, is
+    // marked to be painted again: at the next WM_PAINT (nothing painted here).
+    // SAFETY: our own window; no rectangle or region (the whole of it).
+    let asked = unsafe {
+        RedrawWindow(
+            dialog,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME,
+        )
+    } != 0;
+    if asked {
+        DPI_REPAINTS.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// Sizes the window to its initial client area at `dpi`, centred in the work area of `monitor`

@@ -40,6 +40,29 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// What the whole process's GDI count may move by without a leak of the dialog (see the steps).
 const GDI_SLACK: u32 = 2;
 
+fn dpi_gdi_checks(before: u32, first_settled: Option<u32>, rounds: &[u32]) -> (bool, bool) {
+    let Some(settled) = first_settled else {
+        return (false, false);
+    };
+    let first_ok = settled <= before + GDI_SLACK;
+    let later_ok = first_ok && rounds.len() == 5 && rounds[4] <= settled + GDI_SLACK;
+    (first_ok, later_ok)
+}
+
+#[test]
+fn the_first_dpi_peak_does_not_raise_the_later_gdi_limit() {
+    for (immediate, settled, later, expected) in [
+        (83, 83, 83, (true, true)),
+        (86, 83, 85, (true, true)),
+        (86, 83, 86, (true, false)),
+        (86, 83, 88, (true, false)),
+        (86, 86, 86, (false, false)),
+    ] {
+        let rounds = [immediate, settled, settled, settled, later];
+        assert_eq!(dpi_gdi_checks(83, Some(settled), &rounds), expected);
+    }
+}
+
 const VK_TAB: usize = 0x09;
 const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
@@ -159,17 +182,39 @@ fn first_focus_on(control: HWND, note: &dyn Fn(&str)) -> bool {
     on
 }
 
-/// Whether a note's whole text fits its control: measured as the static wraps it, with the
-/// control's own font and width (review round 1, S2C3-05).
+/// Whether a text's whole text fits its control (review round 1, S2C3-05). UAT-11-B1: a note (and
+/// a single row's value) is a read-only edit that wraps (a word longer than the line too): the
+/// edit itself says whether its first line is the first shown and its last character's line ends
+/// inside it. A static (a label, a header's title) is measured as the static wraps it, with its
+/// own font and width.
 fn note_fits(hwnd: HWND) -> bool {
+    if hwnd.is_null() || text_of(hwnd).is_empty() {
+        return false;
+    }
+    if class_of(hwnd).eq_ignore_ascii_case("edit") {
+        dialog::shows_whole(hwnd)
+    } else {
+        static_fits(hwnd)
+    }
+}
+
+/// A window's class name.
+fn class_of(hwnd: HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut name = [0u16; 64];
+    // SAFETY: a query about a window into a buffer of ours, of the length given.
+    let length = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
+    String::from_utf16_lossy(&name[..length.max(0) as usize])
+}
+
+/// Whether a static's whole text fits it, as it wraps it (a word wider than the static, which it
+/// would cut, does not fit).
+fn static_fits(hwnd: HWND) -> bool {
     use windows_sys::Win32::Graphics::Gdi::{
         DrawTextW, GetDC, ReleaseDC, SelectObject, DT_CALCRECT, DT_EXPANDTABS, DT_NOPREFIX,
         DT_WORDBREAK,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::WM_GETFONT;
-    if hwnd.is_null() {
-        return false;
-    }
     let text: Vec<u16> = text_of(hwnd).encode_utf16().collect();
     let mut client = RECT::default();
     // SAFETY: questions about one of the dialog's controls; its DC is released at once, the font
@@ -197,8 +242,172 @@ fn note_fits(hwnd: HWND) -> bool {
         );
         SelectObject(dc, before);
         ReleaseDC(hwnd, dc);
-        !text.is_empty() && height > 0 && height <= client.bottom
+        !text.is_empty() && height > 0 && height <= client.bottom && needed.right <= client.right
     }
+}
+
+/// UAT-11-B2: a control's rectangle in the page area's client coordinates, and whether it lies
+/// wholly inside that area (shown whole, not scrolled out of it).
+fn in_page_area(control: HWND) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::MapWindowPoints;
+    let host = dialog::control(ids::PAGES);
+    if control.is_null() || host.is_null() {
+        return false;
+    }
+    let (mut rect, mut area) = (RECT::default(), RECT::default());
+    // SAFETY: queries about the dialog's windows; the points are ours.
+    unsafe {
+        GetWindowRect(control, &mut rect);
+        GetClientRect(host, &mut area);
+        let mut corners = [
+            POINT {
+                x: rect.left,
+                y: rect.top,
+            },
+            POINT {
+                x: rect.right,
+                y: rect.bottom,
+            },
+        ];
+        MapWindowPoints(std::ptr::null_mut(), host, corners.as_mut_ptr(), 2);
+        corners[0].x >= 0
+            && corners[0].y >= 0
+            && corners[1].x <= area.right
+            && corners[1].y <= area.bottom
+            && corners[1].y > corners[0].y
+    }
+}
+
+/// UAT-11-B2: whether the page area shows Windows' vertical scroll bar now.
+fn page_scroll_bar_shown() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_STYLE, WS_VSCROLL};
+    let host = dialog::control(ids::PAGES);
+    // SAFETY: a query about the dialog's window.
+    !host.is_null() && unsafe { GetWindowLongPtrW(host, GWL_STYLE) } as u32 & WS_VSCROLL != 0
+}
+
+/// A scroll-bar request to the page area, as its scroll bar sends it (handled on the UI thread).
+fn page_scroll_request(request: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_VSCROLL;
+    let host = dialog::control(ids::PAGES);
+    // SAFETY: a message to the dialog's page area.
+    !host.is_null() && unsafe { SendMessageW(host, WM_VSCROLL, request as WPARAM, 0) } == 0
+}
+
+/// UAT-11-B2: the page shown scrolls exactly when its content is taller than its area (the scroll
+/// bar shown only then, AC-11); when it does, its end brings `last` whole into the area, the wheel
+/// moves it back, its start brings `first` whole into it again. (whether all held, whether the
+/// page scrolled at all at this size: a page that fits checks only that no bar is shown.)
+fn page_scrolls_as_needed(first: HWND, last: HWND) -> (bool, bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SB_BOTTOM, SB_TOP, WM_MOUSEWHEEL};
+    let settled = wait_until(&|| dialog::page_scroll().is_some(), 5);
+    let Some((_, view, content)) = dialog::page_scroll() else {
+        return (false, false);
+    };
+    let needed = content > view;
+    if !settled || page_scroll_bar_shown() != needed {
+        return (false, needed);
+    }
+    if !needed {
+        return (in_page_area(first) && in_page_area(last), false);
+    }
+    let end = content - view;
+    let bottom = page_scroll_request(SB_BOTTOM as u32)
+        && wait_until(
+            &|| dialog::page_scroll().is_some_and(|(at, _, _)| at == end),
+            5,
+        )
+        && in_page_area(last);
+    let host = dialog::control(ids::PAGES);
+    // One notch of the wheel away from the user: up the page.
+    // SAFETY: a message to the dialog's page area.
+    let wheel = !host.is_null()
+        && unsafe { SendMessageW(host, WM_MOUSEWHEEL, (120usize) << 16, 0) } == 0
+        && wait_until(
+            &|| dialog::page_scroll().is_some_and(|(at, _, _)| at < end),
+            5,
+        );
+    let top = page_scroll_request(SB_TOP as u32)
+        && wait_until(
+            &|| dialog::page_scroll().is_some_and(|(at, _, _)| at == 0),
+            5,
+        )
+        && in_page_area(first);
+    (bottom && wheel && top, true)
+}
+
+/// UAT11-02 / UAT11-04 (self-test): with the window's state changed by `apply`, a command to
+/// Execute (posted whatever the button's state) carries nothing out (`nothing` still holds a
+/// moment after it); put back by `undo`, the confirmation is shown and can be carried out again
+/// (`shown_again`). Undone whether or not the rest held.
+fn refused_while(
+    apply: &dyn Fn() -> bool,
+    click: &dyn Fn() -> bool,
+    nothing: &dyn Fn() -> bool,
+    undo: &dyn Fn() -> bool,
+    shown_again: &dyn Fn() -> bool,
+) -> bool {
+    let applied = apply();
+    let clicked = applied && click();
+    std::thread::sleep(Duration::from_millis(500));
+    let nothing_done = nothing();
+    let undone = undo();
+    applied && clicked && nothing_done && undone && shown_again()
+}
+
+/// Shows, hides, minimizes or restores one of the dialog's windows (as `ShowWindow`'s `command`).
+fn show_window(hwnd: HWND, command: i32) -> bool {
+    // SAFETY: one of the dialog's own windows.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, command) };
+    !hwnd.is_null()
+}
+
+/// The tab control's selected tab set to `page` without its notifications (the dialog's own page
+/// stays): the tab control shows another page than the dialog keeps.
+fn select_tab_quietly(tab: HWND, page: usize) -> bool {
+    use windows_sys::Win32::UI::Controls::TCM_SETCURSEL;
+    // SAFETY: a message to the dialog's own tab control.
+    unsafe { SendMessageW(tab, TCM_SETCURSEL, page, 0) };
+    page_of(tab) == page as isize
+}
+
+/// A control's font now, and set to `font` (not repainted).
+fn font_of(hwnd: HWND) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_GETFONT;
+    // SAFETY: a question to one of the dialog's own controls.
+    unsafe { SendMessageW(hwnd, WM_GETFONT, 0, 0) }
+}
+
+fn set_font(hwnd: HWND, font: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_SETFONT;
+    // SAFETY: a message to one of the dialog's own controls; the font outlives it (a stock one, or
+    // the dialog's own, put back).
+    unsafe { SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 0) };
+    font_of(hwnd) == font
+}
+
+/// A twin of `font`: another font object made from the same description (the same face and size,
+/// so the same lines), never the dialog's own; deleted with `delete_font`. 0 when none is made.
+fn twin_font(font: isize) -> isize {
+    use windows_sys::Win32::Graphics::Gdi::{CreateFontIndirectW, GetObjectW, LOGFONTW};
+    if font == 0 {
+        return 0;
+    }
+    // SAFETY: a zeroed LOGFONTW filled by Windows from the font; the new font is this test's.
+    unsafe {
+        let mut description: LOGFONTW = std::mem::zeroed();
+        let size = std::mem::size_of::<LOGFONTW>() as i32;
+        if GetObjectW(font as _, size, &mut description as *mut LOGFONTW as _) != size {
+            return 0;
+        }
+        CreateFontIndirectW(&description) as isize
+    }
+}
+
+fn delete_font(font: isize) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::DeleteObject;
+    // SAFETY: a font this test made (`twin_font`), used by no control any more.
+    font != 0 && unsafe { DeleteObject(font as _) } != 0
 }
 
 /// The control with the keyboard focus in the dialog's thread.
@@ -612,6 +821,9 @@ pub(super) fn run(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Ar
             25,
         ),
     );
+    // UAT11-03: the process's GDI objects at each section of the DPI measurement, from before the
+    // dialog is shown (logged with the rounds' counts below; the gate itself is unchanged).
+    let gdi_before_open = (dialog::gdi_objects(), dialog::fonts_owned());
     // Before the dialog (operations are refused while it is shown): A's port and description
     // change in the file, its server keeps what it was started with; B's target moves (held).
     let old_port = a.listen_port;
@@ -856,8 +1068,92 @@ pub(super) fn run(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Ar
     // At the minimum size, the notes are whole (the Host header one says what it is not).
     ok &= step(
         "gui_notes_are_whole_at_the_minimum_size",
-        note_fits(access(5, 0)) && note_fits(connect(4, 0)),
+        note_fits(access(5, 0)) && note_fits(connect(4, 0)) && note_fits(connect(8, 0)),
     );
+    // UAT-11-B1: every note and every single row's read-only value of the three pages is whole
+    // where it is (wrapped as its edit wraps it, as many lines high as it takes; the edit itself
+    // tells), and every label and header title is shown in full (none is cut with an ellipsis:
+    // they wrap).
+    let wrapped = || {
+        let mut all = vec![general(5, 1), general(7, 1), general(8, 1), general(9, 1)];
+        all.extend([2, 5].map(|row| access(row, 0)));
+        all.extend([4, 6, 7, 8, 9, 10, 11, 12, 13].map(|row| access(row, 1)));
+        all.extend([2, 3, 4, 5, 6, 9].map(|row| connect(row, 1)));
+        all.extend([8, 10, 11].map(|row| connect(row, 0)));
+        // The labels and the header's titles (UAT-11-B1, B1-4: "Running approval generation").
+        all.extend([1, 2, 3, 4, 5, 7, 8, 9].map(|row| general(row, 0)));
+        all.extend([3, 4, 6, 7, 8, 9, 10, 11, 12, 13].map(|row| access(row, 0)));
+        all.extend([1, 2, 3, 4, 5, 6, 9].map(|row| connect(row, 0)));
+        for page in [general, access, connect] {
+            all.extend([page(0, 1), page(0, 2)]);
+        }
+        all.into_iter().all(note_fits)
+    };
+    ok &= step("gui_wrapped_texts_are_whole_at_the_minimum_size", wrapped());
+    let (scrolled, exercised) = page_scrolls_as_needed(access(0, 1), access(13, 1));
+    note(&format!(
+        "page_scroll dpi={dpi} exercised={exercised} scroll={:?} client={:?}",
+        dialog::page_scroll(),
+        client_size()
+    ));
+    ok &= step(
+        "gui_page_scrolls_only_when_needed_at_the_minimum_size",
+        scrolled,
+    );
+    let gdi_before_dpi = (dialog::gdi_objects(), dialog::fonts_owned());
+    // UAT-11-B2: at 192 DPI (150 % and more) with the smallest window the work area allows, the
+    // Access page scrolls when it is taller than its area: its last row is reached, the wheel
+    // and the scroll bar move it; Tab onto a row out of view scrolls it into view; every wrapped
+    // text stays whole.
+    dpi_changed(dpi, 192);
+    let high =
+        wait_until(&|| laid_out(192), 5) && resize(50, 50) && wait_until(&|| laid_out(192), 5);
+    let (scrolled, exercised) = page_scrolls_as_needed(access(0, 1), access(13, 1));
+    note(&format!(
+        "page_scroll dpi=192 exercised={exercised} scroll={:?} client={:?}",
+        dialog::page_scroll(),
+        client_size()
+    ));
+    ok &= step(
+        "gui_high_dpi_page_scrolls_when_needed_and_reaches_its_last_row",
+        high && scrolled && wrapped() && page_of(tab) == 1,
+    );
+    if exercised {
+        // From the top, the focus on the row before the last (out of view), then Tab (a posted
+        // key: the message loop's own path) to the last: scrolled into view.
+        let focused = post(dialog::current(), WM_NEXTDLGCTL, access(12, 1) as WPARAM, 1)
+            && wait_until(&|| focus() == access(12, 1), 5);
+        let hidden_before = !in_page_area(access(13, 1));
+        let moved = post(access(12, 1), WM_KEYDOWN, VK_TAB, 0)
+            && wait_until(&|| focus() == access(13, 1), 5);
+        let shown = wait_until(&|| in_page_area(access(13, 1)), 5);
+        note(&format!(
+            "tab_reveal focused={focused} hidden_before={hidden_before} moved={moved} \
+             shown={shown} scroll={:?}",
+            dialog::page_scroll()
+        ));
+        let revealed = focused
+            && hidden_before
+            && moved
+            && shown
+            && dialog::page_scroll().is_some_and(|(at, _, _)| at > 0);
+        ok &= step(
+            "gui_tab_onto_a_row_out_of_view_scrolls_it_into_view",
+            revealed,
+        );
+        // Another page starts at its top.
+        let turned = post(tab, WM_KEYDOWN, VK_RIGHT, 0)
+            && wait_until(
+                &|| page_of(tab) == 2 && dialog::page_scroll().is_some_and(|(at, _, _)| at == 0),
+                5,
+            )
+            && post(tab, WM_KEYDOWN, VK_LEFT, 0)
+            && wait_until(&|| page_of(tab) == 1, 5);
+        ok &= step("gui_another_page_is_shown_from_its_top", turned);
+        let _ = post(dialog::current(), WM_NEXTDLGCTL, list as WPARAM, 1);
+    }
+    dpi_changed(192, dpi);
+    let _ = wait_until(&|| laid_out(dpi), 5);
     // DPI changes (as Windows sends them for another monitor), and back: the font, the layout and
     // the minimum follow; the window, its generation, selection and page stay; one font at a time,
     // and no GDI object is left behind.
@@ -865,9 +1161,12 @@ pub(super) fn run(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Ar
     // parts); after it nothing may grow per change. The count is the whole process's (the tray
     // icon's own bitmaps come and go with the servers' states), so a slack of 2 is allowed: a
     // leak of one object per change would add 4 per round, 16 over the rounds measured.
+    let gdi_after_prior_dpi = (dialog::gdi_objects(), dialog::fonts_owned());
     let mut each = true;
     let mut gdi = Vec::new();
-    for _round in 0..5 {
+    let mut first_settled = None;
+    let dpi_repaints = dialog::dpi_repaints();
+    for round in 0..5 {
         let mut from = dpi;
         for to in [144, 192, 120, dpi] {
             dpi_changed(from, to);
@@ -881,16 +1180,33 @@ pub(super) fn run(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Ar
             from = to;
         }
         gdi.push(dialog::gdi_objects());
+        // UAT11-03: the first round's count once it settles back within the slack of the count
+        // before it (as the open and close cycles below read theirs: what is still being freed
+        // goes, a leak never does), or after 3 s; the count read at once is logged too.
+        if round == 0 {
+            wait_until(
+                &|| dialog::gdi_objects() <= gdi_after_prior_dpi.0 + GDI_SLACK,
+                3,
+            );
+            first_settled = Some(dialog::gdi_objects());
+        }
     }
-    note(&format!("gdi_after_dpi_rounds={gdi:?}"));
+    note(&format!(
+        "gdi_after_dpi_rounds={gdi:?} first_round_settled={first_settled:?}"
+    ));
     ok &= step(
         "gui_dpi_changes_keep_the_window_selection_page_and_one_font",
         each,
     );
+    // UAT-11-B3: each DPI change asks for the whole window, every control and its frame, to be
+    // painted again (requests counted, never what the screen shows: the PO's test sees that).
     ok &= step(
-        "gui_dpi_changes_leave_no_gdi_object",
-        gdi.len() == 5 && gdi[4] <= gdi[0] + GDI_SLACK,
+        "gui_dpi_changes_ask_for_every_control_to_be_repainted",
+        dialog::dpi_repaints() >= dpi_repaints + 20,
     );
+    let (first_ok, later_ok) = dpi_gdi_checks(gdi_after_prior_dpi.0, first_settled, &gdi);
+    ok &= step("gui_dpi_changes_leave_no_gdi_object", later_ok);
+    ok &= step("gui_dpi_first_round_leaves_no_gdi_object", first_ok);
     // Enter applies nothing and closes nothing; Esc closes; Close closes a new one.
     let entered = post(list, WM_KEYDOWN, VK_RETURN, 0)
         && post(dialog::current(), WM_COMMAND, dialog::IDOK, 0);
@@ -902,6 +1218,13 @@ pub(super) fn run(wake: Wake, log: Option<PathBuf>, app_dir: PathBuf, probes: Ar
             && wait_until(&dialog_gone, 10)
             && dialog::fonts_owned() == fonts_before,
     );
+    std::thread::sleep(Duration::from_millis(1000));
+    note(&format!(
+        "gdi_sections before_open={gdi_before_open:?} before_dpi={gdi_before_dpi:?} \
+         after_prior_dpi={gdi_after_prior_dpi:?} rounds={gdi:?} after_close={:?} \
+         (gdi objects, fonts owned)",
+        (dialog::gdi_objects(), dialog::fonts_owned())
+    ));
     let reopened = open()
         && wait_until(&|| selected(dialog::control(ids::LIST)) == Some(0), 5)
         && dialog::current_generation() != generation;
@@ -1336,6 +1659,91 @@ pub(super) fn run_admin(
             && enabled(tab)
             && reachable(rotation_button),
     );
+    // UAT11-02 / UAT11-04: the regeneration confirmed and fitting; its Execute, reached as a
+    // command whatever the button's state, carries nothing out while the window does not show the
+    // confirmation now (as on the Access page); shown again, it is enabled again.
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+        };
+        let dialog_window = dialog::current();
+        let note_window = dialog::control(ids::page(2, 10, 0));
+        let click = || connect_button(4);
+        let nothing = || !rotation_marker.exists() && text_of(note_window).contains(&saved.id);
+        let shown_again = || {
+            wait_until(
+                &|| enabled(rotation_button) && text_of(note_window).contains(&saved.id),
+                8,
+            )
+        };
+        let own_font = font_of(note_window);
+        let twin = twin_font(own_font);
+        let relaid = || resize(1300, 869) && resize(1300, 870);
+        let states: [(&str, bool); 5] = [
+            (
+                "hidden",
+                refused_while(
+                    &|| show_window(dialog_window, SW_HIDE),
+                    &click,
+                    &nothing,
+                    &|| show_window(dialog_window, SW_SHOW),
+                    &shown_again,
+                ),
+            ),
+            (
+                "minimized",
+                refused_while(
+                    &|| show_window(dialog_window, SW_MINIMIZE),
+                    &click,
+                    &nothing,
+                    &|| show_window(dialog_window, SW_RESTORE),
+                    &shown_again,
+                ),
+            ),
+            (
+                "another_page_shown",
+                refused_while(
+                    &|| select_tab_quietly(tab, 1),
+                    &click,
+                    &nothing,
+                    &|| page_of(tab) == 2 || select_tab_quietly(tab, 2),
+                    &shown_again,
+                ),
+            ),
+            (
+                "note_hidden",
+                refused_while(
+                    &|| show_window(note_window, SW_HIDE),
+                    &click,
+                    &nothing,
+                    &|| show_window(note_window, SW_SHOW),
+                    &shown_again,
+                ),
+            ),
+            (
+                // The same face and size (the same lines, the note still whole), but not the
+                // dialog's font object: what was measured is not what is shown.
+                "note_in_a_twin_font",
+                twin != 0
+                    && refused_while(
+                        &|| set_font(note_window, twin),
+                        &click,
+                        &nothing,
+                        &|| set_font(note_window, own_font) && relaid(),
+                        &shown_again,
+                    ),
+            ),
+        ];
+        let twin_deleted = delete_font(twin);
+        append_log(
+            &log,
+            &format!("selftest confirm_not_shown connect={states:?} twin_deleted={twin_deleted}"),
+        );
+        ok &= step(
+            "connect_regeneration_not_shown_now_is_refused_and_shown_again_is_not",
+            states.iter().all(|(_, held)| *held) && twin_deleted && !rotation_marker.exists(),
+        );
+    }
     ok &= step(
         "connect_regeneration_clears_old_token_and_restarts_only_after_success",
         resize(1300, 870)
@@ -1378,13 +1786,15 @@ pub(super) fn run_admin(
         wait_until(&|| status_requests() >= 5, 10)
             && wait_until(&|| text_of(approval) == t(lang, Key::AdminThisTarget), 10),
     );
-    ok &= step(
-        "admin_gui_revoke_without_stopping",
+    let confirm_withdrawal = || {
+        let note = dialog::control(ids::page(1, 2, 0));
+        let expected = fill(
+            lang,
+            Key::AdminConfirmRevoke,
+            &[("name", &saved.name), ("target", &saved.vault_path)],
+        );
         cmd(2)
-            && wait_until(
-                &|| text_of(dialog::control(ids::page(1, 2, 0))).contains(&saved.name),
-                5,
-            )
+            && wait_until(&|| text_of(note) == expected && note_fits(note), 5)
             && cmd(0)
             && wait_until(
                 &|| {
@@ -1393,7 +1803,15 @@ pub(super) fn run_admin(
                         && text_of(last) == t(lang, Key::AdminResultRevoked)
                 },
                 10,
-            ),
+            )
+    };
+    ok &= step("admin_gui_revoke_without_stopping", confirm_withdrawal());
+    ok &= step(
+        "admin_gui_revoke_other_target_for_the_same_instance",
+        std::fs::write(&marker, "other-target").is_ok()
+            && cmd(0)
+            && wait_until(&|| text_of(approval) == t(lang, Key::AdminOtherTarget), 10)
+            && confirm_withdrawal(),
     );
     wake.send(Msg::Quit);
     ok
@@ -1730,13 +2148,13 @@ pub(super) fn run_admin_guards(
             )
             && changes() == 0,
     );
-    // Revoke (a shorter note: it would fit where the grant's does not) in no room at all:
-    // unmeasured as it starts, then measured unfit.
+    // Revoke with no room: unmeasured as it starts, then measured unfit.
     dialog::reserve_confirm_room(100_000);
     ok &= step(
         "admin_guards_revoke_confirmation_unfit_from_its_start",
         cmd(2)
-            && wait_until(&|| note().contains(&a.name), 5)
+            // The full saved path is shown even when the outer viewport cannot fit the note.
+            && wait_until(&|| note().contains(&a.name) && note().contains(&a.vault_path), 5)
             && wait_until(&|| !enabled(execute()) && notice() == resize_hint, 5),
     );
     // UAT-06-B2: Execute is refused (it does not fit), Back takes the mouse; the tab stays enabled.
@@ -1778,6 +2196,80 @@ pub(super) fn run_admin_guards(
             && wait_until(&|| note() == help, 5)
             && changes() == 0,
     );
+    // UAT-11-B2 (B2-2): at 192 DPI (150 % and more) with the smallest window the work area
+    // allows, the page may be taller than its area: the confirmation still fits when its action
+    // row and whole note can be shown at once, starts scrolled to show them, and Execute is
+    // enabled. Scrolled away (the page's end) so that they are not all shown, a click asks for
+    // nothing, says to scroll, and scrolls them back into view; Back leaves it.
+    let dpi = dialog::laid_out_dpi();
+    let home = window_size();
+    dpi_changed(dpi, 192);
+    let high = wait_until(&|| dialog::laid_out_dpi() == 192, 5) && resize(50, 50);
+    settle();
+    let scroll_hint = t(lang, Key::AdminConfirmScroll);
+    let note_control = || dialog::control(ids::page(1, 2, 0));
+    let shown_at_once =
+        || in_page_area(execute()) && in_page_area(grant_button()) && in_page_area(note_control());
+    let confirmed_high = high
+        && cmd(1)
+        && wait_until(
+            &|| {
+                note().contains(&a.name)
+                    && enabled(execute())
+                    && reachable(execute())
+                    && reachable(grant_button())
+                    && shown_at_once()
+                    && dialog::shows_whole(note_control())
+            },
+            5,
+        );
+    let scrollable = dialog::page_scroll().is_some_and(|(_, view, content)| content > view);
+    append_log(
+        &log,
+        &format!(
+            "selftest admin_confirmation dpi=192 scroll={:?} client={:?} scrollable={scrollable}",
+            dialog::page_scroll(),
+            client_size()
+        ),
+    );
+    ok &= step(
+        "admin_guards_high_dpi_confirmation_fits_shown_at_once_and_execute_enabled",
+        confirmed_high && changes() == 0,
+    );
+    if scrollable {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SB_BOTTOM;
+        let grants = changes();
+        let away = page_scroll_request(SB_BOTTOM as u32) && wait_until(&|| !shown_at_once(), 5);
+        if away {
+            cmd(0);
+            settle();
+            ok &= step(
+                "admin_guards_scrolled_away_click_refused_and_scrolled_back",
+                changes() == grants
+                    && wait_until(
+                        &|| notice() == scroll_hint && shown_at_once() && enabled(execute()),
+                        5,
+                    )
+                    && note().contains(&a.name),
+            );
+        } else {
+            append_log(
+                &log,
+                "selftest admin_confirmation the page end still shows the whole confirmation",
+            );
+        }
+    }
+    ok &= step(
+        "admin_guards_high_dpi_back_leaves_the_confirmation",
+        enabled(grant_button())
+            && cmd(1)
+            && wait_until(&|| note() == help && enabled(list), 5)
+            && changes() == 0,
+    );
+    dpi_changed(192, dpi);
+    let _ = wait_until(&|| dialog::laid_out_dpi() == dpi, 5);
+    resize(home.0, home.1);
+    let _ = wait_until(&|| window_size() == home, 5);
     // R2-05: after the confirmation the pages turn again.
     ok &= step(
         "admin_guards_pages_turn_again_after_the_confirmation",
@@ -1804,6 +2296,7 @@ pub(super) fn run_admin_guards(
     // shown control with the mnemonic B (a posted Alt+B carries no keyboard state: the key itself
     // is the PO's test); its command leaves the confirmation.
     let repaints = dialog::page_repaints();
+    let frames = dialog::list_frame_repaints();
     ok &= step(
         "admin_guards_confirmation_asks_for_a_repaint_and_back_reads_back",
         cmd(1)
@@ -1822,7 +2315,14 @@ pub(super) fn run_admin_guards(
             && t(lang, Key::AdminBack).contains("&B")
             && shown_with_mnemonic('b') == vec![grant_button()],
     );
+    // UAT-11-B3: the list, disabled while the confirmation is shown, has its frame (the border
+    // drawn for its state) asked to be painted again (a request counted).
+    ok &= step(
+        "admin_guards_confirmation_asks_for_the_disabled_list_frame_to_be_repainted",
+        !enabled(list) && dialog::list_frame_repaints() > frames,
+    );
     let shown = dialog::page_repaints();
+    let frames_shown = dialog::list_frame_repaints();
     let before_h = client_size().1;
     let resized = resize(w, h - 1)
         && wait_until(&|| client_size().1 == before_h - 1, 5)
@@ -1841,6 +2341,11 @@ pub(super) fn run_admin_guards(
             )
             && changes() == 0
             && page_of(tab) == 1,
+    );
+    // UAT-11-B3: and enabled again, its frame too.
+    ok &= step(
+        "admin_guards_back_asks_for_the_enabled_list_frame_to_be_repainted",
+        enabled(list) && dialog::list_frame_repaints() > frames_shown,
     );
 
     // R2-04: a new generation; its grant's EVENT_ADMIN follows a late one of generation 1.
@@ -1880,6 +2385,93 @@ pub(super) fn run_admin_guards(
             ) != 0
         }
     };
+    // UAT11-02 / UAT11-04: generation 2's grant is confirmed and fits; Execute, reached as a
+    // command whatever the button's state, carries nothing out while the window does not show the
+    // confirmation now: the dialog hidden, minimized, its tab control showing another page, the
+    // note hidden, the note in another font than the dialog's (measured again: unmeasured). Shown
+    // again, Execute is enabled again (and carried out below).
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+        };
+        let dialog_window = dialog::current();
+        let note_window = dialog::control(ids::page(1, 2, 0));
+        let grants = requests("grant", &a.id);
+        let click = || cmd(0);
+        let nothing = || requests("grant", &a.id) == grants && note().contains(&a.name);
+        let shown_again = || wait_until(&|| enabled(execute()) && note().contains(&a.name), 8);
+        let own_font = font_of(note_window);
+        let twin = twin_font(own_font);
+        // A layout measures the note again (in the dialog's font, put back).
+        let relaid = || resize(w, h - 1) && resize(w, h);
+        let states: [(&str, bool); 5] = [
+            (
+                "hidden",
+                refused_while(
+                    &|| show_window(dialog_window, SW_HIDE),
+                    &click,
+                    &nothing,
+                    &|| show_window(dialog_window, SW_SHOW),
+                    &shown_again,
+                ),
+            ),
+            (
+                "minimized",
+                refused_while(
+                    &|| show_window(dialog_window, SW_MINIMIZE),
+                    &click,
+                    &nothing,
+                    &|| show_window(dialog_window, SW_RESTORE),
+                    &shown_again,
+                ),
+            ),
+            (
+                "another_page_shown",
+                refused_while(
+                    &|| select_tab_quietly(tab, 2),
+                    &click,
+                    &nothing,
+                    &|| page_of(tab) == 1 || select_tab_quietly(tab, 1),
+                    &shown_again,
+                ),
+            ),
+            (
+                "note_hidden",
+                refused_while(
+                    &|| show_window(note_window, SW_HIDE),
+                    &click,
+                    &nothing,
+                    &|| show_window(note_window, SW_SHOW),
+                    &shown_again,
+                ),
+            ),
+            (
+                // The same face and size (the same lines, the note still whole), but not the
+                // dialog's font object: what was measured is not what is shown.
+                "note_in_a_twin_font",
+                twin != 0
+                    && refused_while(
+                        &|| set_font(note_window, twin),
+                        &click,
+                        &nothing,
+                        &|| set_font(note_window, own_font) && relaid(),
+                        &shown_again,
+                    ),
+            ),
+        ];
+        let twin_deleted = delete_font(twin);
+        append_log(
+            &log,
+            &format!("selftest confirm_not_shown access={states:?} twin_deleted={twin_deleted}"),
+        );
+        ok &= step(
+            "admin_guards_confirmation_not_shown_now_is_refused_and_shown_again_is_not",
+            states.iter().all(|(_, held)| *held)
+                && twin_deleted
+                && enabled(execute())
+                && requests("grant", &a.id) == grants,
+        );
+    }
     // Same thread, same queue: the click is handled first (it puts generation 2's request and
     // posts its event), then generation 1's late event, then generation 2's.
     ok &= step(
