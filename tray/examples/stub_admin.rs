@@ -136,7 +136,17 @@ fn main() {
     match op.as_str() {
         "status" => {
             answer["status"] = if approved() {
-                serde_json::json!({ "approval": "this_target", "generation": GEN, "mode": "plain", "target": "present" })
+                let relation = if marker
+                    .as_ref()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .as_deref()
+                    == Some("other-target")
+                {
+                    "other_target"
+                } else {
+                    "this_target"
+                };
+                serde_json::json!({ "approval": relation, "generation": GEN, "mode": "plain", "target": "present" })
             } else {
                 serde_json::json!({ "approval": "none", "target": "present" })
             }

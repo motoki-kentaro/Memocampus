@@ -370,6 +370,7 @@ catalog! {
     AdminConfirm { ja: "実行する(&E)", en: "&Execute" }
     AdminBack { ja: "戻る(&B)", en: "&Back" }
     AdminConfirmResize { ja: "確認文と操作が見えるよう、ダイアログを広げてください。", en: "Enlarge the dialog so the full confirmation and action are visible." }
+    AdminConfirmScroll { ja: "確認文全体と操作ボタンを表示してから、もう一度実行してください。", en: "Scroll so the full confirmation and its buttons are shown, then confirm again." }
     AdminUnchecked { ja: "未確認", en: "Not checked" }
     AdminChecking { ja: "確認中…", en: "Checking…" }
     AdminNone { ja: "公開承認なし", en: "No publication approval" }
@@ -396,7 +397,7 @@ catalog! {
     AdminConfirmGrant { ja: "{name} の保存済みVault {target} をMCP Serverへ読み取り公開します。別Targetの承認があれば置き換え、旧HTTP資格情報が無効になる可能性があります。新しい承認世代を発行し、稼働中Serverの従来世代は失効します。即時に永続化され、Cancelでは戻せません。", en: "Allow MCP Server to read {name}'s saved vault {target}. Any approval for another target will be replaced, and old HTTP credentials may be invalidated. This issues a new approval generation and supersedes a running server's old generation. It is immediate and durable; Cancel will not undo it." }
     AdminConfirmReplace { ja: "別Targetの承認を置き換え、旧資格情報が無効になる可能性があります。", en: "This replaces another target's approval and may invalidate old credentials." }
     AdminConfirmRegrant { ja: "再承認で新しい世代を発行します。稼働中Serverの従来世代は失効します。", en: "Reapproval issues a new generation and supersedes the running server's old generation." }
-    AdminConfirmRevoke { ja: "{name} の公開承認とHTTP資格情報を失効します。クライアントの接続・読み取りができなくなる可能性があります。即時操作で、Cancelでは戻せません。", en: "Revoke {name}'s approval and HTTP credentials. Clients may lose connection or reading access. This is immediate; Cancel will not undo it." }
+    AdminConfirmRevoke { ja: "Instance「{name}」に紐づく公開承認とHTTP資格情報を失効します。現在の保存済みVaultは {target} です。承認済みVaultは保存済みVaultと異なる場合があります。クライアントの接続・読み取りができなくなる可能性があります。即時操作で、Cancelでは戻せません。", en: "Revoke the publication approval and HTTP credentials associated with instance {name}. Its currently saved vault is {target}. The approved vault may differ from the saved vault. Clients may lose connection or reading access. This is immediate; Cancel will not undo it." }
     AdminSaveTargetFirst { ja: "DraftのTargetが保存済みTargetと異なります。先に設定を保存してください。", en: "The draft target differs from the saved target. Save settings first." }
     FieldLastRefusal { ja: "直近の起動時の拒否", en: "Refusal at the last start" }
     FieldEndpoint { ja: "HTTPエンドポイント", en: "HTTP endpoint" }
@@ -830,6 +831,28 @@ mod tests {
     #[cfg(debug_assertions)]
     fn a_missing_argument_is_caught() {
         fill(Lang::En, Key::AddressPlanned, &[]);
+    }
+
+    #[test]
+    fn the_revoke_confirmation_distinguishes_the_instance_and_the_two_vault_roles() {
+        let vault = r"C:\Users\someone\AppData\Local\Memocampus\vaults\a-very-long-vault-name-without-any-space-0123456789.sqlite3";
+        for lang in [Lang::Ja, Lang::En] {
+            let text = fill(
+                lang,
+                Key::AdminConfirmRevoke,
+                &[("name", "Alpha"), ("target", vault)],
+            );
+            let scope = match lang {
+                Lang::Ja => format!(
+                    "Instance「Alpha」に紐づく公開承認とHTTP資格情報を失効します。現在の保存済みVaultは {vault} です。承認済みVaultは保存済みVaultと異なる場合があります。"
+                ),
+                Lang::En => format!(
+                    "Revoke the publication approval and HTTP credentials associated with instance Alpha. Its currently saved vault is {vault}. The approved vault may differ from the saved vault."
+                ),
+            };
+            assert!(text.starts_with(&scope), "{text}");
+            assert!(!text.contains('{'), "{text}");
+        }
     }
 
     #[test]
