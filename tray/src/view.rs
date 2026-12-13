@@ -45,13 +45,15 @@ pub fn icon_kind(state: &ServerState) -> IconKind {
     }
 }
 
-/// The colour of each state: grey, yellow (starting and stopping), green, red.
+/// The colour of each state: grey, yellow (starting and stopping), blue (running), vermilion
+/// (error); yellow, blue and vermilion from the Okabe-Ito palette, chosen to be easier to tell apart
+/// for more kinds of colour vision (an improvement, not a guarantee for every kind).
 pub fn icon_color(kind: IconKind) -> [u8; 3] {
     match kind {
         IconKind::Stopped => [128, 128, 128],
-        IconKind::Starting | IconKind::Stopping => [230, 180, 0],
-        IconKind::Running => [40, 160, 70],
-        IconKind::Error => [200, 50, 50],
+        IconKind::Starting | IconKind::Stopping => [0xF0, 0xE4, 0x42],
+        IconKind::Running => [0x00, 0x72, 0xB2],
+        IconKind::Error => [0xD5, 0x5E, 0x00],
     }
 }
 
@@ -62,6 +64,11 @@ pub fn icon_rgba(kind: IconKind) -> Vec<u8> {
     // A 5 x 5 letter M, each cell 3 x 3 pixels, centred.
     const M: [&str; 5] = ["X...X", "XX.XX", "X.X.X", "X...X", "X...X"];
     let [r, g, b] = icon_color(kind);
+    // Black on the light yellow (white would barely show), white on every other colour.
+    let letter = match kind {
+        IconKind::Starting | IconKind::Stopping => [0, 0, 0],
+        IconKind::Stopped | IconKind::Running | IconKind::Error => [255, 255, 255],
+    };
     let size = ICON_SIZE as i32;
     let centre = (size - 1) as f32 / 2.0;
     let mut pixels = vec![0u8; (ICON_SIZE * ICON_SIZE * 4) as usize];
@@ -79,7 +86,7 @@ pub fn icon_rgba(kind: IconKind) -> Vec<u8> {
                 && M[cell_y as usize].as_bytes()[cell_x as usize] == b'X';
             let rim = distance > 13.0;
             let colour = if in_letter {
-                [255, 255, 255]
+                letter
             } else if rim {
                 [r / 2, g / 2, b / 2]
             } else {
