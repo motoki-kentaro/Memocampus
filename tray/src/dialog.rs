@@ -73,16 +73,16 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontIndirectW, DeleteObject, DrawTextW, GetDC, GetDeviceCaps, GetMonitorInfoW,
     GetStockObject, GetTextMetricsW, InvalidateRect, MonitorFromPoint, MonitorFromWindow,
-    ReleaseDC, SelectObject, DEFAULT_GUI_FONT, DT_CALCRECT, DT_EXPANDTABS, DT_NOPREFIX,
-    DT_WORDBREAK, HFONT, LOGPIXELSY, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, TEXTMETRICW,
+    RedrawWindow, ReleaseDC, SelectObject, DEFAULT_GUI_FONT, DT_CALCRECT, DT_EXPANDTABS,
+    DT_NOPREFIX, DT_WORDBREAK, HFONT, LOGPIXELSY, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, TEXTMETRICW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     LVCOLUMNW, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
     LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
     LVM_SETITEMTEXTW, LVN_ITEMCHANGED, NMHDR, NMLISTVIEW, TCITEMW, TCM_ADJUSTRECT, TCM_GETCURSEL,
-    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, WC_LISTVIEWW, WC_TABCONTROLW,
+    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, TCN_SELCHANGING, WC_LISTVIEWW, WC_TABCONTROLW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -91,10 +91,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetDlgItem, GetNextDlgTabItem, GetWindowLongPtrW, IsChild, LoadIconW, MoveWindow,
     PostMessageW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, SystemParametersInfoW, BM_GETCHECK, BM_SETCHECK, DLGTEMPLATE,
-    GWLP_USERDATA, MINMAXINFO, MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_GETMINMAXINFO, WM_INITDIALOG, WM_KEYDOWN, WM_NCDESTROY, WM_NEXTDLGCTL,
-    WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SIZE,
+    DWLP_MSGRESULT, GWLP_USERDATA, MINMAXINFO, MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_INITDIALOG, WM_KEYDOWN, WM_NCDESTROY,
+    WM_NEXTDLGCTL, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SIZE,
 };
 
 /// Posted to the owner (the tray's hidden window): `wparam` the generation, `lparam` an `EVENT_*`.
@@ -1000,6 +1000,15 @@ static CONFIRM_ROOM: AtomicI32 = AtomicI32::new(0);
 static PAGE_TURNS_REFUSED: AtomicU64 = AtomicU64::new(0);
 static PAGE_CHANGES_REFUSED: AtomicU64 = AtomicU64::new(0);
 static PAGE_CHANGES_DONE: AtomicU64 = AtomicU64::new(0);
+/// UAT-06-B2 (self-test probe): repaints of the tab control asked for after a confirmation was
+/// shown or left, or its pages' controls moved with the tab control in place. Counts the request,
+/// never that the screen is right.
+static PAGE_REPAINTS: AtomicU64 = AtomicU64::new(0);
+
+/// The tab control's repaints asked for so far (self-test).
+pub fn page_repaints() -> u64 {
+    PAGE_REPAINTS.load(Ordering::SeqCst)
+}
 
 /// Self-test (R2-01): reserves `px` of the Access page area from the next layout on. Nothing
 /// outside a self-test run.
@@ -1588,6 +1597,17 @@ unsafe extern "system" fn dialog_proc(
                         on_user_selection();
                     }
                 }
+                // UAT-06-B2: the tab control stays enabled (its pages' controls are its
+                // children: a disabled parent takes the mouse from an enabled confirmation
+                // button); a page change asked for while an administration operation is locked
+                // is refused here, before the tab control moves its selection.
+                TCN_SELCHANGING if header.idFrom == ids::TAB as usize => {
+                    if page_change_refused() {
+                        // SAFETY: our own dialog; DLGPROC's result of a notification goes there.
+                        unsafe { SetWindowLongPtrW(dialog, DWLP_MSGRESULT as i32, 1) };
+                        return 1;
+                    }
+                }
                 TCN_SELCHANGE if header.idFrom == ids::TAB as usize => on_page_change(),
                 _ => {}
             }
@@ -1747,6 +1767,13 @@ struct Gui {
     admin_requesting: bool,
     admin_requesting_change: bool,
     admin_ack_seen: u64,
+    /// UAT-06-B2: whether the last layout was of a confirmation, and where it put the tab control
+    /// and the pages' controls (by handle): a confirmation shown or left, or a page layout that
+    /// changed with the tab control in the same place (not a resize), asks for the tab control to
+    /// be painted again.
+    laid_out_confirming: bool,
+    placed_tab: Option<Rect>,
+    placed: HashMap<usize, Rect>,
 }
 
 /// The state of a check box.
@@ -2275,7 +2302,9 @@ impl Gui {
         }
         wanted.extend([
             (self.list, !locked),
-            (self.tab, !locked),
+            // UAT-06-B2: never disabled (the pages' controls are its children); page changes are
+            // refused where they are asked for (`TCN_SELCHANGING`, `turn_page`, `on_page_change`).
+            (self.tab, true),
             (
                 self.add,
                 can_save && self.draft.is_some() && count < crate::settings::MAX_INSTANCES,
@@ -3537,6 +3566,17 @@ fn next_page(page: usize, count: usize, forward: bool) -> usize {
     }
 }
 
+/// Whether a page change the tab control asks for (`TCN_SELCHANGING`: a click on a tab, its own
+/// keys) is refused: while an administration operation is locked, and when the dialog's state
+/// cannot be read (fail closed).
+fn page_change_refused() -> bool {
+    let refused = with_gui(|gui| gui.admin_operation_locked()) != Some(false);
+    if refused {
+        PAGE_CHANGES_REFUSED.fetch_add(1, Ordering::SeqCst);
+    }
+    refused
+}
+
 /// The user chose another page.
 fn on_page_change() {
     let Some(tab) = with_gui(|gui| gui.tab) else {
@@ -3962,6 +4002,9 @@ fn build(dialog: HWND, lang: Lang) -> Result<(), ()> {
         admin_requesting: false,
         admin_requesting_change: false,
         admin_ack_seen: 0,
+        laid_out_confirming: false,
+        placed_tab: None,
+        placed: HashMap::new(),
     };
     let (font_handle, controls) = (gui.font.handle, gui.controls());
     GUI.with(|slot| *slot.borrow_mut() = Some(gui));
@@ -4537,7 +4580,7 @@ fn relayout(dialog: HWND) {
         run(plan);
     }
     let moves = with_gui(|gui| {
-        let mut moves = Vec::new();
+        let mut moves: Vec<(HWND, Rect)> = Vec::new();
         for (at, kinds) in kinds.iter().enumerate() {
             let rects = layout::page(display, gui.dpi, gui.line_px, kinds);
             for (row, rect) in gui.pages[at].iter().zip(rects) {
@@ -4564,11 +4607,45 @@ fn relayout(dialog: HWND) {
                 display.h - 2 * pad,
             ),
         ));
-        moves
+        // UAT-06-B2: whether this layout follows a confirmation shown or left (its page's texts,
+        // shown controls and enabled states all changed just before), or moved any of the pages'
+        // controls while the tab control stayed where it was. A resize moves the tab control too
+        // and is not counted here.
+        let confirming = gui.confirm.is_some();
+        let confirmation_changed = confirming != gui.laid_out_confirming;
+        gui.laid_out_confirming = confirming;
+        let tab_same = gui.placed_tab == Some(frame.tab);
+        let mut pages_moved = false;
+        for (hwnd, rect) in &moves {
+            pages_moved |= gui.placed.insert(*hwnd as usize, *rect) != Some(*rect);
+        }
+        gui.placed_tab = Some(frame.tab);
+        (moves, confirmation_changed || (tab_same && pages_moved))
     })
     .unwrap_or_default();
+    let (moves, repaint) = moves;
     for (hwnd, rect) in moves {
         move_to(hwnd, rect);
+    }
+    // UAT-06-B2: the page's controls changed one by one (texts, shown or hidden, enabled, moved),
+    // each repainting only itself, and what was under or around them can stay on the screen (old
+    // text, cut letters, stale edges until the window is painted again: a minimize and restore
+    // shows it right). Once all is in place, the tab control and everything in it is marked to be
+    // painted again: once, at the next WM_PAINT (no painting here, nothing called back into this
+    // module), and only after such a change.
+    if repaint {
+        // SAFETY: our own tab control; no rectangle or region (the whole of it).
+        let asked = unsafe {
+            RedrawWindow(
+                tab,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            )
+        } != 0;
+        if asked {
+            PAGE_REPAINTS.fetch_add(1, Ordering::SeqCst);
+        }
     }
     let mut inside = RECT::default();
     // SAFETY: our own list view.
