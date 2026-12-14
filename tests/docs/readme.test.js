@@ -174,12 +174,12 @@ test("section 3 gives the same four clean-install steps in both languages", () =
   assert.match(ja1, /上書きアップグレードはサポートされません/);
   assert.match(en1, /clean installation instructions in the Installer README/);
   assert.match(en1, /In-place upgrades from v0\.1\.0 are unsupported/);
-  // 2: obtain and verify the Windows installer after publication.
-  assert.match(ja2, /正式公開後[^。]*v0\.2\.0[^。]*SHA256SUMS/);
-  assert.match(en2, /After publication[^.]*v0\.2\.0[^.]*SHA256SUMS/);
-  // 3: add the matching extension from the Store.
-  assert.match(ja3, /Chrome Web Store[^。]*拡張機能を追加[^。]*対応/);
-  assert.match(en3, /Chrome Web Store[^.]*matching v0\.2\.0/);
+  // 2: obtain the v0.2.0 Windows installer from the Releases page and verify it.
+  assert.match(ja2, /GitHub Releasesからv0\.2\.0[^。]*SHA256SUMS/);
+  assert.match(en2, /v0\.2\.0 Windows installer from GitHub Releases[^.]*SHA256SUMS/);
+  // 3: add the extension from the Store and check that its version matches the Windows app.
+  assert.match(ja3, /Chrome Web Store[^。]*拡張機能を追加[^。]*Windowsアプリと同じv0\.2\.0/);
+  assert.match(en3, /Chrome Web Store[^.]*v0\.2\.0, the same as the Windows app/);
   // 4: complete per-profile setup, then optionally configure an MCP instance.
   assert.match(ja4, /\[初回セットアップ\]\(#4-初回セットアップ\)/);
   assert.match(ja4, /TrayでMCP Instance/);
@@ -194,11 +194,12 @@ test("section 3 gives the same four clean-install steps in both languages", () =
   assert.match(section(docs[EN], 3), /The store choice opens a page; it does not install the extension/);
 });
 
-// The v0.2.0 release is being prepared; only the canonical releases page is linked until publication.
+// v0.2.0 is the current release; only the canonical releases page is linked (the release's own SHA256SUMS.txt is the
+// reference for its files, so no release tag or file hash is copied into the READMEs).
 const RELEASES_URL = "https://github.com/motoki-kentaro/Memocampus/releases";
 const releaseLinks = (md) => [...md.matchAll(/\[([^\]]+)\]\(([^)\s]+)\)/g)].filter(([, , url]) => url === RELEASES_URL).map(([, text]) => text);
 
-test("the distribution status distinguishes the v0.2.0 release preparation from published v0.1.0 checks", () => {
+test("the distribution status names v0.2.0 as the release and keeps the v0.1.0 checks separate from its acceptance", () => {
   for (const md of [docs[JA], docs[EN]]) {
     assert.equal(releaseLinks(intro(md)).length, 1, "the status notice links the canonical Releases page");
     assert.equal(releaseLinks(section(md, 3)).length, 1, "the Windows app row links the canonical Releases page");
@@ -208,12 +209,20 @@ test("the distribution status distinguishes the v0.2.0 release preparation from 
     assert.doesNotMatch(md, /releases\/tag\/v0\.2\.0/);
     assert.doesNotMatch(md, /releases\/tag\/v0\.1\.0/);
   }
-  assert.match(intro(docs[JA]), /v0\.2\.0はリリース準備中/);
-  assert.match(intro(docs[EN]), /v0\.2\.0 is being prepared for release/);
-  assert.match(section(docs[JA], 3), /v0\.2\.0リリース準備中/);
-  assert.match(section(docs[EN], 3), /v0\.2\.0 release preparation/);
-  assert.match(section(docs[JA], 3), /正式公開後/);
-  assert.match(section(docs[EN], 3), /After publication/);
+  // The status notice states the matching v0.2.0 pair; no pre-release wording is left anywhere.
+  assert.match(intro(docs[JA]), /どちらもv0\.2\.0を揃えてください/);
+  assert.match(intro(docs[EN]), /use v0\.2\.0 of both/);
+  assert.match(section(docs[JA], 3), /現在のリリースはv0\.2\.0です/);
+  assert.match(section(docs[EN], 3), /The current release is v0\.2\.0/);
+  assert.doesNotMatch(docs[JA], /リリース準備中|正式公開後/);
+  assert.doesNotMatch(docs[EN], /being prepared|release preparation|After publication/);
+  // The v0.2.0 acceptance is stated with its result and what it did not confirm, and points to the acceptance record.
+  assert.match(section(docs[JA], 3), /v0\.2\.0の受入試験（UAT-12）[^\n]*PASS WITH NOTES/);
+  assert.match(section(docs[EN], 3), /v0\.2\.0 acceptance test \(UAT-12\)[^\n]*PASS WITH NOTES/);
+  assert.match(section(docs[JA], 3), /次の項目は確認していません/);
+  assert.match(section(docs[EN], 3), /Not confirmed:/);
+  assert.match(section(docs[JA], 3), /\(installer\/E2E-ACCEPTANCE\.md\)/);
+  assert.match(section(docs[EN], 3), /\(installer\/E2E-ACCEPTANCE\.md\)/);
   assert.match(section(docs[JA], 3), /上書き更新はサポートされません/);
   assert.match(section(docs[EN], 3), /In-place upgrades from v0\.1\.0 to v0\.2\.0 are unsupported/);
   // Existing v0.1.0 acceptance notes remain explicitly historical and are not represented as v0.2.0 results.

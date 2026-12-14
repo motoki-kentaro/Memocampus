@@ -24,6 +24,15 @@ isolated Windows 11 x64 VM and reported what was confirmed; those reports are re
 PASS and not a direct verification, and every row is still NOT RUN (A10: PASS for the C runtime start only, with the
 test build). Windows 11 x64 is the verified platform; Windows 10 is not verified; Windows Server is not supported.
 
+The **v0.2.0** release candidate accepted by UAT-12 is `Memocampus-Setup-x64.exe`, SHA-256
+`b5e80b3a41dda51fa2478b61b15bd7083704b238ba9b5e7c46827bc050bad06d` (run 49132949772, commit
+75604fe225119cdfc296505771a4348e8040ce36, product channel). The Chrome Web Store package of the same run (artifact
+`chrome-extension-store-package`) is `memocampus-extension-0.2.0.zip`, SHA-256
+`bb7d7e74984471255869361bf7e0db06c5f3c8240f6be7662192f290fdbc51eb`. These hashes identify the files that were accepted.
+The files of a tagged release are built separately and are identified by that release's own `SHA256SUMS.txt`, never by
+these values. UAT-12 was judged PASS WITH NOTES with no release blocker; the result, what was not run and the notes are
+in `installer\E2E-ACCEPTANCE.md` ("UAT-12").
+
 ## What the installer does
 
 | | |
@@ -409,6 +418,14 @@ Tray window tests need a desktop; the workflow runs the tray's tests with `--fea
 install/update/uninstall is NOT_RUN. Actions are pinned to exact versions and listed in `actions.lock` (the
 `upload-artifact` entry was added by hand from the tag's commit: run `gh actions-lock` to regenerate it).
 No hard-coded owner: nothing refers to the repository's owner, so it keeps working after a move to an organisation.
+
+**The stage check in the `build` job**: the step "Installer static checks incl. the stage (after staging)" runs
+`verify-static.ps1`, which looks for the stage only in `installer\stage`, while the workflow stages into
+`target-dist\stage`. In run 49132949772 that check therefore printed `SKIP  stage folder absent`. The same rule, that the
+stage holds exactly the three executables, is enforced by `build.ps1` on the explicit `-StageDir` (it stops the build
+otherwise), together with each entry being a file, the recorded size and SHA-256, the import-table check, the staged Tray
+icon check and the recheck after compiling; that run's build passed them. The step's name says more than it checks on
+the runner; the workflow has not been changed for this.
 
 **Inno Setup on the runner**: an existing `C:\Program Files\Inno Setup 7` is used (and `build.ps1` still insists on exactly
 7.1.1, read from the compiler's own output). If it is absent the job downloads the installer named by the repository

@@ -4,7 +4,7 @@ Memocampus MCP Serverは読み取り専用です。各プロセスは必須のIn
 
 The Memocampus MCP server is read-only. Each process starts with a required instance ID and absolute Vault path, and keeps that Vault fixed for its lifetime. It does not follow a Chrome profile's Active Vault. Publication approval for that instance is required with either transport.
 
-> **リリース状況 / Release status:** v0.2.0 is being prepared. These instructions describe the current source contract; check the published release and matching Extension version before using a release build.
+> **リリース状況 / Release status:** この手順はv0.2.0を対象とします。Windowsアプリと拡張機能は、どちらもv0.2.0を揃えて使ってください。These instructions apply to v0.2.0. Use v0.2.0 of both the Windows app and the extension.
 
 ## TrayでInstanceを準備する / Prepare an instance in Tray
 

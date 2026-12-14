@@ -17,7 +17,7 @@
 Windows版Google Chromeで見たWebページ・画像・ページの原本を、あなたのPC上の「Vault」に記録し、あとから検索・再発見するためのツールです。閲覧情報をユーザー自身が管理し、特定のAIサービスに依存しないことを大切にしています。
 
 > [!IMPORTANT]
-> v0.2.0はリリース準備中です。正式公開前のため、ダウンロード可否や各配布先のバージョンを確認してから利用してください。公開時は[GitHub Releases](https://github.com/motoki-kentaro/Memocampus/releases)にWindows版、[Chrome Web Store](https://chromewebstore.google.com/detail/memocampus/cdklofjfcjagkaclekmicliailmlnfla)に拡張機能を掲載します。Windowsアプリと拡張機能は、対応するv0.2.0を揃えてください。
+> v0.2.0では、Chrome ProfileごとのVault、複数のMCP Instance、Instance単位の公開承認とHTTP Bearer Token認証を導入しました。Windows版は[GitHub Releases](https://github.com/motoki-kentaro/Memocampus/releases)、拡張機能は[Chrome Web Store](https://chromewebstore.google.com/detail/memocampus/cdklofjfcjagkaclekmicliailmlnfla)から入手し、Windowsアプリと拡張機能はどちらもv0.2.0を揃えてください。v0.1.0からの上書きアップグレードはサポートされません（[9章](#9-v010からの移行とアンインストール)）。
 
 ## 1. Memocampusとは
 
@@ -53,18 +53,18 @@ Memocampusは、次の2つの部品を別々に導入します。どちらか一
 | 部品 | 入手先 | 現在の状況 |
 |---|---|---|
 | Chrome拡張機能「Memocampus」 | [Chrome Web StoreのMemocampusのページ](https://chromewebstore.google.com/detail/memocampus/cdklofjfcjagkaclekmicliailmlnfla) | 公開中。Chromeへの追加は、あなたがストアで行います |
-| Windowsアプリ（Native Host・MCPサーバー・トレイ） | [GitHub Releases](https://github.com/motoki-kentaro/Memocampus/releases)の `Memocampus-Setup-x64.exe` | v0.2.0リリース準備中。正式公開後にバージョンとSHA-256を確認してください |
+| Windowsアプリ（Native Host・MCPサーバー・トレイ） | [GitHub Releases](https://github.com/motoki-kentaro/Memocampus/releases)の `Memocampus-Setup-x64.exe` | v0.2.0。同じリリースの`SHA256SUMS.txt`でSHA-256を確認してください |
 
 ### 導入の手順
 
 1. [Installer READMEのクリーンインストール手順](installer/README.md#v020-clean-installation)を確認してください。v0.1.0からの上書きアップグレードはサポートされません。
-2. 正式公開後、GitHub Releasesからv0.2.0のWindows Installerを入手し、同じリリースの`SHA256SUMS.txt`と照合してから実行します。Installerは拡張機能をインストールしません。
-3. Chrome Web StoreでMemocampusの拡張機能を追加し、表示されている版がWindowsアプリと対応していることを確認します。
+2. GitHub Releasesからv0.2.0のWindows Installerを入手し、同じリリースの`SHA256SUMS.txt`と照合してから実行します。Installerは拡張機能をインストールしません。
+3. Chrome Web StoreでMemocampusの拡張機能を追加し、表示されている版がWindowsアプリと同じv0.2.0であることを確認します。
 4. 対象Chrome Profileで[初回セットアップ](#4-初回セットアップ)を行い、その後必要ならTrayでMCP Instanceを設定します。
 
 ### リリース状況
 
-- v0.2.0はリリース準備中です。公開済みであるとは限りません。
+- 現在のリリースはv0.2.0です。Windowsアプリと拡張機能は、同じv0.2.0を揃えて使ってください。
 - Windowsアプリは自動更新しません。配布先のリリース情報を確認してください。
 - v0.1.0からv0.2.0への上書き更新はサポートされません。旧版をアンインストールしてからクリーンインストールしてください（[Installer README](installer/README.md#v020-clean-installation)）。
 - ソースコードから自分でビルドして試す方法は、[開発者向けガイド](docs/development.md)にあります（開発者向けです）。
@@ -84,7 +84,18 @@ Memocampusは、次の2つの部品を別々に導入します。どちらか一
 最後の画面には「Memocampusを今すぐ起動」と「Chrome Web Storeを開く」の選択肢があります（初期状態ではオフ）。ストアの選択肢はページを開くだけで、拡張機能をインストールしません。Trayはログオン時に起動する設定を持ちますが、MCP Instanceは自動では作成されません。Serverを起動するには、Instanceを設定し、Targetを公開承認してから起動します。Trayでは設定ファイルの再読み込み、ログフォルダ表示、終了もできます。
 
 > [!WARNING]
-> インストーラーにはコード署名がありません。SmartScreenの警告が表示される場合があります。正式公開後にGitHub Releasesから入手し、ファイルのSHA-256が同じリリースの`SHA256SUMS.txt`と一致することを確認してください。SHA-256はPowerShellの`Get-FileHash .\Memocampus-Setup-x64.exe`で確認できます。
+> インストーラーにはコード署名がありません。SmartScreenの警告が表示される場合があります。GitHub Releasesから入手し、ファイルのSHA-256が同じリリースの`SHA256SUMS.txt`と一致することを確認してください。SHA-256はPowerShellの`Get-FileHash .\Memocampus-Setup-x64.exe`で確認できます。
+
+### v0.2.0で確認された範囲
+
+- v0.2.0の受入試験（UAT-12）を、リリース候補のインストーラーで、既存のVaultや設定があるWindows 11 x64の実機で行いました。判定はPASS WITH NOTESで、リリースを止める問題はありませんでした。確認したのは次のとおりです。
+  - TrayとMCP Serverが動いたままでも、アンインストーラーがそれらを正常に終了させてから削除すること
+  - アンインストール・再インストール・再ログオンの前後で、Vault・暗号鍵・設定・公開承認・Bearer Tokenが保たれ、説明できない変化がないこと
+  - 再インストール後、再ログオンしてもTrayとMCP Serverが勝手に起動しないこと
+  - Trayを起動すると、既存のMCP Instanceが既存の設定とTokenで起動し、Tokenなし・誤ったToken・別InstanceのTokenを拒否すること。MCPからの読み取りでVaultが変更されないこと
+  - 既存のActive Vaultを選び直さずに使え、暗号化Vaultをふっかつのじゅもんの再入力なしで開けること。既存の記録が検索でき、新しい記録が保存されること
+- 次の項目は確認していません：複数のChrome Profileの分離、外部AIクライアントからの再接続（MCPプロトコルの直接呼び出しで代替）、バックアップからの復元、リリース候補のアンインストーラーの正式な試験。拡張機能の接続は、ストア版と同じソースの未パッケージ版で確認しました。
+- 確認したのはリリース候補のファイルです。GitHub Releasesで配布するファイルは、そのリリースの`SHA256SUMS.txt`で確認してください。詳細は[受入試験の記録](installer/E2E-ACCEPTANCE.md)にあります。
 
 ### v0.1.0で確認された範囲
 
@@ -96,7 +107,7 @@ Memocampusは、次の2つの部品を別々に導入します。どちらか一
   - 最後の画面の選択肢が期待どおりに動き、オフラインでもインストールが完了すること
   - アンインストールが完了すること
   - MCPサーバーが起動すること（v0.1.0より前の製品版ビルドで確認）
-- v0.2.0の実機受入は別途行われます。ここに記載したv0.1.0の確認をv0.2.0の動作保証として扱わないでください。
+- v0.2.0で確認した範囲は、上の「v0.2.0で確認された範囲」を参照してください。ここに記載したv0.1.0の確認をv0.2.0の動作保証として扱わないでください。
 
 ## 4. 初回セットアップ
 
@@ -267,6 +278,7 @@ Chrome ProfileのVault選択と、MCP InstanceのTargetは独立しています�
 
 ### トレイとMCPサーバー
 
+- v0.2.0のTrayは、設定画面を高DPI表示とスクロールに対応させ、確認画面の配置と、状態アイコンの色の見分けやすさを改善しました。
 - Windows TrayはInstanceの作成・編集、Vault Target指定、公開承認・撤回、Start／Stop／Restart、Start All／Stop All、自動起動、削除を管理します。ConnectタブではLoopback EndpointとInstance別HTTP Bearer Tokenを表示・コピーでき、Tokenを再発行できます。再発行後はAIクライアント側のTokenも更新してください。
 - Tray管理のHTTP Serverは`127.0.0.1`（このPC内）で待ち受け、PortはInstanceごとに設定します（8765はCLIの既定値です）。MCP endpointは`/mcp`です。接続には、そのInstanceの公開承認とHTTP Bearer Tokenの両方が必要です。公開承認はアクセス対象を決め、TokenはHTTP接続を認証する別の仕組みです。
 - HTTP ServerはHostを検証し、ブラウザーOrigin付きの要求を受け付けません。標準の待受はLoopbackであり、外部ネットワークに公開するサービスではありません。
@@ -295,7 +307,7 @@ Windowsアプリは自動更新しません。今後の更新方法は各リリ�
 ## 10. 既知の制限
 
 - 対応しているのはWindows 10 / 11（x64）版のGoogle Chrome 116以降です。Windows 10は未検証、Windows Serverはサポート対象外です。
-- v0.2.0はリリース準備中です。公開状態やクライアント互換性を確認してから利用してください。
+- MCPクライアントとの互換性は、クライアントごとに接続方式（Streamable HTTP／stdio）と設定を確認してから利用してください。
 - インストーラーにコード署名がありません。
 - 古いバージョンで作成したVault（スキーマ9以前）は使えません。変換もできません。
 - Chrome Profile別Vault設定とMCP Instance設定は独立しています。Vaultの不存在や承認状態が不明なときは自動作成・自動公開しません。
