@@ -12,6 +12,9 @@ met before the public release of v0.1.0**, the first public release of the Windo
 file that is to be published (same SHA-256), not on the review pre-release `v0.1.0-review.1`. Nothing here may be
 written up as PASS until someone has run it and kept the evidence.
 
+For **v0.2.0**, the release candidate was accepted by a separate real-machine test, UAT-12 (PASS WITH NOTES, no release
+blocker), recorded below under "UAT-12". The rows of sections A to F are not rewritten by it.
+
 ## Where to run it
 
 In an isolated Windows 11 x64 environment that is **not** a development machine (Windows 11 x64 is the platform
@@ -103,6 +106,54 @@ commit a0018f2663982e85fd9a24d412a22d5b7e0e07ba), in an isolated Windows 11 x64 
 | O7 | Offline, the installation stayed complete | A6 | |
 | O8 | A silent install succeeded | A7, F8 | that neither the tray nor the browser was started (A7); the other language (F8) |
 | O9 | The uninstall succeeded | C4 | the files, shortcut and uninstaller removed (C4); the tray quit (C1); the registrations (C2, C3); **the data kept (C5)**; the extension kept (C6) |
+
+## UAT-12 (v0.2.0 release candidate)
+
+**Result: PASS WITH NOTES, CLOSED. Release blocker: none.** Cycle 1: PASS WITH NOTES. Cycle 2: SKIPPED by the product
+owner's decision.
+
+- **Build under test**: `Memocampus-Setup-x64.exe`, SHA-256
+  `b5e80b3a41dda51fa2478b61b15bd7083704b238ba9b5e7c46827bc050bad06d`, run 49132949772, commit
+  75604fe225119cdfc296505771a4348e8040ce36 (product channel). The Chrome Web Store package of the same run,
+  `memocampus-extension-0.2.0.zip`, has SHA-256 `bb7d7e74984471255869361bf7e0db06c5f3c8240f6be7662192f290fdbc51eb`.
+  These identify the accepted files only; a tagged release's files are identified by that release's `SHA256SUMS.txt`.
+- **Where**: the product owner's own Windows 11 x64 PC with existing Vaults, keys, settings, approvals and a v0.2.0
+  candidate already installed. This departs from "Where to run it" above and was approved by the product owner for
+  UAT-12 only; every Vault, key and external backup was copied and hash-checked before the first change.
+- **Evidence**: setup and uninstall logs (`/LOG`), `e2e-snapshot.ps1` snapshots before and after each step with their
+  compare outputs, and hashes of the protected files outside the data folder. The evidence is kept outside the
+  repository because it describes a real profile; no token, key, Recovery Spell or browsing record is in it or here.
+
+| Part | What was checked | Result |
+|---|---|---|
+| A | Inventory and backup of every Vault, key and external file before the test (hashes compared) | PASS WITH NOTES |
+| B | Uninstall with the tray and two tray-managed MCP servers running: the tray asked to quit and ended (exit 0), the servers stopped by the tray (exit 0), nothing force-killed | PASS |
+| C | Uninstall: the programs, Start menu entry, uninstall record, the installation's own Native Messaging registration and Run value removed; a manifest edited by hand kept (reported as `KEPT`); files the product does not own kept | PASS |
+| E | Reinstall: completed; the three executables equal `stageExecutables` of `build-info.json`; the registration names the installed manifest; the manifest allows only the Web Store id; no Run value restored; nothing started; the Web Store choice shown on the last page | PASS |
+| H, G-1 | After signing in again: neither the tray nor an MCP server started; no Run, RunOnce, Startup folder or `StartupApproved` entry | PASS |
+| G-2 | Tray started by hand: both existing instances started with their existing settings, approvals and tokens (no token re-created); reads answered from the intended Vaults; no token, a wrong token and the other instance's token refused (401); the Vault files' SHA-256 equal before and after reading | PASS WITH NOTES |
+| F | Existing Vault reuse with the extension: profile ids kept, Native Host reconnected, the Active Vault reused without selecting it again, the encrypted Vault opened without the Recovery Spell, existing records found, a new record saved and found | PASS (F-1 to F-6); F-7 NOT RUN |
+| D | User assets after each step and at the end: Vaults, keys, settings, approvals and tokens equal the first snapshot; the only changes are log appends and the records added by F; external files unchanged. Unexplained differences: 0 | PASS |
+
+**Not run (not blockers, by the product owner's decision)**:
+- F-7: separation between two Chrome profiles.
+- Reconnection from an external AI client. G-2 used direct MCP protocol calls (`tools/list`, `tools/call`) over
+  Streamable HTTP instead.
+- Restoring a backup.
+- Cycle 2, which included a formal test of this candidate's own uninstaller. The uninstaller exercised in Cycle 1 came
+  from an earlier v0.2.0 candidate. The product owner ran this candidate's uninstaller outside the test, without a log;
+  that run is not counted as a result, and the product owner accepted the remaining risk.
+
+**Notes**:
+- For F, the unpacked extension from the same commit was used. Its id was added to the installed manifest's
+  `allowed_origins` as a recorded test adjustment, after E had been judged on the unmodified manifest.
+- The tray menu showed "start at Windows logon" as on while no Run value was registered. Starting the tray did not
+  register one.
+- `Get-NetTCPConnection` and `netstat` did not show the loopback listeners reliably on that PC. Listening was judged
+  by a TCP connect probe.
+- In the `build` job of run 49132949772, the stage check of `verify-static.ps1` printed `SKIP  stage folder absent`
+  because it looks in `installer\stage` while the workflow stages into `target-dist\stage`. `build.ps1` enforced the
+  same rule, and more, on the explicit `-StageDir`, and that build passed (`installer\README.md`, CI section).
 
 ## A. New installation
 
