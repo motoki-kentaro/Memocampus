@@ -9,9 +9,9 @@ use memocampus_native_host::secure_vault::{cipher, key_store, recovery};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+
+mod common;
 
 const SAVE_ID: &str = "6a1d2c3b-5a6e-4d7f-8091-a2b3c4d5e6f8";
 
@@ -37,41 +37,29 @@ impl Drop for TempDir {
     }
 }
 
-/// One host process with `app` as its application directory.
+/// One host process with `app` as its application directory. Issue #105: as the extension
+/// sends it, for the test's Chrome profile (`common`).
 fn host(app: &Path, messages: &[Value]) -> Vec<Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_memocampus-native-host"))
-        .env("MEMOCAMPUS_APP_DIR", app)
-        .env_remove("MEMOCAMPUS_DB")
-        .current_dir(app)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    for message in messages {
-        let mut message = message.clone();
-        if message.get("requestId").is_none()
-            && !message["type"].as_str().unwrap().starts_with("image_save")
-        {
-            message["requestId"] = "r".into();
-        }
-        let body = serde_json::to_vec(&message).unwrap();
-        stdin.write_all(&(body.len() as u32).to_ne_bytes()).unwrap();
-        stdin.write_all(&body).unwrap();
-    }
-    drop(stdin);
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    assert!(output.stderr.is_empty(), "the host never logs");
-    let mut stdout = output.stdout.as_slice();
-    let (mut responses, mut length) = (Vec::new(), [0u8; 4]);
-    while stdout.read_exact(&mut length).is_ok() {
-        let mut body = vec![0u8; u32::from_ne_bytes(length) as usize];
-        stdout.read_exact(&mut body).unwrap();
-        responses.push(serde_json::from_slice(&body).unwrap());
-    }
-    responses
+    let messages: Vec<Value> = messages
+        .iter()
+        .map(|message| {
+            let mut message = message.clone();
+            if message.get("requestId").is_none()
+                && !message["type"].as_str().unwrap().starts_with("image_save")
+            {
+                message["requestId"] = "r".into();
+            }
+            message
+        })
+        .collect();
+    let workdir = app.to_owned();
+    common::exchange_in(
+        app,
+        |command| {
+            command.current_dir(&workdir);
+        },
+        &messages,
+    )
 }
 
 fn one(app: &Path, message: Value) -> Value {
@@ -84,7 +72,8 @@ fn status(app: &Path) -> Value {
 
 fn visit(id: &str) -> Value {
     json!({ "type": "visit", "id": id, "url": format!("https://memories.test/CANARY-{id}"),
-            "title": "CANARY title", "incognito": false, "visitedAt": "2026-11-10T10:00:00.000Z" })
+            "title": "CANARY title", "incognito": false, "visitedAt": "2026-11-10T10:00:00.000Z",
+            "recordingOccurredAt": "2026-11-10T10:00:00.000Z" })
 }
 
 /// A structurally valid PNG of exactly `size` bytes (the host checks headers, not pixels).
@@ -210,6 +199,7 @@ fn the_vault_file_and_its_spell_alone_bring_the_memories_back() {
         .unwrap()
         .initialize()
         .unwrap();
+    common::start_recording(&app);
     let vault = tmp.dir("original").join("memocampus.sqlite3");
 
     // 1–2. A new encrypted vault; the 43-character spell is what the user keeps.
@@ -268,7 +258,7 @@ fn the_vault_file_and_its_spell_alone_bring_the_memories_back() {
     // 8. MCP reads nothing until the user confirms publication.
     assert_eq!(recovered["status"]["publication"], "pending");
     assert_eq!(
-        active_vault::admit(&fresh, None).unwrap_err(),
+        active_vault::admit(&common::profile_dir(&fresh), None).unwrap_err(),
         GateError::PublicationPending
     );
 
@@ -289,6 +279,7 @@ fn losing_the_key_store_of_this_windows_user_loses_nothing_but_convenience() {
         .unwrap()
         .initialize()
         .unwrap();
+    common::start_recording(&app);
     let vault = tmp.0.join("vault.sqlite3");
     let begun = one(
         &app,
@@ -301,11 +292,9 @@ fn losing_the_key_store_of_this_windows_user_loses_nothing_but_convenience() {
     );
     assert_eq!(done["ok"], true, "{done}");
     assert_eq!(one(&app, visit("k1"))["ok"], true);
-    let published = one(
-        &app,
-        json!({ "type": "vault_publication_confirm", "expectedVaultToken": status(&app)["vaultToken"] }),
-    );
-    assert_eq!(published["status"]["publication"], "confirmed");
+    // Issue #105, Slice 1: written as an earlier host wrote it (no new approval is recorded).
+    common::confirm_publication(&app);
+    assert_eq!(status(&app)["publication"], "confirmed");
     let before = memories(&app, &vault);
 
     // The DPAPI key store is gone (a reinstalled profile keeping the app directory, a cleanup).
@@ -342,6 +331,7 @@ fn a_recovery_that_died_after_storing_the_key_finishes_on_retry_and_never_duplic
         .unwrap()
         .initialize()
         .unwrap();
+    common::start_recording(&app);
     let vault = tmp.0.join("vault.sqlite3");
     let begun = one(
         &app,

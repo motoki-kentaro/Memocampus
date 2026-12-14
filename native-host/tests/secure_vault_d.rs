@@ -6,9 +6,9 @@
 use memocampus_native_host::active_vault::{self, GateError};
 use memocampus_native_host::secure_vault::{cipher, sidecar};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+
+mod common;
 
 struct TempDir(PathBuf);
 
@@ -30,33 +30,21 @@ impl Drop for TempDir {
     }
 }
 
-/// One host process; returns its response and its raw stdout.
+/// One host process; returns its response and its raw stdout. Issue #105: as the extension
+/// sends it, for the test's Chrome profile (`common`).
 fn one_raw(app: &Path, message: Value) -> (Value, Vec<u8>) {
     let mut message = message;
     message["requestId"] = "r".into();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_memocampus-native-host"))
-        .env("MEMOCAMPUS_APP_DIR", app)
-        .env_remove("MEMOCAMPUS_DB")
-        .current_dir(app)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let body = serde_json::to_vec(&message).unwrap();
-    stdin.write_all(&(body.len() as u32).to_ne_bytes()).unwrap();
-    stdin.write_all(&body).unwrap();
-    drop(stdin);
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    assert!(output.stderr.is_empty(), "the host never logs");
-    let mut stdout = output.stdout.as_slice();
-    let mut length = [0u8; 4];
-    stdout.read_exact(&mut length).unwrap();
-    let mut body = vec![0u8; u32::from_ne_bytes(length) as usize];
-    stdout.read_exact(&mut body).unwrap();
-    (serde_json::from_slice(&body).unwrap(), output.stdout)
+    let workdir = app.to_owned();
+    let (mut responses, raw) = common::exchange_scoped_raw(
+        app,
+        common::SCOPE,
+        |command| {
+            command.current_dir(&workdir);
+        },
+        &[message],
+    );
+    (responses.remove(0), raw)
 }
 
 fn one(app: &Path, message: Value) -> Value {
@@ -71,7 +59,8 @@ fn visit(app: &Path, id: &str) {
     let done = one(
         app,
         json!({ "type": "visit", "id": id, "url": format!("https://canary.test/CANARY-{id}"),
-                "title": "CANARY title", "incognito": false, "visitedAt": "2026-11-10T10:00:00.000Z" }),
+                "title": "CANARY title", "incognito": false, "visitedAt": "2026-11-10T10:00:00.000Z",
+                "recordingOccurredAt": "2026-11-10T10:00:00.000Z" }),
     );
     assert_eq!(done["ok"], true, "{done}");
 }
@@ -99,6 +88,7 @@ fn a_plain_vault_is_encrypted_and_back_across_host_processes() {
         .unwrap()
         .initialize()
         .unwrap();
+    common::start_recording(&app);
     let plain = tmp.0.join("plain.sqlite3");
     assert_eq!(
         one(&app, json!({ "type": "vault_create", "path": plain }))["ok"],
@@ -108,12 +98,10 @@ fn a_plain_vault_is_encrypted_and_back_across_host_processes() {
     visit(&app, "a2");
     let shown = status(&app);
     // Publish the plain vault, so that the converted one is seen to start pending regardless.
-    let published = one(
-        &app,
-        json!({ "type": "vault_publication_confirm", "expectedVaultToken": shown["vaultToken"] }),
-    );
-    assert_eq!(published["status"]["publication"], "confirmed");
-    assert!(active_vault::admit(&app, None).is_ok());
+    // Issue #105, Slice 1: written as an earlier host wrote it (no new approval is recorded).
+    common::confirm_publication(&app);
+    assert_eq!(status(&app)["publication"], "confirmed");
+    assert!(active_vault::admit(&common::profile_dir(&app), None).is_ok());
 
     // D1, each message in its own process.
     let encrypted = tmp.0.join("encrypted.sqlite3");
@@ -137,7 +125,7 @@ fn a_plain_vault_is_encrypted_and_back_across_host_processes() {
     assert_eq!(pending["status"]["conversionPending"]["phase"], "verified");
     assert_eq!(pending["status"]["mode"], "plain");
     assert!(
-        active_vault::admit(&app, None).is_ok(),
+        active_vault::admit(&common::profile_dir(&app), None).is_ok(),
         "the source stays published"
     );
     let confirmed = one(
@@ -154,13 +142,15 @@ fn a_plain_vault_is_encrypted_and_back_across_host_processes() {
     assert_eq!(activated["status"]["mode"], "encrypted");
     assert_eq!(activated["status"]["publication"], "pending");
     assert_eq!(
-        active_vault::admit(&app, None).unwrap_err(),
+        active_vault::admit(&common::profile_dir(&app), None).unwrap_err(),
         GateError::PublicationPending,
         "MCP reads nothing of the new vault until the user confirms it"
     );
     visit(&app, "a5");
     // Every visit is in the new vault: those before, during and after the conversion.
-    let config = active_vault::read_config(&app).unwrap().unwrap();
+    let config = active_vault::read_config(&common::profile_dir(&app))
+        .unwrap()
+        .unwrap();
     assert_eq!(token(Path::new(&config.active_vault)), token(&encrypted));
     let key = memocampus_native_host::secure_vault::key_store::unlock(
         &app,

@@ -1,7 +1,12 @@
 //! The real `memocampus-mcp` process over stdio, with synthetic vaults and policies in temporary
 //! directories only. `MEMOCAMPUS_APP_DIR` and `LOCALAPPDATA` both point into them, so the user's
 //! application directory is never read. Every private value contains `CANARY`.
+//!
+//! Issue #105, Slice 2A: every server is an MCP instance (`--instance`) reading one target vault
+//! (`--vault`) under that instance's approval, which the tests record in the temporary app
+//! directory as the Native Host does after its checks.
 
+use memocampus_native_host::mcp_publication;
 use memocampus_native_host::policy_store::PolicyStore;
 use memocampus_native_host::schema;
 use rusqlite::{params, Connection};
@@ -16,17 +21,21 @@ use std::time::{Duration, Instant};
 const EXE: &str = env!("CARGO_BIN_EXE_memocampus-mcp");
 const WAIT: Duration = Duration::from_secs(20);
 
-/// Names `vault` as the active vault in `app/config.json`, as the Native Host writes it, with a
-/// publication `state` ("confirmed" / "pending") for its file, or none (Issue #51).
+/// The MCP instance the tests' servers are, and a second one.
+const INSTANCE: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const SECOND: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+#[path = "support/approvals.rs"]
+mod approvals;
+use approvals::approve_for;
+
+/// The test instance's approval of `vault` ("confirmed"), or none ("pending", None).
 fn publish(app: &Path, vault: &Path, state: Option<&str>) {
-    let mut config = json!({"version": 2, "activeVault": vault, "mode": "plain"});
-    if let Some(state) = state {
-        config["publication"] = json!({
-            "vaultToken": memocampus_native_host::active_vault::vault_token(vault).unwrap(),
-            "state": state,
-        });
+    if state == Some("confirmed") {
+        approve_for(app, INSTANCE, vault);
+    } else {
+        approvals::revoke(app, INSTANCE);
     }
-    fs::write(app.join("config.json"), config.to_string()).unwrap();
 }
 
 struct Env {
@@ -85,8 +94,15 @@ impl Env {
     }
 
     fn command(&self, vault: &Path) -> Command {
+        self.command_for(INSTANCE, vault)
+    }
+
+    /// The server of `instance` reading `vault`.
+    fn command_for(&self, instance: &str, vault: &Path) -> Command {
         let mut command = Command::new(EXE);
         command
+            .arg("--instance")
+            .arg(instance)
             .arg("--vault")
             .arg(vault)
             .env("MEMOCAMPUS_APP_DIR", &self.app)
@@ -100,19 +116,6 @@ impl Env {
 
     fn start(&self) -> Client {
         Client::start(self.command(&self.vault), "2025-06-18")
-    }
-
-    /// The server without `--vault`: it follows the active vault (Issue #51).
-    fn following(&self) -> Command {
-        let mut command = Command::new(EXE);
-        command
-            .env("MEMOCAMPUS_APP_DIR", &self.app)
-            .env("LOCALAPPDATA", self.dir.join("localappdata"))
-            .env_remove("MEMOCAMPUS_DB")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        command
     }
 
     /// A second vault with one public visit of its own.
@@ -570,6 +573,7 @@ fn the_server_refuses_to_start_without_a_usable_vault_and_creates_nothing() {
     let env = Env::new();
     let run = |args: &[&std::ffi::OsStr]| {
         let output = Command::new(EXE)
+            .args(["--instance", INSTANCE])
             .args(args)
             .env("MEMOCAMPUS_APP_DIR", &env.app)
             .env("LOCALAPPDATA", env.dir.join("localappdata"))
@@ -582,17 +586,10 @@ fn the_server_refuses_to_start_without_a_usable_vault_and_creates_nothing() {
             String::from_utf8(output.stderr).unwrap(),
         )
     };
-    // Each file is made the active, confirmed vault first, so that what is refused is the file
-    // itself (Issue #51: anything else is refused by the publication gate before it is opened).
+    // Each file is approved for the instance first, so that what is refused is the file itself
+    // (anything else is refused by the publication gate before it is opened). A target that does
+    // not exist: unavailable, and nothing is made in its place.
     let missing = env.dir.join("missing.sqlite3");
-    let published = memocampus_native_host::active_vault::vault_token(&env.vault).unwrap();
-    fs::write(
-        env.app.join("config.json"),
-        json!({"version": 2, "activeVault": missing, "mode": "plain",
-               "publication": {"vaultToken": published, "state": "confirmed"}})
-        .to_string(),
-    )
-    .unwrap();
     let (code, stdout, stderr) = run(&["--vault".as_ref(), missing.as_os_str()]);
     assert_eq!((code, stdout.as_str()), (Some(2), ""));
     assert_eq!(
@@ -704,8 +701,8 @@ fn the_server_refuses_to_start_without_a_usable_vault_and_creates_nothing() {
         )
     );
 
-    // The publication gate, with and without a path (Issue #51): a usable vault is still refused
-    // unless it is the active one and confirmed for MCP.
+    // The publication gate (Issue #51, #105 Slice 2A): a usable vault is still refused unless the
+    // instance's approval names it.
     let refused = |args: &[&std::ffi::OsStr], code: &str| {
         let (exit, stdout, stderr) = run(args);
         assert_eq!(
@@ -718,26 +715,31 @@ fn the_server_refuses_to_start_without_a_usable_vault_and_creates_nothing() {
             "{args:?}"
         );
     };
+    let target: &[&std::ffi::OsStr] = &["--vault".as_ref(), env.vault.as_os_str()];
     publish(&env.app, &env.vault, Some("pending"));
-    refused(
-        &["--vault".as_ref(), env.vault.as_os_str()],
-        "vault_publication_pending",
-    );
-    refused(&[], "vault_publication_pending");
+    refused(target, "vault_publication_pending");
     publish(&env.app, &env.vault, None);
-    refused(&[], "vault_publication_pending");
+    refused(target, "vault_publication_pending");
+    // Approved for another vault: not this one.
     publish(&env.app, &junk, Some("confirmed"));
-    refused(
-        &["--vault".as_ref(), env.vault.as_os_str()],
-        "vault_not_active",
-    );
-    fs::write(env.app.join("config.json"), b"{\"version\":2,").unwrap();
-    refused(&[], "config_invalid");
-    fs::remove_file(env.app.join("config.json")).unwrap();
-    refused(&[], "vault_not_configured");
-    refused(
-        &["--vault".as_ref(), env.vault.as_os_str()],
-        "vault_not_configured",
+    refused(target, "vault_publication_pending");
+    // Approved for another instance: not this one.
+    approve_for(&env.app, SECOND, &env.vault);
+    refused(target, "vault_publication_pending");
+    let approvals = env.app.join(mcp_publication::FILE_NAME);
+    fs::write(&approvals, b"{\"version\":1,").unwrap();
+    refused(target, "mcp_publications_invalid");
+    fs::remove_file(&approvals).unwrap();
+    refused(target, "vault_publication_pending");
+    // Without a target nothing is followed: the start is refused as a usage error.
+    let (code, stdout, stderr) = run(&[]);
+    assert_eq!(
+        (code, stdout.as_str(), stderr.trim()),
+        (
+            Some(2),
+            "",
+            "memocampus-mcp: --vault <absolute path> is required"
+        )
     );
 
     for args in [
@@ -1851,7 +1853,12 @@ fn a_session_is_logged_from_start_to_exit_in_a_file_and_stdout_stays_protocol_on
     let context = &events[1];
     assert_eq!(context["mode"], "mcp");
     assert_eq!(context["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(context["argc"], 2);
+    // `--instance <id> --vault <path>` (Issue #105, Slice 2A).
+    assert_eq!(context["argc"], 4);
+    // The instance id is logged (a routing id, not a secret), so several instances' lines in the
+    // one log can be told apart; the vault path never is.
+    assert_eq!(events[2]["vault_source"], "target");
+    assert_eq!(events[2]["instance"], INSTANCE);
     assert_eq!(
         context["env_set"],
         json!({"LOCALAPPDATA": true, "MEMOCAMPUS_APP_DIR": true})
@@ -1906,7 +1913,7 @@ fn a_refused_start_is_logged_with_its_stage_and_os_error_but_not_the_path() {
         (
             &json!(false),
             &json!("vault_check"),
-            &json!("vault_not_active")
+            &json!("vault_unavailable")
         )
     );
     assert_eq!(failure["vault_file"]["exists"], false);
@@ -1919,6 +1926,7 @@ fn a_refused_start_is_logged_with_its_stage_and_os_error_but_not_the_path() {
     );
 
     let child = Command::new(EXE)
+        .args(["--instance", INSTANCE])
         .arg("--vault")
         .arg("CANARY.sqlite3")
         .env("MEMOCAMPUS_APP_DIR", &env.app)
@@ -1969,7 +1977,7 @@ fn urls_of(client: &mut Client) -> Vec<String> {
 }
 
 #[test]
-fn a_running_server_follows_the_active_vault_and_never_reads_the_one_switched_away_from() {
+fn a_running_server_keeps_its_target_and_never_reads_another_vault() {
     let env = Env::new();
     visit(
         &env.writer(),
@@ -1979,14 +1987,15 @@ fn a_running_server_follows_the_active_vault_and_never_reads_the_one_switched_aw
         "2026-11-05T00:00:00.000Z",
     );
     let b = env.second_vault();
-    let mut following = Client::start(env.following(), "2025-06-18");
+    // A second instance reading B, beside the first reading A.
+    approve_for(&env.app, SECOND, &b);
+    let mut second = Client::start(env.command_for(SECOND, &b), "2025-06-18");
     let mut pinned = env.start();
-    assert_eq!(urls_of(&mut following), ["https://a.public.test/"]);
+    assert_eq!(urls_of(&mut second), ["https://b.public.test/"]);
     assert_eq!(urls_of(&mut pinned), ["https://a.public.test/"]);
 
-    // The user switches to B and approves it in the side panel.
+    // The first instance approved for B instead: its server, fixed on A, reads nothing.
     publish(&env.app, &b, Some("confirmed"));
-    assert_eq!(urls_of(&mut following), ["https://b.public.test/"]);
     assert!(env.vault.exists(), "A is still there");
     for (name, arguments) in [
         ("memocampus_search_visits", json!({"query": ""})),
@@ -1999,46 +2008,57 @@ fn a_running_server_follows_the_active_vault_and_never_reads_the_one_switched_aw
     ] {
         assert_eq!(
             pinned.error(name, arguments),
-            json!({"error": "vault_not_active"}),
-            "a server started with A's path reads nothing once A is not active: {name}"
+            json!({"error": "mcp_approval_superseded"}),
+            "a server of A reads nothing once its instance is approved otherwise: {name}"
         );
     }
+    assert_eq!(
+        urls_of(&mut second),
+        ["https://b.public.test/"],
+        "untouched"
+    );
 
-    // Pending again (revoked, or a newly opened vault): nothing.
-    publish(&env.app, &b, Some("pending"));
-    assert_eq!(
-        following.error("memocampus_search_visits", json!({"query": ""})),
-        json!({"error": "vault_publication_pending"})
-    );
-    // Back to A, confirmed: both serve A again.
+    // Approved for A again (a new approval): never this server again (Round 1, F-03); a server
+    // started under the new approval serves A.
     publish(&env.app, &env.vault, Some("confirmed"));
-    assert_eq!(urls_of(&mut following), ["https://a.public.test/"]);
-    assert_eq!(urls_of(&mut pinned), ["https://a.public.test/"]);
-    // Without a policy, a confirmed vault still gives nothing.
-    let away = env.dir.join("policy.json.away");
-    fs::rename(env.app.join("policy.json"), &away).unwrap();
-    assert_eq!(
-        following.error("memocampus_search_visits", json!({"query": ""})),
-        json!({"error": "policy_unavailable"})
-    );
-    fs::rename(&away, env.app.join("policy.json")).unwrap();
-    // A damaged or missing config: nothing.
-    fs::write(env.app.join("config.json"), b"{").unwrap();
-    assert_eq!(
-        following.error("memocampus_search_visits", json!({"query": ""})),
-        json!({"error": "config_invalid"})
-    );
-    fs::remove_file(env.app.join("config.json")).unwrap();
     assert_eq!(
         pinned.error("memocampus_search_visits", json!({"query": ""})),
-        json!({"error": "vault_not_configured"})
+        json!({"error": "mcp_approval_superseded"})
     );
-    assert_eq!(following.finish(), "");
+    assert_eq!(pinned.finish(), "");
+    let mut pinned = env.start();
+    assert_eq!(urls_of(&mut pinned), ["https://a.public.test/"]);
+    // Without a policy, an approved vault still gives nothing, to every instance.
+    let away = env.dir.join("policy.json.away");
+    fs::rename(env.app.join("policy.json"), &away).unwrap();
+    for client in [&mut pinned, &mut second] {
+        assert_eq!(
+            client.error("memocampus_search_visits", json!({"query": ""})),
+            json!({"error": "policy_unavailable"})
+        );
+    }
+    fs::rename(&away, env.app.join("policy.json")).unwrap();
+    // A damaged or missing approvals file: nothing.
+    let approvals = env.app.join(mcp_publication::FILE_NAME);
+    let good = fs::read(&approvals).unwrap();
+    fs::write(&approvals, b"{").unwrap();
+    assert_eq!(
+        pinned.error("memocampus_search_visits", json!({"query": ""})),
+        json!({"error": "mcp_publications_invalid"})
+    );
+    fs::remove_file(&approvals).unwrap();
+    assert_eq!(
+        second.error("memocampus_search_visits", json!({"query": ""})),
+        json!({"error": "vault_publication_pending"})
+    );
+    fs::write(&approvals, good).unwrap();
+    assert_eq!(urls_of(&mut pinned), ["https://a.public.test/"]);
+    assert_eq!(second.finish(), "");
     assert_eq!(pinned.finish(), "");
 }
 
 #[test]
-fn a_server_cannot_be_started_on_a_vault_that_is_not_the_published_active_one() {
+fn a_server_cannot_be_started_on_a_vault_that_is_not_approved_for_it() {
     let env = Env::new();
     let b = env.second_vault();
     let started = |mut command: Command| {
@@ -2048,28 +2068,18 @@ fn a_server_cannot_be_started_on_a_vault_that_is_not_the_published_active_one() 
             String::from_utf8(output.stderr).unwrap().trim().to_owned(),
         )
     };
-    assert_eq!(
-        started(env.command(&b)),
-        (
-            Some(2),
-            "memocampus-mcp: vault refused: vault_not_active".into()
-        )
+    let pending = (
+        Some(2),
+        "memocampus-mcp: vault refused: vault_publication_pending".to_owned(),
     );
+    // The instance is approved for A, not B.
+    assert_eq!(started(env.command(&b)), pending);
+    // B approved for another instance: still not for this one.
+    approve_for(&env.app, SECOND, &b);
+    assert_eq!(started(env.command(&b)), pending);
+    // Revoked: not A either.
     publish(&env.app, &b, None);
-    assert_eq!(
-        started(env.following()),
-        (
-            Some(2),
-            "memocampus-mcp: vault refused: vault_publication_pending".into()
-        )
-    );
-    assert_eq!(
-        started(env.command(&b)),
-        (
-            Some(2),
-            "memocampus-mcp: vault refused: vault_publication_pending".into()
-        )
-    );
+    assert_eq!(started(env.command(&env.vault)), pending);
 }
 
 // --- Image thumbnails (Issue #61, Slice 2) ---------------------------------------------------------
@@ -2373,45 +2383,44 @@ fn every_failure_is_a_fixed_code_without_an_image_and_unknown_looks_like_private
 }
 
 #[test]
-fn an_unpublished_or_switched_vault_gives_no_thumbnail() {
+fn an_unapproved_or_retargeted_vault_gives_no_thumbnail() {
     let env = Env::new();
     seed_thumbnails(&env);
-    let mut following = Client::start(env.following(), "2025-06-18");
-    let id = following.image_id("ok");
-    let (good, _) =
-        following.call_result("memocampus_get_image_thumbnail", json!({"image_id": id}));
+    let mut client = env.start();
+    let id = client.image_id("ok");
+    let (good, _) = client.call_result("memocampus_get_image_thumbnail", json!({"image_id": id}));
     assert_ne!(good["isError"], true);
     let b = env.second_vault();
-    publish(&env.app, &b, Some("pending"));
+    // Revoked: nothing.
+    publish(&env.app, &env.vault, None);
     assert_eq!(
-        following.thumbnail_error(json!({"image_id": id})),
+        client.thumbnail_error(json!({"image_id": id})),
         json!({"error": "vault_publication_pending"})
     );
+    // The instance approved for B: its server, fixed on A, gives nothing (never B's), and never
+    // again under any later approval (Round 1, F-03).
     publish(&env.app, &b, Some("confirmed"));
-    // The vault now served has no such image, whatever id was handed out for A.
     assert_eq!(
-        following.thumbnail_error(json!({"image_id": id})),
-        json!({"error": "not_found"})
+        client.thumbnail_error(json!({"image_id": id})),
+        json!({"error": "mcp_approval_superseded"})
     );
     publish(&env.app, &env.vault, Some("confirmed"));
-    let (back, _) =
-        following.call_result("memocampus_get_image_thumbnail", json!({"image_id": id}));
+    assert_eq!(
+        client.thumbnail_error(json!({"image_id": id})),
+        json!({"error": "mcp_approval_superseded"})
+    );
+    assert_eq!(client.finish(), "");
+    // A server started under the new approval of A: the thumbnail again.
+    let mut client = env.start();
+    let id = client.image_id("ok");
+    let (back, _) = client.call_result("memocampus_get_image_thumbnail", json!({"image_id": id}));
     assert_ne!(back["isError"], true);
-    // A server pinned to A's path reads nothing once A is not the active vault.
-    let mut pinned = env.start();
-    let pinned_id = pinned.image_id("ok");
-    publish(&env.app, &b, Some("confirmed"));
+    fs::write(env.app.join(mcp_publication::FILE_NAME), b"{").unwrap();
     assert_eq!(
-        pinned.thumbnail_error(json!({"image_id": pinned_id})),
-        json!({"error": "vault_not_active"})
+        client.thumbnail_error(json!({"image_id": id})),
+        json!({"error": "mcp_publications_invalid"})
     );
-    fs::remove_file(env.app.join("config.json")).unwrap();
-    assert_eq!(
-        following.thumbnail_error(json!({"image_id": id})),
-        json!({"error": "vault_not_configured"})
-    );
-    assert_eq!(following.finish(), "");
-    assert_eq!(pinned.finish(), "");
+    assert_eq!(client.finish(), "");
 }
 
 #[test]

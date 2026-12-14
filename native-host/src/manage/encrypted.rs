@@ -56,8 +56,8 @@ use super::{
 use crate::dialog::Dialogs;
 use crate::location;
 use crate::vault::{
-    self, Active, CipherSalt, ConfigLock, KeyError, KeyRequest, KeySource, KeyStore, NewActive,
-    Session, VaultError, VaultId, VaultKey,
+    self, Active, BindingLock, CipherSalt, ConfigLock, KeyError, KeyRequest, KeySource, KeyStore,
+    NewActive, Session, VaultError, VaultId, VaultKey, WorkKind,
 };
 use memocampus_native_host::active_vault::VaultMode;
 use memocampus_native_host::secure_vault::{
@@ -100,13 +100,9 @@ impl Manifest {
     }
 }
 
+/// In the profile's own directory (Issue #105): a creation belongs to the profile that started it.
 fn manifest_path(session: &Session) -> Result<PathBuf, VaultError> {
-    Ok(session
-        .env
-        .app_dir
-        .as_deref()
-        .ok_or(VaultError::AppDirUnavailable)?
-        .join(MANIFEST))
+    Ok(session.env.profile_dir()?.join(MANIFEST))
 }
 
 fn app_dir(session: &Session) -> Result<PathBuf, VaultError> {
@@ -118,7 +114,51 @@ fn app_dir(session: &Session) -> Result<PathBuf, VaultError> {
 }
 
 fn read_manifest(session: &Session) -> Result<Option<Manifest>, Failure> {
-    match fsutil::read_bounded(&manifest_path(session)?, 16 * 1024) {
+    read_manifest_at(&manifest_path(session)?)
+}
+
+/// Issue #105: what the creation recorded in the profile directory `dir` reserves (its target, its
+/// `.pending` file and its vault id), unless it is that profile's active vault already. A manifest
+/// that cannot be read is an error: what it reserves cannot be told.
+pub(crate) fn claim_at(
+    dir: &Path,
+    active: Option<&crate::vault::Config>,
+) -> Result<Option<vault::Claim>, ()> {
+    let manifest = match read_manifest_at(&dir.join(MANIFEST)) {
+        Ok(Some(manifest)) => manifest,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    if active.is_some_and(|config| proven_completed(&manifest, config)) {
+        return Ok(None);
+    }
+    let target = manifest.target();
+    Ok(Some(vault::Claim {
+        paths: vec![pending_db(&target), target],
+        tokens: Vec::new(),
+        vault_ids: vec![manifest.vault_id],
+    }))
+}
+
+/// Issue #105 (NEW-1): the creation became `config`'s active vault, proven by more than its path:
+/// the same vault id, and the active file starting with this creation's own salt.
+fn proven_completed(manifest: &Manifest, config: &crate::vault::Config) -> bool {
+    config.active_vault == manifest.target
+        && config.mode == VaultMode::Encrypted
+        && config.vault_id == Some(manifest.vault_id)
+        && manifest.cipher_salt.is_some_and(|salt| {
+            cipher::read_head(&manifest.target()).ok() == Some(cipher::Head::Salt(salt))
+        })
+}
+
+/// Issue #105 (NEW-1): whether the manifest in `dir` records a creation proven to be `config`'s
+/// active vault. Anything unreadable is not proven.
+pub(crate) fn completed_at(dir: &Path, config: &crate::vault::Config) -> bool {
+    matches!(read_manifest_at(&dir.join(MANIFEST)), Ok(Some(manifest)) if proven_completed(&manifest, config))
+}
+
+fn read_manifest_at(path: &Path) -> Result<Option<Manifest>, Failure> {
+    match fsutil::read_bounded(path, 16 * 1024) {
         Ok(bytes) => match serde_json::from_slice::<Manifest>(&bytes) {
             Ok(manifest)
                 if manifest.version == MANIFEST_VERSION
@@ -244,7 +284,15 @@ pub fn begin(
         cipher_salt: Some(made.salt),
         location_approved,
     };
-    write_manifest(session, &manifest, true)?;
+    // Issue #105: the target and its `.pending` file are reserved (the manifest) only if no profile
+    // holds them, checked and reserved under one binding lock; the work itself runs outside it.
+    {
+        let binding = BindingLock::acquire(&session.env)?;
+        for path in [&target, &pending_db(&target)] {
+            vault::ensure_claimable(&session.env, &binding, path, Some(made.id), None)?;
+        }
+        write_manifest(session, &manifest, true)?;
+    }
     let result = (|| {
         cipher::create(&pending_db(&target), &made.key, &made.salt).map_err(create_failure)?;
         key_store::store(
@@ -260,7 +308,7 @@ pub fn begin(
         write_manifest(session, &manifest, false)
     })();
     if let Err(failure) = result {
-        remove_created(session, &manifest);
+        let _ = remove_created(session, &manifest);
         return Err(failure);
     }
     // The only time the spell leaves the host. The response goes to the panel over native
@@ -371,13 +419,16 @@ pub fn commit(session: &mut Session, message: &Value) -> Result<Value, Failure> 
         write_manifest(session, &manifest, false)?;
     }
     let keys = KeyStore::of(&session.env);
-    vault::switch_active_to(
+    // Issue #105: the commit completes this creation, so it may take what the creation reserved.
+    vault::switch_completing(
         &session.env,
         &lock,
         &NewActive::encrypted(&target, manifest.vault_id),
         manifest.location_approved,
         &keys,
         true,
+        WorkKind::Create,
+        &mut || Ok(()),
     )
     .map_err(|error| {
         // The vault is complete but not active; a retried commit switches again.
@@ -404,30 +455,33 @@ pub fn cancel(session: &mut Session) -> Result<Value, Failure> {
     require_management(session)?;
     let _lock = ConfigLock::acquire(&session.env)?;
     match read_manifest(session) {
-        Ok(Some(manifest)) => {
-            if !completed(session, &manifest) {
-                remove_created(session, &manifest);
-            }
+        Ok(Some(manifest)) if !completed(session, &manifest) => {
+            // Issue #105: keeps its manifest (the reservation) when nothing could be checked.
+            remove_created(session, &manifest)?;
         }
-        Ok(None) => {}
-        // A manifest this version cannot read names nothing that could safely be removed: only the
-        // manifest goes, so the panel is no longer stuck. Its `.pending` files stay; they can never
-        // become active (their names and the missing manifest refuse every commit).
-        Err(_) => {}
+        // Committed already, nothing recorded, or a manifest this version cannot read: it names
+        // nothing that could safely be removed. Only the manifest goes, so the panel is no longer
+        // stuck. Its `.pending` files stay; they can never become active (their names and the
+        // missing manifest refuse every commit).
+        _ => {
+            let _ = fs::remove_file(manifest_path(session)?);
+        }
     }
-    let _ = fs::remove_file(manifest_path(session)?);
     session.reset();
     Ok(json!({ "status": status(session) }))
 }
 
 /// Removes the files of an abandoned creation that provably belong to it, and the manifest. Never
 /// the active vault.
-fn remove_created(session: &Session, manifest: &Manifest) {
+///
+/// Issue #105: never anything any profile holds either: an active vault (by path or identity), a
+/// key an active vault or another profile's work uses (by vault id), a file another profile
+/// reserved. Checked and removed under one binding lock; if it cannot be taken, nothing is removed
+/// and the manifest stays (`vault_busy`).
+fn remove_created(session: &Session, manifest: &Manifest) -> Result<(), VaultError> {
+    let binding = BindingLock::acquire(&session.env)?;
+    let env = &session.env;
     let target = manifest.target();
-    let active = |path: &Path| {
-        matches!(vault::resolve(&session.env), Ok(Active::Configured(config))
-            if Path::new(&config.active_vault) == path)
-    };
     let salt = manifest.cipher_salt;
     let belongs = |path: &Path| match (cipher::read_head(path), salt) {
         (Ok(cipher::Head::Salt(found)), Some(salt)) => found == salt,
@@ -436,17 +490,29 @@ fn remove_created(session: &Session, manifest: &Manifest) {
         _ => false,
     };
     for db in [pending_db(&target), target.clone()] {
-        if !active(&db) && db.exists() && belongs(&db) {
+        if db.exists()
+            && belongs(&db)
+            && vault::removable(env, &binding, Some(&db), None, WorkKind::Create)
+        {
             let _ = fs::remove_file(&db);
             let _ = fs::remove_file(fsutil::with_suffix(&db, "-journal"));
         }
     }
-    if let Some(app) = session.env.app_dir.as_deref() {
-        key_store::remove_created(app, &manifest.vault_id, salt.as_ref());
+    if let Some(app) = env.app_dir.as_deref() {
+        if vault::removable(
+            env,
+            &binding,
+            None,
+            Some(manifest.vault_id),
+            WorkKind::Create,
+        ) {
+            key_store::remove_created(app, &manifest.vault_id, salt.as_ref());
+        }
     }
     if let Ok(path) = manifest_path(session) {
         let _ = fs::remove_file(path);
     }
+    Ok(())
 }
 
 /// A key already in hand (just unwrapped or just read), for one open.
@@ -485,7 +551,7 @@ pub(super) fn requested_spell(message: &Value) -> Result<RecoverySpell, Failure>
 /// True when the encrypted file at `path`, starting with `salt`, is a vault of an earlier scheme
 /// (Slices B–D): a `.mckey` sidecar or a version 1 key store entry names its salt. Such a vault's
 /// key is random, never derived from a spell, so this build cannot open or recover it.
-pub(super) fn is_legacy(path: &Path, salt: &CipherSalt, app: &Path) -> bool {
+pub(crate) fn is_legacy(path: &Path, salt: &CipherSalt, app: &Path) -> bool {
     sidecar::legacy_for(path, salt) || key_store::legacy_entry_for(app, salt)
 }
 
@@ -501,6 +567,8 @@ pub(super) fn legacy_failure(path: &Path) -> Failure {
 /// recovery with the spell (`recoveryAvailable`), which needs nothing but the file.
 pub fn open_existing(
     session: &mut Session,
+    lock: &ConfigLock,
+    binding: &BindingLock,
     target: &Path,
     location_approved: bool,
 ) -> Result<Option<Value>, Failure> {
@@ -514,6 +582,8 @@ pub fn open_existing(
         return Err(legacy_failure(target));
     }
     let vault_id = recovery::vault_id(&salt);
+    // Issue #105: nor a key another profile's vault or work uses (a copy of its file shares it).
+    vault::ensure_claimable(&session.env, binding, target, Some(vault_id), None)?;
     let keys = KeyStore::of(&session.env);
     vault::open_checked_in(target, VaultMode::Encrypted, Some(vault_id), &keys).map_err(
         |failure| {
@@ -526,16 +596,17 @@ pub fn open_existing(
             )
         },
     )?;
-    let lock = ConfigLock::acquire(&session.env)?;
-    vault::switch_active_to(
+    vault::switch_active_bound(
         &session.env,
-        &lock,
+        lock,
+        binding,
         &NewActive::encrypted(target, vault_id),
         location_approved,
         &keys,
         false,
+        None,
+        &mut || Ok(()),
     )?;
-    drop(lock);
     session.reset();
     Ok(Some(
         json!({ "path": display(target), "status": status(session) }),
@@ -587,6 +658,12 @@ pub fn recover(
     let vault_id = recovery::vault_id(&salt);
     let key = recovery::vault_key(&secret, &salt);
     drop(secret);
+    // Issue #105: no other profile's vault, reserved file or key (its vault id), and none of this
+    // profile's unfinished work, checked before anything is opened or stored and held until the
+    // switch: a refused recovery changes no file and no key.
+    let lock = ConfigLock::acquire(&session.env)?;
+    let binding = BindingLock::acquire(&session.env)?;
+    vault::ensure_claimable(&session.env, &binding, &target, Some(vault_id), None)?;
     // Proven on the vault itself before anything is stored. SQLCipher refuses another key at the
     // first read (`vault_decrypt_failed`): a wrong spell, or a damaged or altered file (its salt
     // included). Either way nothing is written.
@@ -611,15 +688,18 @@ pub fn recover(
         key_store::store(&app, &vault_id, &salt, &key, write).map_err(key_store_failure)?;
     }
     drop(key);
-    let lock = ConfigLock::acquire(&session.env)?;
-    vault::switch_active_to(
+    vault::switch_active_bound(
         &session.env,
         &lock,
+        &binding,
         &NewActive::encrypted(&target, vault_id),
         location_approved,
         &KeyStore::of(&session.env),
         true,
+        None,
+        &mut || Ok(()),
     )?;
+    drop(binding);
     drop(lock);
     session.reset();
     Ok(json!({ "path": display(&target), "status": status(session) }))

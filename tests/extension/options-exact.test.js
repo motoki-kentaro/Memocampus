@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { RULE_KINDS, matchState } from "../../extension/options-state.js";
 import { addRule, chooseKind, click, editRule, flush, html, htmlText, openPage, pattern, regex, type, v2 } from "./options-fixtures.js";
+import { scopedForHost, profileDir, startRecordingFor } from "./real-processes.js";
 
 const exact = (url) => ({ kind: "exact", pattern: url });
 const URL_A = "https://forum.example/thread/123?page=3#c1";
@@ -96,7 +97,7 @@ test("end to end with the real host: an exact rule checked, applied, read again,
         if (out.length < 4) return reject(new Error("no answer"));
         resolve(JSON.parse(out.subarray(4, 4 + out.readUInt32LE(0)).toString("utf8")));
       });
-      const body = Buffer.from(JSON.stringify(message), "utf8");
+      const body = Buffer.from(JSON.stringify(scopedForHost(message)), "utf8");
       const length = Buffer.alloc(4);
       length.writeUInt32LE(body.length);
       child.stdin.end(Buffer.concat([length, body]));
@@ -105,6 +106,7 @@ test("end to end with the real host: an exact rule checked, applied, read again,
   try {
     const { seedLegacyPolicy } = await import("./real-processes.js");
     seedLegacyPolicy(appDir);
+    startRecordingFor(appDir);
     const opened = await openPage({ send: call });
     const { page, $, controls, ruleTexts } = opened;
     await settleHost();

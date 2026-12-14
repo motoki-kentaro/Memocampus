@@ -3,6 +3,7 @@
 
 import { pathToFileURL } from "node:url";
 import { createDeletePort } from "./delete-fixtures.js";
+import { TEST_SCOPE, unwrapScoped, unwrappingPort } from "./profile-fixtures.js";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { chromeI18n } from "./i18n-mock.js";
@@ -159,7 +160,7 @@ export function createDocument() {
     "url-item-status", "gallery-manage-section", "item-dialog", "item-dialog-urls", "item-dialog-scope", "item-dialog-ack", "item-dialog-error", "item-dialog-repreview", "item-dialog-settings",
     "panel-image", "panel-page", "panel-settings", "settings-attention", "error", "empty", "load-more", "open-vault-settings", "record-status", "queue-status", "policy-status", "policy-initialize", "vault-approval",
     "page-new-dot", "page-error", "page-more", "page-delete-dialog", "item-delete-dialog", "item-delete-error", "url-delete-all", "gallery-delete-all",
-    "vault-publication", "vault-publication-confirm", "vault-publication-revoke", "vault-publication-review",
+    "vault-mcp-approval-note",
     "gallery-new-dot", "gallery-error", "gallery-open-settings", "gallery-empty", "gallery-more", "gallery-details", "gallery-sources-more", "gallery-menu",
     "gallery-filter", "gallery-tags-empty", "gallery-tag-picker", "gallery-tag-picker-more",
     "visit-calendar", "visit-date-chip",
@@ -393,8 +394,6 @@ export function createHost({ vaults, active, statusDelay = 0, images = {}, polic
     runtimeListeners: [],
     /** Issue #51: vaults confirmed for MCP, whether the policy can be read, and older hosts. */
     published: new Set(),
-    policyReady: true,
-    knowsPublication: true,
     status() {
       const base = { managementEnabled: true, overridden: false, defaultPath: "C:\\Vaults\\memocampus.sqlite3", defaultExists: false, locationApproved: false };
       if (host.encryption) Object.assign(base, { encryptionAvailable: true, creationPending: host.creation?.path ?? null });
@@ -406,7 +405,9 @@ export function createHost({ vaults, active, statusDelay = 0, images = {}, polic
       if (!host.active) return { ...base, state: "not_configured", vaultPath: null, counts: null, location: null };
       if (host.locked.has(host.active)) return { ...base, state: "key_unavailable", vaultPath: host.active, vaultToken: null, counts: null, mode: "encrypted", publication: "pending", recoveryAvailable: true, location: null };
       const confirmed = host.published.has(host.active);
-      const publication = host.knowsPublication ? { mode: host.encrypted.has(host.active) ? "encrypted" : "plain", publication: confirmed ? "confirmed" : "pending", publicationPolicyRevision: confirmed ? 4 : null } : {};
+      // Legacy Vault-scoped status can still be returned by Native Host. The Extension must not
+      // present it as the current per-instance approval state.
+      const publication = { mode: host.encrypted.has(host.active) ? "encrypted" : "plain", publication: confirmed ? "confirmed" : "pending", publicationPolicyRevision: confirmed ? 4 : null };
       return { ...base, state: "ready", vaultPath: host.active, vaultToken: tokenOf(host.active), counts: { visits: host.vaults[host.active].length, snapshots: 0 }, location: { verdict: "no_issue_detected", reasons: [] }, ...publication };
     },
     /** `tags[vault]` maps a blob id to its tag names; `tagError` makes the next tag write fail. */
@@ -575,16 +576,14 @@ export function createHost({ vaults, active, statusDelay = 0, images = {}, polic
         }, host.backupDelay));
       }
       if (message.type === "vault_publication_confirm" || message.type === "vault_publication_revoke") {
-        // As the real host: only for the vault shown (its token), and confirming needs a policy.
+        // The current Host refuses legacy Vault-scoped confirmation. Instance approval belongs to Tray.
         const fail = (error) => ({ ok: false, type: "vault_result", requestId: message.requestId, error });
-        if (!host.knowsPublication) return fail("unknown_type");
+        if (message.type === "vault_publication_confirm") return fail("mcp_target_pending");
         const expected = message.expectedVaultToken;
         if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) return fail("invalid_vault_token");
         if (!host.active) return fail("vault_not_configured");
-        if (message.type === "vault_publication_confirm" && !host.policyReady) return fail("policy_not_initialized");
         if (tokenOf(host.active) !== expected) return fail("vault_switched");
-        if (message.type === "vault_publication_confirm") host.published.add(host.active);
-        else host.published.delete(host.active);
+        host.published.delete(host.active);
         return reply({ type: "vault_result", status: host.status() });
       }
       if (message.type === "vault_create_encrypted") {
@@ -766,8 +765,16 @@ function createChrome(host) {
     },
     onMessage: { addListener: (listener) => host.runtimeListeners.push(listener) },
     // The lasting port of reviewed deletion (and Page management, which tests replace with their own).
-    connectNative: () => createDeletePort(host),
-    sendNativeMessage(_name, message, callback) {
+    // Issue #105: what the panel posts arrives wrapped with its profile; the fake sees the request.
+    connectNative: () => unwrappingPort(createDeletePort(host), { expected: TEST_SCOPE }),
+    sendNativeMessage(_name, wrapped, callback) {
+      // Issue #105: as the host takes it: the request out of its wrapper, or the host's refusal.
+      const { request: message, refusal } = unwrapScoped(wrapped, { expected: TEST_SCOPE });
+      if (refusal) {
+        (host.unscopedRequests ??= []).push(structuredClone(wrapped));
+        setTimeout(() => callback(refusal), 0);
+        return;
+      }
       if (host.disconnected) {
         host.requests.push(structuredClone(message));
         setTimeout(() => {
@@ -779,10 +786,16 @@ function createChrome(host) {
       }
       Promise.resolve(host.handle(structuredClone(message))).then((response) => {
         runtime.lastError = undefined;
+        // Issue #105: a current host names profile_scope_v1 (tests of an older one set `noProfileScope`).
+        if (message?.type === "host_capabilities" && response?.ok === true && Array.isArray(response.capabilities) && !host.noProfileScope && !response.capabilities.includes("profile_scope_v1")) {
+          response = { ...response, capabilities: [...response.capabilities, "profile_scope_v1"] };
+        }
         callback(response);
       });
     },
     async sendMessage(message) {
+      // Issue #105: the service worker gives every page this profile's scope.
+      if (message?.type === "profile-scope") return host.profileScopeAnswer ?? { ok: true, scope: TEST_SCOPE };
       // Everything the page asks the service worker (which owns the durable queue), for checks
       // that no secret ever goes there.
       (host.workerMessages ??= []).push(structuredClone(message));

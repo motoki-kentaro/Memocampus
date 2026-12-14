@@ -6,11 +6,14 @@
 //! reads or changes the user's Memocampus data, settings or any server already running.
 #![cfg(windows)]
 
-use memocampus_tray::settings::{self, Settings};
+use memocampus_tray::settings::{self, Instance, Settings};
 use memocampus_tray::state::{
-    ErrorKind, LastExit, RestartPolicy, ServerState, Snapshot, VaultStatus,
+    ErrorKind, LastExit, LaunchId, RestartPolicy, RunningGeneration, ServerState, Snapshot,
+    VaultStatus,
 };
-use memocampus_tray::supervisor::{Command, Supervisor, Timings};
+use memocampus_tray::supervisor::{
+    Command, Discard, Finish, LaunchSource, LaunchSpec, Prepared, Supervisor, Timings,
+};
 use memocampus_tray::winproc::WinLauncher;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -122,6 +125,40 @@ fn timings() -> Timings {
     }
 }
 
+const A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const B: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+/// One instance of the settings (the stand-in reads only its port, and records the rest).
+fn instance(id: &str, name: &str, vault: &Path, port: u16) -> Instance {
+    Instance {
+        id: id.into(),
+        name: name.into(),
+        description: None,
+        vault_path: vault.to_string_lossy().into_owned(),
+        listen_port: port,
+        allow_hosts: Vec::new(),
+        server_autostart: true,
+    }
+}
+
+fn spec() -> LaunchSpec {
+    LaunchSpec {
+        args: instance(A, "Personal", Path::new(r"C:\Vaults\p.sqlite3"), 8765).server_args(),
+    }
+}
+
+/// A version 2 settings file with these instances.
+fn write_settings(app: &Path, instances: Vec<Instance>) {
+    settings::save(
+        app,
+        &Settings {
+            instances,
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+}
+
 fn rig(mode: &str, policy: RestartPolicy) -> Rig {
     let dir = Temp::new(mode);
     let info = dir.file("starts.txt");
@@ -134,7 +171,7 @@ fn rig(mode: &str, policy: RestartPolicy) -> Rig {
     ];
     let supervisor = Supervisor::spawn(
         Box::new(launcher),
-        Box::new(|| Ok(Settings::default())),
+        Box::new(|| Ok(spec())),
         timings(),
         policy,
         Box::new(|_| {}),
@@ -292,13 +329,62 @@ fn a_server_that_never_listens_is_an_error_and_is_ended() {
     wait_until("it to be gone", || !alive(pid));
 }
 
+/// Review round 1, F-01/F-04: the real launcher creates the process suspended. A start withdrawn
+/// at the commit (the instance was held, stopped or the tray quits in that moment) ends it before
+/// the server ran at all: the stand-in, which records its start first thing, never records it.
+#[test]
+fn a_start_withdrawn_at_the_commit_never_lets_the_real_server_run() {
+    struct Withdrawn;
+    impl LaunchSource for Withdrawn {
+        fn prepare(&mut self) -> Result<Prepared, Discard> {
+            Ok(Prepared {
+                spec: spec(),
+                ticket: 0,
+            })
+        }
+        fn commit(
+            &mut self,
+            _ticket: u64,
+            _resume: &mut dyn FnMut() -> Result<(), Discard>,
+        ) -> Result<LaunchId, Discard> {
+            Err(Discard::Refused(ErrorKind::Held(
+                "instance_target_changed".into(),
+            )))
+        }
+    }
+    let dir = Temp::new("withdrawn");
+    let info = dir.file("starts.txt");
+    let mut launcher = WinLauncher::new(stub());
+    launcher.extra_args = vec![
+        "--stub".into(),
+        "serve".into(),
+        "--stub-pid-file".into(),
+        info.clone().into(),
+    ];
+    let supervisor = Supervisor::spawn(
+        Box::new(launcher),
+        Box::new(Withdrawn),
+        timings(),
+        once(),
+        Box::new(|_| {}),
+    );
+    supervisor.send(Command::Start);
+    wait_until("the refusal", || {
+        supervisor.snapshot().state
+            == ServerState::Error(ErrorKind::Held("instance_target_changed".into()))
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(starts(&info).is_empty(), "the server never ran");
+    assert_eq!(supervisor.snapshot().pid, None);
+}
+
 #[test]
 fn a_missing_executable_is_reported_and_nothing_starts() {
     let supervisor = Supervisor::spawn(
         Box::new(WinLauncher::new(PathBuf::from(
             "C:\\definitely\\not\\here\\memocampus-mcp.exe",
         ))),
-        Box::new(|| Ok(Settings::default())),
+        Box::new(|| Ok(spec())),
         timings(),
         once(),
         Box::new(|_| {}),
@@ -327,7 +413,14 @@ fn tray_mode(mode: &str, extra: &[&str], app: Option<&Path>) -> TrayProcess {
     let app_dir = app
         .map(Path::to_path_buf)
         .unwrap_or_else(|| dir.file("app"));
-    fs::create_dir_all(&app_dir).unwrap();
+    if app.is_none() {
+        // A new application directory: one instance, starting with the tray.
+        fs::create_dir_all(&app_dir).unwrap();
+        write_settings(
+            &app_dir,
+            vec![instance(A, "Personal", &dir.file("p.sqlite3"), 8765)],
+        );
+    }
     let (log, info) = (dir.file("tray.log"), dir.file("starts.txt"));
     let child = Process::new(TRAY)
         // Slice 1's host: no icon, no menu, no logon registration. (Slice 2 made the tray the default.)
@@ -361,6 +454,72 @@ fn tray_mode(mode: &str, extra: &[&str], app: Option<&Path>) -> TrayProcess {
         app: app_dir,
         _dir: dir,
     }
+}
+
+#[test]
+fn persisted_deletion_intent_is_applied_before_first_autostart_after_tray_restart() {
+    let dir = Temp::new("deletion-autostart");
+    let app = &dir.0;
+    write_settings(
+        app,
+        vec![
+            instance(A, "Pending", &dir.file("a.sqlite3"), 8765),
+            instance(B, "Other", &dir.file("b.sqlite3"), 8766),
+        ],
+    );
+    let intent = format!(r#"{{"version":1,"pending":[{{"instance_id":"{A}"}}]}}"#);
+    let intent_path = dir.file("tray-deletions.json");
+    fs::write(&intent_path, &intent).unwrap();
+    let mut first = tray(&[], Some(app));
+    wait_until("unaffected instance to run", || {
+        fs::read_to_string(&first.log)
+            .unwrap_or_default()
+            .contains(&format!("state=Running instance={B}"))
+    });
+    let first_starts = starts_by_instance(&first.info);
+    first.child.0.kill().unwrap();
+    first.child.0.wait().unwrap();
+    for (pid, _, _) in first_starts {
+        wait_until("Job Object to end the child", || !alive(pid));
+    }
+    let mut restarted = tray(&["--run-seconds", "2"], Some(app));
+    assert_eq!(restarted.child.0.wait().unwrap().code(), Some(0));
+    let launched = starts_by_instance(&restarted.info);
+    assert_eq!(
+        launched
+            .iter()
+            .map(|(_, id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        vec![B],
+        "startup allowed the persisted deletion target or blocked the unaffected instance",
+    );
+    assert_eq!(fs::read_to_string(intent_path).unwrap(), intent);
+}
+
+#[test]
+fn invalid_deletion_intent_file_blocks_all_first_autostart_and_allows_quit() {
+    let dir = Temp::new("deletion-unavailable");
+    let app = &dir.0;
+    write_settings(
+        app,
+        vec![
+            instance(A, "First", &dir.file("a.sqlite3"), 8765),
+            instance(B, "Second", &dir.file("b.sqlite3"), 8766),
+        ],
+    );
+    let intent_path = dir.file("tray-deletions.json");
+    fs::write(&intent_path, b"{").unwrap();
+    let mut run = tray(&["--run-seconds", "1"], Some(app));
+    assert_eq!(run.child.0.wait().unwrap().code(), Some(0));
+    assert!(
+        starts(&run.info).is_empty(),
+        "unavailable deletion file allowed an automatic start"
+    );
+    let log = fs::read_to_string(&run.log).unwrap();
+    assert!(log.contains("deletion_intents_unavailable"), "{log}");
+    assert!(log.contains("autostart instances=0"), "{log}");
+    assert!(log.contains("exit=done final=Stopped"), "{log}");
+    assert_eq!(fs::read(intent_path).unwrap(), b"{");
 }
 
 #[test]
@@ -448,18 +607,503 @@ fn an_invalid_settings_file_starts_nothing() {
     let dir = Temp::new("badsettings");
     let app = dir.file("app");
     fs::create_dir_all(&app).unwrap();
-    fs::write(settings::path(&app), "{\"version\":2}").unwrap();
+    for (text, code) in [
+        ("{\"version\":3}", "settings_unknown_version"),
+        // Version 2 with a field missing: one bad instance makes the whole file unusable.
+        (
+            "{\"version\":2,\"autostart\":true,\"instances\":[{\"id\":\"x\"}]}",
+            "settings_invalid_fields",
+        ),
+    ] {
+        fs::write(settings::path(&app), text).unwrap();
+        let mut tray = tray(&["--run-seconds", "1"], Some(&app));
+        assert_eq!(tray.child.0.wait().unwrap().code(), Some(0));
+        let log = fs::read_to_string(&tray.log).unwrap();
+        assert!(log.contains(code), "{log}");
+        assert!(
+            starts(&tray.info).is_empty(),
+            "no server on a guessed value"
+        );
+        // The file is untouched.
+        assert_eq!(fs::read_to_string(settings::path(&app)).unwrap(), text);
+    }
+}
+
+/// What the stand-in recorded at each start: `(pid, instance, the whole line)`.
+fn starts_by_instance(file: &Path) -> Vec<(u32, String, String)> {
+    starts(file)
+        .into_iter()
+        .map(|(pid, line)| {
+            let instance = line
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix("instance="))
+                .unwrap_or_default()
+                .to_owned();
+            (pid, instance, line)
+        })
+        .collect()
+}
+
+#[test]
+fn each_configured_instance_runs_its_own_server_with_its_own_arguments() {
+    let dir = Temp::new("two");
+    let app = dir.file("app");
+    fs::create_dir_all(&app).unwrap();
+    // A target with a space and Japanese letters: it must reach the server as one argument.
+    let personal = dir.file("My Vaults").join("個人 personal.sqlite3");
+    let work = dir.file("w.sqlite3");
+    let mut work_instance = instance(B, "仕事 Work", &work, 8766);
+    work_instance.description = Some("Work browsing".into());
+    work_instance.allow_hosts = vec!["a.example.net:8443".into()];
+    write_settings(
+        &app,
+        vec![instance(A, "Personal", &personal, 8765), work_instance],
+    );
+    let mut tray = tray(&["--run-seconds", "4"], Some(&app));
+    wait_until("both servers to run", || {
+        let log = fs::read_to_string(&tray.log).unwrap_or_default();
+        log.contains(&format!("state=Running instance={A}"))
+            && log.contains(&format!("state=Running instance={B}"))
+    });
+    let launches = starts_by_instance(&tray.info);
+    assert_eq!(launches.len(), 2, "{launches:?}");
+    for (id, vault, port) in [(A, &personal, "8765"), (B, &work, "8766")] {
+        let (pid, _, line) = launches.iter().find(|(_, owner, _)| owner == id).unwrap();
+        assert!(alive(*pid));
+        assert!(
+            line.contains(&format!("vault={:?}", vault.to_string_lossy())),
+            "{line}"
+        );
+        assert!(line.contains(&format!("\"127.0.0.1:{port}\"")), "{line}");
+        assert!(line.contains("\"--name\""), "{line}");
+        assert!(
+            !line.to_lowercase().contains("token"),
+            "no token on the command line: {line}"
+        );
+        assert!(
+            line.contains("console_window=false console_processes=0"),
+            "{line}"
+        );
+    }
+    let work_line = &launches.iter().find(|(_, owner, _)| owner == B).unwrap().2;
+    assert!(work_line.contains("\"仕事 Work\""), "{work_line}");
+    assert!(work_line.contains("\"Work browsing\""), "{work_line}");
+    assert!(work_line.contains("\"a.example.net:8443\""), "{work_line}");
+    // The quit stops both, gracefully.
+    assert_eq!(tray.child.0.wait().unwrap().code(), Some(0));
+    let log = fs::read_to_string(&tray.log).unwrap();
+    for id in [A, B] {
+        assert!(
+            log.contains(&format!("state=Stopped instance={id} pid=None port=None vault=Unknown restarts=0 last_exit=Some(Graceful)")),
+            "{log}"
+        );
+    }
+    assert!(log.contains("exit=done final=Stopped"), "{log}");
+    for (pid, _, _) in launches {
+        wait_until("the servers to be gone", || !alive(pid));
+    }
+}
+
+#[test]
+fn a_crash_loop_or_a_refusal_of_one_instance_leaves_the_other_running() {
+    let dir = Temp::new("independent");
+    let app = dir.file("app");
+    fs::create_dir_all(&app).unwrap();
+    let c = "16fd2706-8baf-433b-82eb-8c7fada847da";
+    write_settings(
+        &app,
+        vec![
+            instance(A, "Crashing", &dir.file("a.sqlite3"), 9101),
+            instance(B, "Fine", &dir.file("b.sqlite3"), 9102),
+            instance(c, "Refused", &dir.file("c.sqlite3"), 9103),
+        ],
+    );
+    let mode_a = format!("{A}=crash");
+    let mode_c = format!("{c}=refuse-vault");
+    let mut tray = tray(
+        &[
+            "--run-seconds",
+            "12",
+            "--mcp-arg",
+            "--stub-mode-for",
+            "--mcp-arg",
+            &mode_a,
+            "--mcp-arg",
+            "--stub-mode-for",
+            "--mcp-arg",
+            &mode_c,
+        ],
+        Some(&app),
+    );
+    wait_until("A to give up, C refused, B running", || {
+        let log = fs::read_to_string(&tray.log).unwrap_or_default();
+        log.contains(&format!("state=Error(CrashLoop) instance={A}"))
+            && log.contains(&format!(
+                "state=Error(VaultRefused(\"vault_publication_pending\")) instance={c}"
+            ))
+            && log.contains(&format!("state=Running instance={B}"))
+    });
+    let launches = starts_by_instance(&tray.info);
+    let count = |id: &str| launches.iter().filter(|(_, owner, _)| owner == id).count();
+    // A: the first start and its three restarts (the standard policy). C: never retried. B: once.
+    assert_eq!(count(A), 4, "{launches:?}");
+    assert_eq!(count(c), 1, "{launches:?}");
+    assert_eq!(count(B), 1, "{launches:?}");
+    let b = launches.iter().find(|(_, owner, _)| owner == B).unwrap().0;
+    assert!(alive(b), "B was not touched");
+    tray.child.0.kill().unwrap();
+    let _ = tray.child.0.wait();
+    wait_until("the job object to end B", || !alive(b));
+}
+
+#[test]
+fn a_version_1_file_starts_nothing_and_is_left_as_it_is() {
+    let dir = Temp::new("legacy");
+    let app = dir.file("app");
+    fs::create_dir_all(&app).unwrap();
+    let v1 = r#"{"version":1,"autostart":true,"server_autostart":true,"listen_port":8765,"allow_hosts":[],"vault_mode":"follow_active","pinned_vault_path":null}"#;
+    fs::write(settings::path(&app), v1).unwrap();
     let mut tray = tray(&["--run-seconds", "1"], Some(&app));
     assert_eq!(tray.child.0.wait().unwrap().code(), Some(0));
     let log = fs::read_to_string(&tray.log).unwrap();
-    assert!(log.contains("settings_unknown_version"), "{log}");
+    assert!(
+        log.contains("settings_error=settings_v1_needs_update"),
+        "{log}"
+    );
     assert!(
         starts(&tray.info).is_empty(),
-        "no server on a guessed value"
+        "no server, no active vault followed"
     );
-    // The unknown file is untouched.
+    assert_eq!(fs::read_to_string(settings::path(&app)).unwrap(), v1);
+    // Nothing else was made: no approval, no token, no instance directory.
+    let names: Vec<String> = fs::read_dir(&app)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "logs")
+        .collect();
+    assert_eq!(names, [settings::FILE_NAME], "{names:?}");
+}
+
+#[test]
+fn no_instance_configured_starts_nothing() {
+    let dir = Temp::new("empty");
+    let app = dir.file("app");
+    fs::create_dir_all(&app).unwrap();
+    write_settings(&app, Vec::new());
+    let mut run = tray(&["--run-seconds", "1"], Some(&app));
+    assert_eq!(run.child.0.wait().unwrap().code(), Some(0));
+    assert!(starts(&run.info).is_empty());
+    // And no settings file at all: the same, and none is written by the headless host.
+    let bare = dir.file("bare");
+    fs::create_dir_all(&bare).unwrap();
+    let mut run = tray(&["--run-seconds", "1"], Some(&bare));
+    assert_eq!(run.child.0.wait().unwrap().code(), Some(0));
+    assert!(starts(&run.info).is_empty());
+    assert!(!settings::path(&bare).exists());
+}
+
+#[test]
+fn the_quit_stops_hanging_servers_side_by_side_not_one_after_another() {
+    // Three servers that ignore the stop request: each is ended only after the supervisor's stop
+    // timeout (8 s in the product). One after another that would be 24 s and more; side by side it
+    // is one timeout.
+    let dir = Temp::new("parallel");
+    let app = dir.file("app");
+    fs::create_dir_all(&app).unwrap();
+    let c = "16fd2706-8baf-433b-82eb-8c7fada847da";
+    write_settings(
+        &app,
+        vec![
+            instance(A, "One", &dir.file("a.sqlite3"), 9201),
+            instance(B, "Two", &dir.file("b.sqlite3"), 9202),
+            instance(c, "Three", &dir.file("c.sqlite3"), 9203),
+        ],
+    );
+    let mut tray = tray_mode("hang", &["--run-seconds", "3"], Some(&app));
+    wait_until("three servers to run", || {
+        starts(&tray.info).len() == 3
+            && [A, B, c].iter().all(|id| {
+                fs::read_to_string(&tray.log)
+                    .unwrap_or_default()
+                    .contains(&format!("state=Running instance={id}"))
+            })
+    });
+    let began = Instant::now();
+    let status = tray.child.0.wait().unwrap();
+    let took = began.elapsed();
+    assert_eq!(status.code(), Some(0));
+    assert!(
+        took < Duration::from_secs(16),
+        "the stops ran side by side: {took:?}"
+    );
+    let log = fs::read_to_string(&tray.log).unwrap();
+    // Each one was ended by force after its stop timeout (a supervisor's last report, when it ends,
+    // repeats its final state, so a line may appear twice).
+    for id in [A, B, c] {
+        assert!(
+            log.lines().any(|line| line.starts_with("state=Stopped")
+                && line.contains(&format!("instance={id}"))
+                && line.contains("last_exit=Some(Forced)")),
+            "{id}: {log}"
+        );
+    }
+    for (pid, _) in starts(&tray.info) {
+        wait_until("the hung servers to be gone", || !alive(pid));
+    }
+}
+
+// ---- Issue #105, Slice 2C-6B: the generation notice over each child's own pipe ----
+
+/// A source that names every start it commits with a new number, as the instance manager does.
+struct Numbered(u64);
+
+impl LaunchSource for Numbered {
+    fn prepare(&mut self) -> Result<Prepared, Discard> {
+        Ok(Prepared {
+            spec: spec(),
+            ticket: 0,
+        })
+    }
+    fn commit(
+        &mut self,
+        _ticket: u64,
+        resume: &mut dyn FnMut() -> Result<(), Discard>,
+    ) -> Result<LaunchId, Discard> {
+        resume()?;
+        self.0 += 1;
+        Ok(LaunchId {
+            incarnation: 9,
+            number: self.0,
+        })
+    }
+}
+
+/// A supervisor of the stand-in in `mode` whose notice does `notice`, with numbered starts.
+fn notice_rig(mode: &str, notice: &str) -> Rig {
+    notice_rig_timed(mode, notice, timings())
+}
+
+/// As `notice_rig`, with these timings (the notice is awaited for `start_timeout`).
+fn notice_rig_timed(mode: &str, notice: &str, timings: Timings) -> Rig {
+    let dir = Temp::new(&format!("notice-{notice}"));
+    let info = dir.file("starts.txt");
+    let mut launcher = WinLauncher::new(stub());
+    launcher.extra_args = vec![
+        "--stub".into(),
+        mode.into(),
+        "--stub-notice".into(),
+        notice.into(),
+        "--stub-pid-file".into(),
+        info.clone().into(),
+    ];
+    let supervisor = Supervisor::spawn(
+        Box::new(launcher),
+        Box::new(Numbered(0)),
+        timings,
+        RestartPolicy::new(3, Duration::from_secs(60), vec![Duration::from_millis(20)]),
+        Box::new(|_| {}),
+    );
+    Rig {
+        supervisor,
+        info,
+        _dir: dir,
+    }
+}
+
+/// The generation the stand-in of `pid` says by default.
+fn generation_of(pid: u32) -> String {
+    format!("{pid:08x}-0000-4000-8000-000000000000")
+}
+
+fn launch(number: u64) -> LaunchId {
+    LaunchId {
+        incarnation: 9,
+        number,
+    }
+}
+
+/// A value `name=<n>` of a start line.
+fn field(line: &str, name: &str) -> String {
+    let at = line.find(&format!(" {name}=")).unwrap() + name.len() + 2;
+    let rest = &line[at..];
+    if rest.starts_with('[') {
+        return rest[..=rest.find(']').unwrap()].to_owned();
+    }
+    rest.split_whitespace().next().unwrap().to_owned()
+}
+
+#[test]
+fn a_childs_notice_is_confirmed_for_its_own_start_and_a_restart_never_carries_it() {
+    // The notice comes 700 ms after the child runs: awaited for 10 s here (as in the product), so
+    // a busy machine does not make the budget run out first.
+    let rig = notice_rig_timed(
+        "serve",
+        "late",
+        Timings {
+            start_timeout: Duration::from_secs(10),
+            ..timings()
+        },
+    );
+    rig.supervisor.send(Command::Start);
+    let first = wait_state(&rig, "the first generation", |s| {
+        matches!(s.generation, RunningGeneration::Confirmed { .. })
+    });
+    let pid = first.pid.unwrap();
+    assert_eq!(first.state, ServerState::Running);
     assert_eq!(
-        fs::read_to_string(settings::path(&app)).unwrap(),
-        "{\"version\":2}"
+        first.generation,
+        RunningGeneration::Confirmed {
+            launch: launch(1),
+            generation: generation_of(pid)
+        }
     );
+    // Restart: the new child says its own generation 700 ms after it runs. Every report about the
+    // new child until then is unverified for the new start; the old generation never shows again.
+    rig.supervisor.send(Command::Restart);
+    let mut seen_unverified = false;
+    let second = loop {
+        let shot = rig.supervisor.snapshot();
+        if let Some(new_pid) = shot.pid.filter(|p| *p != pid) {
+            match &shot.generation {
+                RunningGeneration::Unverified(of) => {
+                    assert_eq!(*of, launch(2));
+                    seen_unverified = true;
+                }
+                RunningGeneration::Confirmed {
+                    launch: of,
+                    generation,
+                } => {
+                    assert_eq!(*of, launch(2));
+                    assert_eq!(*generation, generation_of(new_pid));
+                    break shot;
+                }
+                RunningGeneration::None => panic!("a running child with no start: {shot:?}"),
+            }
+        } else if shot.pid == Some(pid) {
+            assert_eq!(
+                shot.generation.of(shot.launch),
+                Some(generation_of(pid).as_str())
+            );
+        } else {
+            assert_eq!(shot.generation, RunningGeneration::None, "{shot:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(seen_unverified, "the new start began unverified");
+    assert_eq!(second.launch, Some(launch(2)));
+    // A stop takes it away.
+    rig.supervisor.send(Command::Stop);
+    let stopped = wait_state(&rig, "stopped", |s| s.state == ServerState::Stopped);
+    assert_eq!(stopped.generation, RunningGeneration::None);
+    assert_eq!(stopped.last_exit, Some(LastExit::Graceful));
+}
+
+#[test]
+fn no_invalid_partial_excess_or_unended_notice_is_ever_confirmed_and_the_server_still_runs() {
+    let modes = [
+        "none",
+        "close",
+        "partial",
+        "partial-close",
+        "excess",
+        "twice",
+        "bad-version",
+        "bad-uuid",
+        "keep",
+    ];
+    std::thread::scope(|scope| {
+        for mode in modes {
+            scope.spawn(move || {
+                let rig = notice_rig("serve", mode);
+                rig.supervisor.send(Command::Start);
+                let up = wait_state(&rig, "running", |s| s.state == ServerState::Running);
+                // Past the start's budget (1.5 s here), the notice is given up.
+                std::thread::sleep(Duration::from_millis(2000));
+                let shot = rig.supervisor.snapshot();
+                assert_eq!(shot.state, ServerState::Running, "{mode}");
+                assert_eq!(shot.pid, up.pid, "{mode}");
+                assert_eq!(
+                    shot.generation,
+                    RunningGeneration::Unverified(launch(1)),
+                    "{mode}"
+                );
+                // Stopped with the notice never taken: gracefully, at once.
+                let began = Instant::now();
+                rig.supervisor.send(Command::Stop);
+                let stopped = wait_state(&rig, "stopped", |s| s.state == ServerState::Stopped);
+                assert_eq!(stopped.last_exit, Some(LastExit::Graceful), "{mode}");
+                assert!(began.elapsed() < Duration::from_millis(1400), "{mode}");
+                assert_eq!(stopped.generation, RunningGeneration::None, "{mode}");
+            });
+        }
+    });
+}
+
+#[test]
+fn a_stop_or_a_quit_while_the_notice_is_awaited_is_not_held_back_and_an_early_exit_leaves_none() {
+    // Stopped before the notice came (the "late" stand-in says it 700 ms after it runs).
+    let rig = notice_rig("serve", "late");
+    rig.supervisor.send(Command::Start);
+    let up = wait_state(&rig, "running", |s| s.state == ServerState::Running);
+    assert_eq!(up.generation, RunningGeneration::Unverified(launch(1)));
+    rig.supervisor.send(Command::Stop);
+    let stopped = wait_state(&rig, "stopped", |s| s.state == ServerState::Stopped);
+    assert_eq!(stopped.last_exit, Some(LastExit::Graceful));
+    assert_eq!(stopped.generation, RunningGeneration::None);
+    // A quit while it is awaited: the supervisor ends in its own bounded time.
+    let rig = notice_rig("serve", "none");
+    rig.supervisor.send(Command::Start);
+    let up = wait_state(&rig, "running", |s| s.state == ServerState::Running);
+    let pid = up.pid.unwrap();
+    let began = Instant::now();
+    assert_eq!(
+        rig.supervisor
+            .finish_by(Instant::now() + Duration::from_secs(10)),
+        Finish::Clean
+    );
+    assert!(began.elapsed() < Duration::from_millis(1400));
+    wait_until("it to be gone", || !alive(pid));
+    // Ended before saying anything: an error, and no generation.
+    let rig = notice_rig("serve", "exit");
+    rig.supervisor.send(Command::Start);
+    let end = wait_state(&rig, "the crash", |s| {
+        matches!(s.state, ServerState::Error(_))
+    });
+    assert_eq!(end.generation, RunningGeneration::None);
+    assert_eq!(end.launch, None);
+}
+
+/// Each child inherits exactly its own three pipe handles (management, stderr, notice), even when
+/// two are started at the same moment: never another child's notice end, never the tray's.
+#[test]
+fn each_child_holds_only_its_own_pipes_even_when_started_side_by_side() {
+    let rigs: Vec<Rig> = (0..3).map(|_| notice_rig("serve", "ok")).collect();
+    for rig in &rigs {
+        rig.supervisor.send(Command::Start);
+    }
+    for rig in &rigs {
+        let up = wait_state(rig, "the generation", |s| {
+            matches!(s.generation, RunningGeneration::Confirmed { .. })
+        });
+        let (_, line) = starts(&rig.info).remove(0);
+        let mut pipes: Vec<usize> = field(&line, "pipes")
+            .trim_matches(|c| c == '[' || c == ']')
+            .split(',')
+            .map(|n| n.trim().parse().unwrap())
+            .collect();
+        pipes.sort();
+        let mut own: Vec<usize> = ["notice", "management", "stderr"]
+            .iter()
+            .map(|name| field(&line, name).parse().unwrap())
+            .collect();
+        own.sort();
+        assert_eq!(pipes, own, "{line}");
+        assert_eq!(
+            up.generation.of(up.launch),
+            Some(generation_of(up.pid.unwrap()).as_str())
+        );
+    }
+    for rig in rigs {
+        rig.supervisor.shutdown();
+    }
 }

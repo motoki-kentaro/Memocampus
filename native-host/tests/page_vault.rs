@@ -1,4 +1,6 @@
 //! Real Native Messaging framing/processes, synthetic temp APP_DIR/Vault only. No Chrome or registry.
+//! Issue #105: as the extension's port sends it, for the test's Chrome profile (`common`).
+mod common;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use memocampus_native_host::{policy_store::PolicyStore, schema};
 use rusqlite::{Connection, OpenFlags};
@@ -22,7 +24,7 @@ impl Fixture {
             std::env::temp_dir().join(format!("memocampus-page-process-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let app = root.join("app");
-        let db = app.join("memocampus.sqlite3");
+        let db = common::profile_dir(&app).join("memocampus.sqlite3");
         let f = Self { root, app, db };
         let response = f
             .host()
@@ -83,7 +85,7 @@ impl Host {
             .expect("bounded host response")
     }
     fn write(&mut self, message: Value) {
-        let bytes = serde_json::to_vec(&message).unwrap();
+        let bytes = serde_json::to_vec(&common::wrap(common::SCOPE, &message)).unwrap();
         let stdin = self.child.stdin.as_mut().unwrap();
         stdin
             .write_all(&(bytes.len() as u32).to_ne_bytes())
@@ -122,7 +124,8 @@ fn explicit_page_save_bypasses_policy_but_never_creates_a_visit_and_lost_ack_use
         .unwrap()
         .initialize()
         .unwrap();
-    let automatic=f.host().send(json!({"type":"visit","id":"synthetic-visit","url":meta()["url"],"title":"synthetic","visitedAt":"2026-11-01T00:00:00.000Z","incognito":false}));
+    common::start_recording(&f.app);
+    let automatic=f.host().send(json!({"type":"visit","id":"synthetic-visit","url":meta()["url"],"title":"synthetic","visitedAt":"2026-11-01T00:00:00.000Z","recordingOccurredAt":"2026-11-01T00:00:00.000Z","incognito":false}));
     assert_eq!(automatic["dropped"], "policy");
     let mut host = f.host();
     let binding = open(&mut host);

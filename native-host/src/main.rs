@@ -1,6 +1,7 @@
 use memocampus_native_host::navigation::{self, Navigation};
 use memocampus_native_host::page_metadata::{self, PageMetadata};
 use memocampus_native_host::policy::Decision;
+use memocampus_native_host::profile_scope::ProfileScope;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -17,12 +18,16 @@ mod item_delete;
 mod launch;
 mod location;
 mod manage;
+mod mcp_admin;
 mod page_manage;
 mod page_protocol;
 mod pages;
 mod policy_gate;
 #[cfg(test)]
+mod profile_tests;
+#[cfg(test)]
 mod read_token_tests;
+mod recording;
 mod search;
 mod vault;
 mod vault_items;
@@ -108,6 +113,11 @@ const UNKNOWN_TYPE: &str = "unknown_type";
 /// extension discards the event instead of quarantining it, so the code carries no event data.
 const INCOGNITO_NOT_ALLOWED: &str = "incognito_not_allowed";
 
+/// Issue #105: a visit or snapshot that does not name the selection of the vault it was accepted
+/// for (`selectionGeneration`, from the `policy_evaluate_batch` that allowed it). It cannot be
+/// stored anywhere: the extension holds it, it never goes to whatever vault is selected now.
+const SELECTION_REQUIRED: &str = "vault_selection_required";
+
 /// Stores one queued event. Every outcome is reported, so a bad event cannot stall the queue.
 fn record_event(
     session: &mut vault::Session,
@@ -141,6 +151,27 @@ fn record_event(
             }
         }
     }
+    // Issue #105: after the policy (a refused URL is dropped whatever it names), before anything is
+    // parsed or written. Automatic recording only in a profile that started it (a temporary
+    // refusal: the event stays with the extension), and only into the selection the event was
+    // accepted for.
+    if matches!(kind, Some("visit" | "tab_snapshot")) {
+        gate.require_recording()?;
+    }
+    let selection = match kind {
+        Some("visit" | "tab_snapshot") => Some(
+            value
+                .get("selectionGeneration")
+                .and_then(|value| value.as_str())
+                .filter(|value| {
+                    uuid::Uuid::parse_str(value).is_ok_and(|id| id.to_string() == *value)
+                })
+                .ok_or(SELECTION_REQUIRED)?
+                .to_owned(),
+        ),
+        _ => None,
+    };
+    let selection = selection.as_deref().unwrap_or_default();
     match kind {
         Some("visit") => {
             // Best effort and judged on its own: a page that cannot be used never refuses the visit.
@@ -165,7 +196,7 @@ fn record_event(
             };
             let mut navigation_result = navigation.as_ref().map(|_| NAVIGATION_INVALID);
             session
-                .write(|db| {
+                .write_selected(selection, |db| {
                     let stored = db.execute("INSERT OR IGNORE INTO visits (event_id, url, title, visited_at) VALUES (?1, ?2, ?3, ?4)", params![event.id, event.url, event.title, event.visited_at])?;
                     if let Some(page) = &page {
                         store_page(db, &event.id, &event.url, page)?;
@@ -191,7 +222,7 @@ fn record_event(
                 return Err(INVALID_URL);
             }
             session
-                .write(|db| db.execute("INSERT OR IGNORE INTO tab_snapshots (event_id, window_id, tab_index, url, title, pinned, incognito, recorded_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![event.id, event.window_id, event.tab_index, event.url, event.title, event.pinned, event.incognito, event.recorded_at]))
+                .write_selected(selection, |db| db.execute("INSERT OR IGNORE INTO tab_snapshots (event_id, window_id, tab_index, url, title, pinned, incognito, recorded_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![event.id, event.window_id, event.tab_index, event.url, event.title, event.pinned, event.incognito, event.recorded_at]))
                 .map(|()| Recorded::Stored { navigation: None })
                 .map_err(vault::VaultError::code)
         }
@@ -348,6 +379,112 @@ const CAPABILITY_VISIT_CALENDAR: &str = "visit_calendar_v1";
 const CAPABILITY_ITEM_DELETE: &str = "item_delete_v1";
 /// `history_list`, `history_days`, `history_visit` (full-page History; `history.rs`).
 const CAPABILITY_HISTORY: &str = "history_v1";
+/// Issue #105: requests come in a `scoped_request` naming the Chrome profile, and each profile has
+/// its own active vault and its own start of recording.
+const CAPABILITY_PROFILE_SCOPE: &str = "profile_scope_v1";
+
+/// Issue #105: every request but `host_capabilities` comes wrapped, naming its Chrome profile:
+///
+/// ```text
+/// → { type: "scoped_request", profileScope: "<uuid v4>", request: { type, ... } }
+/// ```
+///
+/// A host from before #105 answers the wrapper as an unknown event (`unknown_type`) and does
+/// nothing else, so it can never store a new extension's event in the vault of v0.1.0. A request
+/// that is not wrapped, names no valid scope, or names another scope than the first one of this
+/// process (a lasting port), is refused before anything of a profile is read:
+///
+/// ```text
+/// ← { ok: false, type: "profile_scope_result", requestId, eventId, error }
+/// ```
+///
+/// with `requestId` / `eventId` of the request when it carries them, and `error` one of
+/// `profile_scope_required`, `profile_scope_invalid`, `profile_scope_mismatch`, `invalid_message`.
+const SCOPED_REQUEST: &str = "scoped_request";
+const PROFILE_SCOPE_RESULT: &str = "profile_scope_result";
+const PROFILE_SCOPE_REQUIRED: &str = "profile_scope_required";
+const PROFILE_SCOPE_INVALID: &str = "profile_scope_invalid";
+const PROFILE_SCOPE_MISMATCH: &str = "profile_scope_mismatch";
+
+/// The profile a wrapped request names, checked without taking anything out of it.
+fn scope_of(value: &serde_json::Value) -> Result<ProfileScope, &'static str> {
+    let Some(fields) = value.as_object() else {
+        return Err(INVALID_MESSAGE);
+    };
+    if fields.get("type").and_then(|kind| kind.as_str()) != Some(SCOPED_REQUEST) {
+        return Err(PROFILE_SCOPE_REQUIRED);
+    }
+    let scope = match fields.get("profileScope") {
+        None | Some(serde_json::Value::Null) => return Err(PROFILE_SCOPE_REQUIRED),
+        Some(serde_json::Value::String(text)) => {
+            ProfileScope::parse(text).ok_or(PROFILE_SCOPE_INVALID)?
+        }
+        Some(_) => return Err(PROFILE_SCOPE_INVALID),
+    };
+    let request_ok = fields.get("request").is_some_and(|request| {
+        request
+            .get("type")
+            .and_then(|kind| kind.as_str())
+            .is_some_and(|kind| kind != SCOPED_REQUEST)
+    });
+    if fields.len() != 3 || !request_ok {
+        return Err(INVALID_MESSAGE);
+    }
+    Ok(scope)
+}
+
+/// The request inside a wrapper `scope_of` accepted.
+fn request_of(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(mut fields) => fields.remove("request").unwrap_or_default(),
+        other => other,
+    }
+}
+
+/// The refusal of a request for its profile scope (see `SCOPED_REQUEST`). Names the request's ids
+/// only, never anything else of it.
+fn scope_refusal(value: &serde_json::Value, code: &'static str) -> serde_json::Value {
+    let inner = value
+        .get("request")
+        .filter(|inner| inner.is_object())
+        .unwrap_or(value);
+    let text = |key: &str| inner.get(key).and_then(|id| id.as_str()).map(str::to_owned);
+    serde_json::json!({
+        "ok": false, "type": PROFILE_SCOPE_RESULT, "requestId": text("requestId"),
+        "eventId": text("id"), "error": code,
+    })
+}
+
+/// Issue #105, Slice 1: MCP reads no vault until Slice 2 decides which profile's vault it reads, so
+/// no new approval is recorded: one would look granted and do nothing, or be carried into Slice 2
+/// without the person having seen what it means there. Withdrawing (`vault_publication_revoke`)
+/// stays, as making a vault pending is always safe.
+const MCP_TARGET_PENDING: &str = "mcp_target_pending";
+
+fn publication_paused(message: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false, "type": "vault_result", "requestId": search::request_id(message),
+        "error": MCP_TARGET_PENDING,
+    })
+}
+
+/// What a process keeps for the one Chrome profile it serves (Issue #105).
+struct Profile {
+    scope: ProfileScope,
+    session: vault::Session,
+    gate: policy_gate::PolicyGate,
+}
+
+impl Profile {
+    fn new(process: &vault::Environment, scope: ProfileScope) -> Self {
+        let env = process.for_profile(&scope);
+        Self {
+            scope,
+            session: vault::Session::new(env.clone()),
+            gate: policy_gate::PolicyGate::for_profile(env),
+        }
+    }
+}
 
 /// What this host can store, for an extension to ask before it sends anything new:
 ///
@@ -362,7 +499,7 @@ fn capabilities(message: &serde_json::Value) -> serde_json::Value {
     const RESULT: &str = "host_capabilities_result";
     match search::request_id(message) {
         Some(id) => serde_json::json!({
-            "ok": true, "type": RESULT, "requestId": id, "capabilities": [CAPABILITY_NAVIGATION, CAPABILITY_VAULT_ITEMS, CAPABILITY_VISIT_CALENDAR, CAPABILITY_ITEM_DELETE, CAPABILITY_HISTORY],
+            "ok": true, "type": RESULT, "requestId": id, "capabilities": [CAPABILITY_NAVIGATION, CAPABILITY_VAULT_ITEMS, CAPABILITY_VISIT_CALENDAR, CAPABILITY_ITEM_DELETE, CAPABILITY_HISTORY, CAPABILITY_PROFILE_SCOPE],
         }),
         None => serde_json::json!({
             "ok": false, "type": RESULT, "requestId": null, "error": "invalid_request_id",
@@ -430,15 +567,33 @@ fn port_open() -> bool {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Issue #105, Slice 2C-5: the MCP administration mode (`mcp_admin`) is decided from the
+    // arguments before anything else is read or done; Chrome never passes `--mcp-admin`. One
+    // request, one response, and the process ends: it never enters the Native Messaging loop.
+    match mcp_admin::invocation(std::env::args_os().skip(1)) {
+        mcp_admin::Invocation::NativeMessaging => {}
+        mcp_admin::Invocation::Admin => std::process::exit(mcp_admin::run()),
+        mcp_admin::Invocation::Refused => std::process::exit(mcp_admin::EXIT_USAGE),
+    }
     // Double-clicked in Explorer: explain and exit before touching stdin, stdout or the vault.
     if launch::guide_if_direct() {
         return Ok(());
     }
-    // The vault is resolved from config.json and opened lazily; nothing is created implicitly.
-    let mut session = vault::Session::new(vault::Environment::from_process());
-    // A config from before Issue #51 becomes version 2 once (PO decision P3). It never waits for a
-    // lock and never touches a vault's contents; whatever it cannot decide now is retried later.
-    let _ = vault::migrate_legacy_config(&session.env, || manage::policy_readiness(&session.env));
+    // Issue #105: nothing of any profile is known before the first request names its profile. The
+    // vault is then resolved from that profile's config.json and opened lazily; nothing is created
+    // implicitly. The config.json of v0.1.0 in the app directory is never selected or migrated.
+    let process = vault::Environment::from_process();
+    // Issue #105, Slice 2A: only its MCP publication is set back to pending, at every start until
+    // that is done, so an MCP server of v0.1.0 still running reads nothing more under it. A failure
+    // is said (Chrome logs a host's stderr) and tried again at the next start; it never blocks the
+    // profile's own work, and no new approval is ever made from the old one.
+    if let Err(error) = vault::withdraw_legacy_publication(&process) {
+        eprintln!(
+            "memocampus-native-host: legacy MCP publication not withdrawn: {}",
+            error.code()
+        );
+    }
+    let mut profile: Option<Profile> = None;
     // Upload state lives only as long as this process, i.e. one connectNative port: when Chrome
     // closes the port, the process exits and any unconfirmed image bytes are gone with it.
     let mut uploads = image_protocol::Uploads::default();
@@ -459,8 +614,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let mut page_port = false;
-    // The policy is global, independent of the vault, and read again for every decision.
-    let gate = policy_gate::PolicyGate::from_process();
     loop {
         permit.send(if page_port {
             page_protocol::MAX_MESSAGE_BYTES
@@ -491,10 +644,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         };
+        // The one question asked before a profile is named: how a new extension tells a host that
+        // knows profiles (Issue #105). It reads neither a vault nor the policy.
+        if !page_port
+            && value.get("type").and_then(|kind| kind.as_str()) == Some("host_capabilities")
+        {
+            write_message(&capabilities(&value))?;
+            continue;
+        }
+        // Issue #105: the profile first, before anything of a profile is read. A lasting port serves
+        // the profile it first named and no other.
+        let scope = match scope_of(&value) {
+            Ok(scope) => scope,
+            Err(code) => {
+                if page_port {
+                    break;
+                }
+                write_message(&scope_refusal(&value, code))?;
+                continue;
+            }
+        };
+        let current = match &mut profile {
+            Some(current) if current.scope == scope => current,
+            Some(_) => {
+                if page_port {
+                    break;
+                }
+                write_message(&scope_refusal(&value, PROFILE_SCOPE_MISMATCH))?;
+                continue;
+            }
+            None => profile.insert(Profile::new(&process, scope)),
+        };
+        let (session, gate) = (&mut current.session, &current.gate);
+        let value = request_of(value);
         let message_type = value.get("type").and_then(|value| value.as_str());
         if message_type.is_some_and(|kind| kind.starts_with("page_save_")) {
             page_port = true;
-            write_message(&page_uploads.handle(&mut session, &value))?;
+            write_message(&page_uploads.handle(session, &value))?;
             continue;
         }
         if page_port {
@@ -508,45 +694,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 | "page_delete_preview"
                 | "page_delete"
                 | "page_delete_status",
-            ) => write_message(&page_manager.handle(&mut session, &value))?,
+            ) => write_message(&page_manager.handle(session, &value))?,
             Some(
                 "item_state"
                 | "visit_history"
                 | "item_delete_preview"
                 | "item_delete"
                 | "item_delete_status",
-            ) => write_message(&item_deleter.handle(&mut session, &value))?,
+            ) => write_message(&item_deleter.handle(session, &value))?,
             Some("page_export") => write_message(&page_manager.export(
-                &mut session,
+                session,
                 &dialog::NativeDialogs,
                 &port_open,
                 &value,
             ))?,
             Some("history_list" | "history_days" | "history_visit") => {
-                write_message(&history::handle(&mut session, &value))?
+                write_message(&history::handle(session, &value))?
             }
-            Some("search_pages") => write_message(&search_response(&mut session, &value))?,
-            Some("visit_days") => write_message(&visit_days_response(&mut session, &value))?,
+            Some("search_pages") => write_message(&search_response(session, &value))?,
+            Some("visit_days") => write_message(&visit_days_response(session, &value))?,
             Some(
                 "image_save_begin" | "image_save_chunk" | "image_save_commit" | "image_save_abort",
             ) => {
-                write_message(&uploads.handle(&mut session, &value))?;
+                write_message(&uploads.handle(session, &value))?;
             }
             Some("image_list" | "image_thumbnails" | "image_sources") => {
-                write_message(&image_query::handle(&mut session, &value))?;
+                write_message(&image_query::handle(session, &value))?;
             }
             Some(
                 "image_tags_get" | "image_tag_add" | "image_tag_remove" | "image_tag_list"
                 | "image_tag_search",
             ) => {
-                write_message(&image_tags::handle(&mut session, &value))?;
+                write_message(&image_tags::handle(session, &value))?;
             }
             Some("image_mcp_public_set") => {
-                write_message(&image_publication::handle(&mut session, &value))?;
+                write_message(&image_publication::handle(session, &value))?;
             }
             Some("image_read" | "image_thumbnail_put" | "image_export") => {
                 write_message(&image_original::handle(
-                    &mut session,
+                    session,
                     &dialog::NativeDialogs,
                     &value,
                 ))?;
@@ -556,7 +742,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 | "vault_create"
                 | "vault_open"
                 | "vault_backup"
-                | "vault_publication_confirm"
                 | "vault_publication_revoke"
                 | "vault_create_encrypted"
                 | "vault_create_encrypted_commit"
@@ -572,12 +757,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 | "vault_convert_keep"
                 | "vault_convert_discard",
             ) => {
-                write_message(&manage::handle(
-                    &mut session,
-                    &dialog::NativeDialogs,
-                    &value,
-                ))?;
+                write_message(&manage::handle(session, &dialog::NativeDialogs, &value))?;
             }
+            Some("vault_publication_confirm") => write_message(&publication_paused(&value))?,
             Some("host_capabilities") => write_message(&capabilities(&value))?,
             Some("policy_status" | "policy_initialize") => {
                 write_message(&gate.handle(&value))?;
@@ -607,13 +789,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let vault = session.read(|_| ()).map_err(vault::VaultError::code);
                 write_message(&gate.start(&value, vault))?;
             }
+            Some("profile_recording_start") => {
+                // Issue #105: as `policy_start` for a profile whose policy is already in use.
+                let vault = session.read(|_| ()).map_err(vault::VaultError::code);
+                write_message(&gate.start_profile(&value, vault))?;
+            }
             // `visit`, `tab_snapshot`, and anything unrecognised.
             _ => {
                 let event_id = value
                     .get("id")
                     .and_then(|id| id.as_str())
                     .map(str::to_owned);
-                let result = record_event(&mut session, &gate, value);
+                let result = record_event(session, gate, value);
                 write_ack(&Ack::from_result(event_id.as_deref(), result))?;
             }
         }
@@ -766,6 +953,7 @@ mod tests {
             .unwrap();
         let mut session = Session::new(Environment {
             app_dir: Some(tmp.0.join("app")),
+            profile_dir: Some(tmp.0.join("app")),
             db_override: Some(path),
             exe_dir: None,
         });

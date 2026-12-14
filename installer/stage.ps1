@@ -13,6 +13,7 @@
 param(
   [string]$Root,
   [string]$BuildDir,
+  [string]$StageDir,
   [datetime]$NotOlderThan = [datetime]::MinValue
 )
 Set-StrictMode -Version 3
@@ -34,7 +35,8 @@ foreach ($name in $crateDirs.Keys) {
   }
   $sources[$name] = $from
 }
-$stage = Join-Path $PSScriptRoot 'stage'
+if (-not $StageDir) { $StageDir = Join-Path $PSScriptRoot 'stage' }
+$stage = [IO.Path]::GetFullPath($StageDir)
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage | Out-Null
 foreach ($name in $sources.Keys) {

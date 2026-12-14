@@ -7,6 +7,21 @@
 use crate::classify::Diag;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletionBlock {
+    Pending,
+    Unavailable,
+}
+
+impl DeletionBlock {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Pending => "deletion_pending",
+            Self::Unavailable => "deletion_intents_unavailable",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKind {
     /// `tray-settings.json` is not usable; the server was not started on guessed values.
@@ -32,6 +47,14 @@ pub enum ErrorKind {
     },
     /// Too many crashes in a short time; the tray stopped trying.
     CrashLoop,
+    /// The instance may not be started until its change is settled (Issue #105, Slice 2B): its
+    /// target changed in the settings, or it was removed from them. A fixed code.
+    Held(String),
+    DeletionBlocked(DeletionBlock),
+    /// The instance was removed and named again while the supervisor of its earlier form was still
+    /// stopping its server (or could not confirm that its server ended): nothing is started until
+    /// it has, so the two never run side by side (Issue #105, Slice 2B).
+    PreviousNotEnded,
 }
 
 impl ErrorKind {
@@ -49,6 +72,9 @@ impl ErrorKind {
             Self::StartTimeout => "start_timeout".into(),
             Self::Crashed { .. } => "crashed".into(),
             Self::CrashLoop => "crash_loop".into(),
+            Self::Held(code) => code.clone(),
+            Self::DeletionBlocked(reason) => reason.code().into(),
+            Self::PreviousNotEnded => "instance_previous_not_ended".into(),
         }
     }
 }
@@ -71,9 +97,33 @@ pub enum VaultStatus {
     Refused(String),
 }
 
+/// Which start a server is (Issue #105, Slice 2C-3, review round 1): issued by the launch source
+/// when it commits a start (`LaunchSource::commit`), and carried by the supervisor's snapshots from
+/// the moment that start's child was resumed. It ties a reported state to the settings that very
+/// start was given, and nothing else: it is not the reports' `seq`, the supervisor's intent stamp or
+/// the board's epoch. Unique within one tray run: the supervisor's incarnation and a number counted
+/// per incarnation (never wrapped: a start that would need a number past the last is refused).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LaunchId {
+    pub incarnation: u64,
+    pub number: u64,
+}
+
+impl LaunchId {
+    /// A start of a source that records nothing (a plain function as the source, Slice 1's host):
+    /// never matched by any record.
+    pub const UNRECORDED: LaunchId = LaunchId {
+        incarnation: 0,
+        number: 0,
+    };
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub state: ServerState,
+    /// The start the reported child is (`LaunchId`), from its resume until it is gone; `None` while
+    /// a start is prepared or committed but not resumed, and with no child.
+    pub launch: Option<LaunchId>,
     pub vault: VaultStatus,
     /// The port the server reported, while it runs.
     pub port: Option<u16>,
@@ -83,8 +133,41 @@ pub struct Snapshot {
     pub restarts: u32,
     /// How the last child ended, when it has.
     pub last_exit: Option<LastExit>,
+    /// The approval generation the child of `launch` said it pinned (Issue #105, Slice 2C-6B):
+    /// always about that very start, and `None` whenever `launch` is.
+    pub generation: RunningGeneration,
     /// Increases on every change, so an observer can tell a new snapshot from a repeat.
     pub seq: u64,
+}
+
+/// What the running child said of the approval generation it pinned at its start (Issue #105,
+/// Slice 2C-6B: `notice`). Set by the supervisor together with `Snapshot::launch`, never carried
+/// from one start to another: a new start begins `Unverified`, and a child that is gone leaves
+/// `None`. Never the Ledger's generation, and never a statement that a read succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunningGeneration {
+    /// No resumed child.
+    None,
+    /// The child of this start runs; its notice has not come, will not come, or was not valid.
+    Unverified(LaunchId),
+    /// The child of this start said, on its own notice channel, that it holds this generation.
+    Confirmed {
+        launch: LaunchId,
+        generation: String,
+    },
+}
+
+impl RunningGeneration {
+    /// The generation, only when it was confirmed for the very start `launch` names.
+    pub fn of(&self, launch: Option<LaunchId>) -> Option<&str> {
+        match self {
+            Self::Confirmed {
+                launch: confirmed,
+                generation,
+            } if Some(*confirmed) == launch => Some(generation),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,11 +184,13 @@ impl Snapshot {
     pub fn initial() -> Self {
         Self {
             state: ServerState::Stopped,
+            launch: None,
             vault: VaultStatus::Unknown,
             port: None,
             pid: None,
             restarts: 0,
             last_exit: None,
+            generation: RunningGeneration::None,
             seq: 0,
         }
     }

@@ -7,6 +7,7 @@ import { imageSummary, loadSidePanel, observers, pages, settle } from "./fake-do
 import { changeImageTag, getImageTags, listImages, listTags, searchImagesByTag } from "../../extension/image-client.js";
 import { SearchError } from "../../extension/search-client.js";
 import { FakeCanvas, fakeDecoder, jpeg, png, sha256 } from "./image-fixtures.js";
+import { scopedForHost, profileDir, startRecordingFor } from "./real-processes.js";
 
 const summaries = (count, prefix = 0) => Array.from({ length: count }, (_, i) => imageSummary(prefix + count - i, 1_000_000 + count - i));
 const requests = (host, type) => host.requests.filter((m) => m.type === type);
@@ -565,7 +566,7 @@ test("end to end with the real host: tag, find by tag, copy, and a vault-switche
       child.stdin.end(
         Buffer.concat(
           messages.map((message) => {
-            const body = Buffer.from(JSON.stringify(message), "utf8");
+            const body = Buffer.from(JSON.stringify(scopedForHost(message)), "utf8");
             const length = Buffer.alloc(4);
             length.writeUInt32LE(body.length);
             return Buffer.concat([length, body]);
@@ -580,10 +581,11 @@ test("end to end with the real host: tag, find by tag, copy, and a vault-switche
       { type: "image_save_chunk", saveId, index: 0, data: Buffer.from(bytes).toString("base64") },
       { type: "image_save_commit", saveId },
     ]);
-  const vault = path.join(appDir, "memocampus.sqlite3");
+  const vault = path.join(profileDir(appDir), "memocampus.sqlite3");
   try {
     const { seedLegacyPolicy } = await import("./real-processes.js");
     seedLegacyPolicy(appDir);
+    startRecordingFor(appDir);
     assert.equal((await call({ type: "vault_create", requestId: "c", useDefault: true })).ok, true);
     const older = png(40, 30, 900);
     const newer = png(40, 30, 1200);

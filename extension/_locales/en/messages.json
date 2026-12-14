@@ -3577,7 +3577,7 @@
     "description": "Side Panel, Vault settings (vault-client.js). The backup's format is not known."
   },
   "vaultRestoreNote": {
-    "message": "A restore always creates a new Vault. Existing files and Vaults are not overwritten. The current Vault does not change until you choose “Start using” for the restored Vault. MCP access to the restored Vault starts as not approved.",
+    "message": "A restore always creates a new Vault. Existing files and Vaults are not overwritten. The current Vault does not change until you choose “Start using” for the restored Vault. Manage MCP instance targets and publication approval in Memocampus Tray under “MCP server settings…”.",
     "description": "Side Panel, Vault settings (vault-client.js). SAFETY: restoring (creating the restored file) and starting to use it are two separate steps; “Start using” quotes the start of the button label."
   },
   "vaultRestoreSourcePath": {
@@ -3638,7 +3638,7 @@
     }
   },
   "vaultRestoredStartNote": {
-    "message": "Choosing “Start using” makes this Vault the Active Vault. MCP access stays not approved.",
+    "message": "Choosing “Start using” makes this Vault the Active Vault. Manage MCP instance targets and publication approval in Memocampus Tray under “MCP server settings…”.",
     "description": "Side Panel, Vault settings (vault-client.js). SAFETY: nothing becomes active before the person chooses Start using."
   },
   "vaultPolicyCopyValid": {
@@ -3689,7 +3689,7 @@
     "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: the restored Vault is not active yet."
   },
   "vaultRestoreActivated": {
-    "message": "Started using the restored Vault:\n$path$\nMCP access is not approved. Approve it below if needed.",
+    "message": "Started using the restored Vault:\n$path$",
     "description": "Side Panel, Vault settings (vault-panel.js). [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -3821,7 +3821,7 @@
     }
   },
   "vaultConvertedActivateNote": {
-    "message": "Choosing “Start using” first brings in what was recorded in the source up to that moment, then makes this Vault the Active Vault. MCP access starts as not approved.",
+    "message": "Choosing “Start using” first brings in what was recorded in the source up to that moment, then makes this Vault the Active Vault. Manage MCP instance targets and publication approval in Memocampus Tray under “MCP server settings…”.",
     "description": "Side Panel, Vault settings (vault-client.js). SAFETY: switching happens only on Start using."
   },
   "vaultConvertedKeepNote": {
@@ -3899,7 +3899,7 @@
     "description": "Side Panel, Vault settings (vault-panel.js). SECRET: the Recovery Spell (ふっかつのじゅもん in Japanese) is a fixed product name; never translate it as recovery phrase or key. The spell itself is never part of any message."
   },
   "vaultConvertActivated": {
-    "message": "Started using the converted Vault:\n$path$\nThe source Vault was not deleted. MCP access is not approved. Approve it below if needed.",
+    "message": "Started using the converted Vault:\n$path$\nThe source Vault was not deleted.",
     "description": "Side Panel, Vault settings (vault-panel.js). [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -3924,58 +3924,9 @@
     "message": "Removing encryption stores browsing history and images on disk without encryption. Select the confirmation check box, then try again.",
     "description": "Side Panel, Vault settings (vault-panel.js). SAFETY (most important): nothing is sent until the acknowledgement is checked."
   },
-  "vaultPublicationConfirmed": {
-    "message": "MCP access: approved",
-    "description": "Side Panel, Vault settings (vault-client.js). State of the Vault shown: MCP clients may read what passes the privacy settings."
-  },
-  "vaultPublicationConfirmedRevision": {
-    "message": "MCP access: approved (as of privacy settings revision $revision$)",
-    "description": "Side Panel, Vault settings (vault-client.js). [revision] is a number.",
-    "placeholders": {
-      "revision": {
-        "content": "$1"
-      }
-    }
-  },
-  "vaultPublicationPending": {
-    "message": "MCP access: not approved",
-    "description": "Side Panel, Vault settings (vault-client.js). State of the Vault shown: MCP clients get nothing."
-  },
-  "vaultPublicationNoteConfirmed": {
-    "message": "MCP clients can read only records that pass the privacy settings and images made visible to MCP. Changes to the settings take effect from the next read.",
-    "description": "Side Panel, Vault settings (vault-client.js). PRIVACY/MCP."
-  },
-  "vaultPublicationNotePending": {
-    "message": "Nothing from this Vault is returned to MCP clients. A Vault that was newly created, switched to or replaced stays in this state until approved.",
-    "description": "Side Panel, Vault settings (vault-client.js). PRIVACY/MCP."
-  },
-  "vaultPublicationNoteUnusable": {
-    "message": "The Vault cannot be opened, so it cannot be approved.",
-    "description": "Side Panel, Vault settings (vault-client.js). PRIVACY/MCP."
-  },
-  "vaultPublicationReview": {
-    "message": "This makes this Vault readable by MCP clients (such as Claude).\nThey can read only records that pass the current privacy settings (the Never Save group, the Hide from MCP group and the basic protections) and images made visible to MCP.\nBefore approving, review them in “Privacy settings” below. The approval applies only to this Vault file.",
-    "description": "Side Panel, Vault settings (vault-client.js). PRIVACY/MCP: what approving means. Group names as in the privacy dialog."
-  },
-  "vaultPublicationSourceUnknown": {
-    "message": "The target Vault cannot be confirmed, so the MCP access setting was not changed. Refreshing the display.",
-    "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted."
-  },
-  "vaultPublicationApproved": {
-    "message": "This Vault is now visible to MCP. Only records that pass the privacy settings are read.",
-    "description": "Side Panel, Vault settings (vault-panel.js). PRIVACY/MCP."
-  },
-  "vaultPublicationRevoked": {
-    "message": "Stopped MCP access to this Vault. Nothing is returned to MCP clients.",
-    "description": "Side Panel, Vault settings (vault-panel.js). PRIVACY/MCP."
-  },
-  "vaultPublicationPolicyUnreadable": {
-    "message": "MCP access was not approved because the privacy settings cannot be read (not initialized, damaged, in use, or similar). Check “Privacy settings” below.",
-    "description": "Side Panel, Vault settings (vault-panel.js). PRIVACY/MCP: fails closed. SAFETY: says what was NOT changed; must not read as if anything was changed or deleted."
-  },
-  "vaultPublicationCancelled": {
-    "message": "Cancelled. MCP access was not approved.",
-    "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted."
+  "vaultMcpApprovalTrayNote": {
+    "message": "Manage MCP client publication in Memocampus Tray under “MCP server settings…”.",
+    "description": "Side Panel, Vault settings (vault-panel.js). Directs the user to manage per-instance MCP publication in Tray."
   },
   "vaultStatusFailed": {
     "message": "The Vault's state could not be retrieved.",
@@ -4000,7 +3951,7 @@
     }
   },
   "vaultEncryptedCreated": {
-    "message": "Created an encrypted Vault and started using it:\n$path$\nMCP access is not approved. Approve it below if needed.",
+    "message": "Created an encrypted Vault and started using it:\n$path$",
     "description": "Side Panel, Vault settings (vault-panel.js). [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -4013,7 +3964,7 @@
     "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted."
   },
   "vaultRecovered": {
-    "message": "Recovered with the Recovery Spell; this Windows user can now open the Vault:\n$path$\nMCP access is not approved.",
+    "message": "Recovered with the Recovery Spell; this Windows user can now open the Vault:\n$path$",
     "description": "Side Panel, Vault settings (vault-panel.js). SECRET: the Recovery Spell (ふっかつのじゅもん in Japanese) is a fixed product name; never translate it as recovery phrase or key. The spell itself is never part of any message. [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -4053,15 +4004,6 @@
   },
   "vaultSwitchedConvert": {
     "message": "The Vault that was shown ($path$) is no longer active. The conversion was not started.\nThe display was updated to the latest state. Check it, then try again.",
-    "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted. [path] is a file path shown as is.",
-    "placeholders": {
-      "path": {
-        "content": "$1"
-      }
-    }
-  },
-  "vaultSwitchedPublication": {
-    "message": "The Vault that was shown ($path$) is no longer active. The MCP access setting was not changed.\nThe display was updated to the latest state. Check it, then try again.",
     "description": "Side Panel, Vault settings (vault-panel.js). SAFETY: says what was NOT changed; must not read as if anything was changed or deleted. [path] is a file path shown as is.",
     "placeholders": {
       "path": {
@@ -4159,18 +4101,6 @@
   "vaultCancelled": {
     "message": "Cancelled.",
     "description": "Side Panel, Vault settings (vault-panel.js). The location warning was cancelled; nothing was sent."
-  },
-  "vaultPublicationConfirmButton": {
-    "message": "Review and approve MCP access…",
-    "description": "Side Panel, Vault settings (sidepanel.html). Button: opens the explanation before approving."
-  },
-  "vaultPublicationRevokeButton": {
-    "message": "Stop MCP access",
-    "description": "Side Panel, Vault settings (sidepanel.html). Button: MCP clients get nothing from this Vault afterwards."
-  },
-  "vaultPublicationApproveButton": {
-    "message": "I have reviewed it: approve MCP access",
-    "description": "Side Panel, Vault settings (sidepanel.html). Button: approves MCP access to this Vault file only."
   },
   "vaultCancelButton": {
     "message": "Cancel",
@@ -4309,7 +4239,7 @@
     "description": "Side Panel, Vault settings (sidepanel.html). Expandable section; the copy is only shown."
   },
   "vaultRestoreActivateButton": {
-    "message": "Start using this Vault (MCP access not approved)",
+    "message": "Start using this Vault",
     "description": "Side Panel, Vault settings (sidepanel.html). Button: makes the restored Vault the Active Vault; quoted as Start using."
   },
   "vaultRestoreDiscardButton": {
@@ -4317,7 +4247,7 @@
     "description": "Side Panel, Vault settings (sidepanel.html). DESTRUCTIVE: deletes the restored file only; the Active Vault is not changed."
   },
   "vaultConvertActivateButton": {
-    "message": "Start using the converted Vault (MCP access not approved)",
+    "message": "Start using the converted Vault",
     "description": "Side Panel, Vault settings (sidepanel.html). Button: makes the converted Vault the Active Vault; quoted as Start using."
   },
   "vaultConvertKeepButton": {
@@ -6245,5 +6175,109 @@
   "optionsDiscarded": {
     "message": "Changes discarded.",
     "description": "Privacy settings page (options-page.js). Status."
+  },
+  "errorProfileScopeUnavailable": {
+    "message": "The identifier of this Chrome profile cannot be prepared, so recording and Vault operations are stopped. Reload the extension.",
+    "description": "Message for the error code \"profile_scope_unavailable\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorProfileScopeInvalid": {
+    "message": "The identifier of this Chrome profile is damaged, so recording and Vault operations are stopped. It is not recreated automatically (that would lose which Vault this profile uses).",
+    "description": "Message for the error code \"profile_scope_invalid\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorProfileScopeRequired": {
+    "message": "The Native Host did not receive the identifier of the Chrome profile. Reload the extension.",
+    "description": "Message for the error code \"profile_scope_required\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorHostUpdateRequired": {
+    "message": "The Windows app (Native Host) is outdated, so recording and Vault operations are stopped. Update the Windows app to the new version.",
+    "description": "Message for the error code \"host_update_required\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorVaultInUseByOtherProfile": {
+    "message": "This Vault is in use by another Chrome profile. A Vault can be used by one profile only. Choose another Vault or create a new one.",
+    "description": "Message for the error code \"vault_in_use_by_other_profile\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorVaultBindingUnverifiable": {
+    "message": "This Vault was not selected, because it cannot be confirmed that no other Chrome profile uses it.",
+    "description": "Message for the error code \"vault_binding_unverifiable\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorVaultSelectionChanged": {
+    "message": "The Vault selection changed after this was accepted, so it was held instead of saved.",
+    "description": "Message for the error code \"vault_selection_changed\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorVaultSelectionRequired": {
+    "message": "Which Vault this belongs to is not known, so it was held instead of saved.",
+    "description": "Message for the error code \"vault_selection_required\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorRecordingNotStarted": {
+    "message": "Recording has not been started in this Chrome profile. You can start it in the Privacy settings.",
+    "description": "Message for the error code \"recording_not_started\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorRecordingStateInvalid": {
+    "message": "The recording start of this Chrome profile is damaged, so recording is stopped.",
+    "description": "Message for the error code \"recording_state_invalid\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorRecordingStateUnavailable": {
+    "message": "The recording start of this Chrome profile cannot be read, so recording is stopped.",
+    "description": "Message for the error code \"recording_state_unavailable\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorMcpTargetPending": {
+    "message": "Manage the MCP instance target and publication approval in Memocampus Tray under “MCP server settings…”.",
+    "description": "Message for the error code \"mcp_target_pending\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "errorHeldFull": {
+    "message": "The held events have reached their limit, so delivery is stopped.",
+    "description": "Message for the error code \"held_full\" (from the Native Host or the extension). Shown in the side panel, notifications and the toolbar tooltip."
+  },
+  "queueHeld": {
+    "message": "Events held because their Vault cannot be determined: $count$",
+    "description": "Side panel queue status line (Issue #105).",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "recordHeldCount": {
+    "message": "Held, Vault cannot be determined: $count$",
+    "description": "Line of the \"record all tabs\" result (Issue #105).",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "badgeEventsHeld": {
+    "message": "$count$ events held (their Vault cannot be determined)",
+    "description": "Toolbar tooltip part (Issue #105).",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "optionsProfileStartHeading": {
+    "message": "This Chrome profile is not recording yet",
+    "description": "Options page: heading of the section shown when the policy is in use but this Chrome profile has not started recording (Issue #105)."
+  },
+  "optionsProfileStartText": {
+    "message": "The Privacy settings are shared by every Chrome profile of this Windows user. Starting to record, and the Vault, are per Chrome profile. Prepare a Vault for this profile, then press “Start remembering in this profile” to start recording.",
+    "description": "Options page: explanation of the profile start section (Issue #105). Quotes optionsProfileStartRecording."
+  },
+  "optionsProfileStartRecording": {
+    "message": "Start remembering in this profile",
+    "description": "Options page: button that starts recording in this Chrome profile (Issue #105)."
+  },
+  "optionsProfileStarted": {
+    "message": "Recording has started in this profile.",
+    "description": "Options page: result of starting recording in this profile (Issue #105)."
+  },
+  "optionsProfileStartFailed": {
+    "message": "Recording could not be started in this profile: $reason$",
+    "description": "Options page: failure of starting recording in this profile (Issue #105).",
+    "placeholders": {
+      "reason": {
+        "content": "$1"
+      }
+    }
   }
 }

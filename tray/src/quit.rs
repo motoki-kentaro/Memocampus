@@ -14,7 +14,10 @@
 //! Its report says what happened to each side; only "both finished normally" is a clean quit. A panic
 //! of either side, a lost thread and a timeout are reported as what they are, never as done.
 
-use crate::controller::{Controller, ControllerState};
+use crate::admin::{AdminRequest, CancelToken};
+use crate::controller::{
+    Controller, ControllerState, DeleteRequest, OrphanRecoveryRequest, SaveRequest,
+};
 use crate::view::Action;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -24,16 +27,46 @@ use std::time::{Duration, Instant};
 /// operations are a registry value and a small file. Passing it is reported as not clean.
 pub const CONTROLLER_WAIT: Duration = Duration::from_secs(30);
 
-/// An operation for the operations thread: a click, or the UI's own request to read the file again.
+/// An operation for the operations thread: a click on one of the tray's own items, or a save asked
+/// for by the settings dialog (Issue #105, Slice 2C-4). A save is an operation like the others: it
+/// is done to its end before the next one, and the quit waits for it.
+///
+/// Slice 2C-5: an MCP administration request (`Admin`) is one too, with one difference at the
+/// quit: the quit's `CancelToken` (set before the queue is closed) keeps a queued request from
+/// starting the host at all, and ends one that runs (its result is then not known, and said so).
+/// So the quit waits for it a moment at most, never for its whole `ADMIN_TIMEOUT`.
 pub enum Op {
     Act(Action),
-    Resync,
+    Save(SaveRequest),
+    Admin(AdminRequest, u64),
+    Delete(DeleteRequest),
+    RecoverOrphan(OrphanRecoveryRequest),
+    ReadToken(
+        AdminRequest,
+        u64,
+        crate::manager::DeletionGate,
+        Sender<crate::connect::TokenOutcome>,
+    ),
+    Regenerate(
+        crate::connect::RegenerationRequest,
+        Sender<crate::connect::RegenerationCompletion>,
+    ),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControllerExit {
     Completed,
     Panicked,
+}
+
+/// The quit's closing of the operations queue (Slice 2C-5): the administration `cancel` first, so a
+/// request still queued never starts the Native Host and one that runs is ended at once, then the
+/// queue itself (what is in it is still performed, nothing new can be put in). In this order, and
+/// only together: the quit then waits for the queue a moment at most, never for an administration
+/// request's whole `ADMIN_TIMEOUT`.
+pub fn close_operations(cancel: &CancelToken, ops: &mut Option<Sender<Op>>) {
+    cancel.cancel();
+    *ops = None;
 }
 
 /// The operations thread. Everything queued before the sender is dropped is performed, in order,
@@ -54,7 +87,16 @@ pub fn serve(
         for op in ops {
             match op {
                 Op::Act(action) => controller.perform(action),
-                Op::Resync => controller.resync(),
+                Op::Save(request) => controller.save(request),
+                Op::Admin(request, revision) => controller.admin_checked(request, revision),
+                Op::Delete(request) => controller.delete_instance(request),
+                Op::RecoverOrphan(request) => controller.recover_orphan(request),
+                Op::ReadToken(request, revision, gate, reply) => {
+                    let _ = reply.send(controller.read_token(&request, revision, &gate));
+                }
+                Op::Regenerate(request, reply) => {
+                    let _ = reply.send(controller.regenerate_token(request));
+                }
             }
             publish(controller.state());
         }
@@ -105,16 +147,64 @@ impl QuitReport {
     }
 }
 
-/// Stops the supervisor and waits (at most `wait`, counted from the start) for the operations
-/// thread to report. The two proceed independently: the supervisor's stop never waits for the
-/// controller and the controller never waits for the supervisor, so they cannot deadlock.
+/// Whether the UI has taken the quit's report (review round 2, R2-F2). The quit thread wakes the UI
+/// until then, a bounded number of times; if the report is still not taken it ends the process as
+/// an incomplete quit (`unless_taken`). Taking the report and that decision share one lock, so
+/// they never both happen: either the UI took it (and finishes the quit itself; the quit thread
+/// does nothing more), or the process ends before the UI could start finishing.
+#[derive(Debug, Default)]
+pub struct ReportReceipt(std::sync::Mutex<bool>);
+
+impl ReportReceipt {
+    fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The UI took the report.
+    pub fn take(&self) {
+        *self.lock() = true;
+    }
+
+    pub fn taken(&self) -> bool {
+        *self.lock()
+    }
+
+    /// Runs `abandon` (which ends the process) unless the report was taken, under the lock, so the
+    /// UI cannot take it meanwhile. Whether `abandon` ran (a test's `abandon` returns).
+    pub fn unless_taken(&self, abandon: impl FnOnce()) -> bool {
+        let taken = self.lock();
+        if *taken {
+            return false;
+        }
+        abandon();
+        true
+    }
+}
+
+/// How the operations thread ended, once the UI has taken it from `done` before the quit (it ended
+/// early, and the settings dialog waited for it): handed to `await_quit` as a receiver again, so the
+/// quit reports exactly what it would have read itself. `Err`: it ended without saying how (`Lost`).
+pub fn ended_receiver(ended: Result<ControllerExit, ()>) -> Receiver<ControllerExit> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Ok(exit) = ended {
+        let _ = tx.send(exit);
+    }
+    rx
+}
+
+/// Stops the supervisors (`stop_supervisors` says whether every one ended in time) and waits (at
+/// most `wait`, counted from the start) for the operations thread to report. The two proceed
+/// independently: the supervisors' stop never waits for the controller and the controller never
+/// waits for the supervisors, so they cannot deadlock.
 pub fn await_quit(
-    stop_supervisor: impl FnOnce(),
+    stop_supervisors: impl FnOnce() -> bool,
     done: &Receiver<ControllerExit>,
     wait: Duration,
 ) -> QuitReport {
     let deadline = Instant::now() + wait;
-    let supervisor_stopped = catch_unwind(AssertUnwindSafe(stop_supervisor)).is_ok();
+    let supervisor_stopped = catch_unwind(AssertUnwindSafe(stop_supervisors)).unwrap_or(false);
     let left = deadline.saturating_duration_since(Instant::now());
     let controller = match done.recv_timeout(left) {
         Ok(ControllerExit::Completed) => ControllerEnd::Completed,
@@ -132,13 +222,27 @@ pub fn await_quit(
 mod tests {
     use super::*;
     use crate::autostart::RunRegistry;
-    use crate::controller::{OpError, Opener, SharedApplied};
+    use crate::controller::{OpError, Opener};
     use crate::settings::{self, Settings};
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::sync::{Arc, Condvar, Mutex};
+
+    #[test]
+    fn closing_the_operations_cancels_administration_before_the_queue_closes() {
+        let cancel = CancelToken::default();
+        let (tx, rx) = mpsc::channel::<Op>();
+        let mut ops = Some(tx);
+        close_operations(&cancel, &mut ops);
+        assert!(cancel.is_cancelled());
+        assert!(ops.is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
 
     /// A latch a registry call can wait on until the test opens it.
     #[derive(Clone, Default)]
@@ -251,13 +355,11 @@ mod tests {
             },
         )
         .unwrap();
-        let applied: SharedApplied = Arc::default();
         let controller = Controller::new(
             dir.clone(),
             exe(),
             Box::new(registry.clone()),
             Box::new(NoOpen),
-            applied,
         );
         (Dir(dir), controller)
     }
@@ -302,7 +404,7 @@ mod tests {
     /// Runs `await_quit` the way the quit thread does and gives back a handle for the result.
     fn quit_in_background(
         done: Receiver<ControllerExit>,
-        stop: impl FnOnce() + Send + 'static,
+        stop: impl FnOnce() -> bool + Send + 'static,
         wait: Duration,
     ) -> std::thread::JoinHandle<QuitReport> {
         std::thread::spawn(move || await_quit(stop, &done, wait))
@@ -335,7 +437,7 @@ mod tests {
         );
         // Quit: the queue is closed, no new operation can be sent.
         drop(run.tx.take());
-        let quit = quit_in_background(run.done, || {}, Duration::from_secs(20));
+        let quit = quit_in_background(run.done, || true, Duration::from_secs(20));
         assert!(
             pending(&quit, 300),
             "QuitDone must not happen while the change is half done"
@@ -370,7 +472,7 @@ mod tests {
         registry.reached.wait();
         fs::write(settings::path(&dir.0), "{\"version\":2}").unwrap();
         drop(run.tx.take());
-        let quit = quit_in_background(run.done, || {}, Duration::from_secs(20));
+        let quit = quit_in_background(run.done, || true, Duration::from_secs(20));
         assert!(
             pending(&quit, 300),
             "not done while the rollback is pending"
@@ -405,7 +507,7 @@ mod tests {
         registry.reached.wait();
         fs::write(settings::path(&dir.0), "{\"version\":2}").unwrap();
         drop(run.tx.take());
-        let quit = quit_in_background(run.done, || {}, Duration::from_secs(20));
+        let quit = quit_in_background(run.done, || true, Duration::from_secs(20));
         latch.open();
         let report = quit.join().unwrap();
         assert!(report.is_clean(), "the thread ended normally: {report:?}");
@@ -425,19 +527,20 @@ mod tests {
         let (dir, controller) = rig("closed", &registry);
         let mut run = start(controller, None);
         let tx = run.tx.take().unwrap();
-        tx.send(Op::Act(Action::ToggleServerAutostart)).unwrap();
-        tx.send(Op::Act(Action::ToggleServerAutostart)).unwrap();
+        tx.send(Op::Act(Action::ToggleAutostart)).unwrap();
+        tx.send(Op::Act(Action::ToggleAutostart)).unwrap();
         drop(tx); // the quit began
-        let report = await_quit(|| {}, &run.done, Duration::from_secs(20));
+        let report = await_quit(|| true, &run.done, Duration::from_secs(20));
         assert!(report.is_clean());
         run.thread.join().unwrap();
         // Both toggles ran (back to where it started), in order, to their end.
-        assert!(settings::load(&dir.0).unwrap().server_autostart);
+        assert!(!settings::load(&dir.0).unwrap().autostart);
+        assert!(registry.value.lock().unwrap().is_none());
         assert!(run.published.lock().unwrap().len() >= 3);
         // A sender that outlived the quit finds nobody listening: nothing new is accepted.
         let (late, gone) = mpsc::channel::<Op>();
         drop(gone);
-        assert!(late.send(Op::Resync).is_err());
+        assert!(late.send(Op::Act(Action::Reload)).is_err());
     }
 
     #[test]
@@ -446,7 +549,7 @@ mod tests {
         let (_dir, controller) = rig("panic", &registry);
         let mut run = start(controller, Some(1)); // the first publish panics
         drop(run.tx.take());
-        let report = await_quit(|| {}, &run.done, Duration::from_secs(20));
+        let report = await_quit(|| true, &run.done, Duration::from_secs(20));
         assert_eq!(report.controller, ControllerEnd::Panicked);
         assert!(!report.is_clean());
         assert!(report.describe().contains("controller=panicked"));
@@ -467,7 +570,7 @@ mod tests {
             .unwrap();
         registry.reached.wait();
         drop(run.tx.take());
-        let report = await_quit(|| {}, &run.done, Duration::from_millis(100));
+        let report = await_quit(|| true, &run.done, Duration::from_millis(100));
         assert_eq!(report.controller, ControllerEnd::TimedOut);
         assert!(!report.is_clean());
         latch.open(); // let the thread end
@@ -475,10 +578,61 @@ mod tests {
     }
 
     #[test]
+    fn an_end_taken_before_the_quit_is_reported_by_the_quit_exactly_as_it_was() {
+        // What the operations thread said (or did not say), read by the UI before the quit and
+        // handed on: the quit reports the same as if it had read it itself, and does not wait.
+        for (ended, expected) in [
+            (Ok(ControllerExit::Completed), ControllerEnd::Completed),
+            (Ok(ControllerExit::Panicked), ControllerEnd::Panicked),
+            (Err(()), ControllerEnd::Lost),
+        ] {
+            let started = Instant::now();
+            let report = await_quit(|| true, &ended_receiver(ended), Duration::from_secs(20));
+            assert_eq!(report.controller, expected, "{ended:?}");
+            assert_eq!(
+                report.is_clean(),
+                expected == ControllerEnd::Completed,
+                "{ended:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(5), "never waits");
+        }
+    }
+
+    #[test]
+    fn a_report_taken_by_the_ui_is_never_abandoned_and_one_not_taken_is() {
+        let receipt = ReportReceipt::default();
+        assert!(!receipt.taken());
+        let mut ran = false;
+        assert!(receipt.unless_taken(|| ran = true));
+        assert!(ran, "not taken: the quit ends as incomplete");
+        let receipt = ReportReceipt::default();
+        receipt.take();
+        assert!(receipt.taken());
+        assert!(!receipt.unless_taken(|| panic!("taken: never abandoned")));
+        // Racing: the UI takes the report while the deadline decides. Exactly one of them comes
+        // first; while the deadline decides, the UI's take waits (in the tray the process ends).
+        for _ in 0..200 {
+            let receipt = std::sync::Arc::new(ReportReceipt::default());
+            let ui = {
+                let receipt = std::sync::Arc::clone(&receipt);
+                std::thread::spawn(move || receipt.take())
+            };
+            let mut abandoned = false;
+            let decided = receipt.unless_taken(|| {
+                assert!(receipt.0.try_lock().is_err(), "decided under the lock");
+                abandoned = true;
+            });
+            ui.join().unwrap();
+            assert_eq!(decided, abandoned);
+            assert!(receipt.taken());
+        }
+    }
+
+    #[test]
     fn a_controller_thread_that_never_reported_is_lost_not_done() {
         let (done_tx, done) = mpsc::channel::<ControllerExit>();
         drop(done_tx);
-        let report = await_quit(|| {}, &done, Duration::from_secs(1));
+        let report = await_quit(|| true, &done, Duration::from_secs(1));
         assert_eq!(report.controller, ControllerEnd::Lost);
         assert!(!report.is_clean());
     }
@@ -489,6 +643,11 @@ mod tests {
         done_tx.send(ControllerExit::Completed).unwrap();
         let report = await_quit(|| panic!("supervisor"), &done, Duration::from_secs(1));
         assert!(!report.supervisor_stopped);
+        // And one that ran out of time is not stopped either.
+        let (done_tx, done) = mpsc::channel();
+        done_tx.send(ControllerExit::Completed).unwrap();
+        let report = await_quit(|| false, &done, Duration::from_secs(1));
+        assert!(!report.supervisor_stopped && !report.is_clean());
         assert_eq!(report.controller, ControllerEnd::Completed);
         assert!(!report.is_clean());
     }
@@ -504,7 +663,10 @@ mod tests {
             });
             let started = Instant::now();
             let report = await_quit(
-                move || std::thread::sleep(Duration::from_millis(stop_ms)),
+                move || {
+                    std::thread::sleep(Duration::from_millis(stop_ms));
+                    true
+                },
                 &done,
                 Duration::from_secs(10),
             );

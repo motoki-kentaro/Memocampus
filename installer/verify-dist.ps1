@@ -19,9 +19,15 @@ $files = @(
   '.github/workflows/actions.lock',
   'installer/build.ps1',
   'installer/stage.ps1',
+  'installer/memocampus.iss',
   'installer/release-gate.json',
   'installer/ci-setup-inno.ps1',
   'extension/manifest.json',
+  'native-host/Cargo.toml',
+  'mcp-server/Cargo.toml',
+  'tray/Cargo.toml',
+  'tray/tests/exe_icon.rs',
+  'visible-store/Cargo.toml',
   'scripts/package-extension.mjs',
   'native-host/.cargo/config.toml',
   'mcp-server/.cargo/config.toml',
@@ -42,10 +48,16 @@ function Invoke-DistChecks([string]$root, [bool]$quiet) {
   $lock = Get-Text $root '.github/workflows/actions.lock'
   $build = Get-Text $root 'installer/build.ps1'
   $stage = Get-Text $root 'installer/stage.ps1'
+  $iss = Get-Text $root 'installer/memocampus.iss'
+  $trayIconTest = Get-Text $root 'tray/tests/exe_icon.rs'
   $gateText = Get-Text $root 'installer/release-gate.json'
   $inno = Get-Text $root 'installer/ci-setup-inno.ps1'
   $manifestText = Get-Text $root 'extension/manifest.json'
   $pkg = Get-Text $root 'scripts/package-extension.mjs'
+  $nativeToml = Get-Text $root 'native-host/Cargo.toml'
+  $mcpToml = Get-Text $root 'mcp-server/Cargo.toml'
+  $trayToml = Get-Text $root 'tray/Cargo.toml'
+  $visibleToml = Get-Text $root 'visible-store/Cargo.toml'
   $wfCode = ($wf -split "`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
 
   # --- Workflow: permissions, triggers, secrets ----------------------------------------------------------
@@ -81,16 +93,19 @@ function Invoke-DistChecks([string]$root, [bool]$quiet) {
   Check 'the build job needs the checks job and runs only on a manual dispatch' (($wfCode -match '(?s)\n  build:\n(?:(?!\n  \w).)*if: github\.event_name == ''workflow_dispatch''') -and ($wfCode -match '(?s)\n  build:\n(?:(?!\n  \w).)*needs: checks'))
   Check 'the executables are built in the job: fmt, test, clippy and release for native-host, mcp-server and tray' ((@([regex]::Matches($wfCode, 'cargo build --release --locked')).Count -eq 3) -and (@([regex]::Matches($wfCode, 'cargo test --locked')).Count -eq 3) -and (@([regex]::Matches($wfCode, 'cargo clippy --locked --all-targets -- -D warnings')).Count -eq 3) -and (@([regex]::Matches($wfCode, 'cargo fmt --all -- --check')).Count -eq 3))
   Check 'tray tests run with no-desktop, so window tests are ignored, not passed' ($wfCode -match 'cargo test --locked --features no-desktop')
-  Check 'staging happens after the builds, with the shared target dir and a not-older-than time' ((($wfCode.IndexOf('stage.ps1')) -gt ($wfCode.LastIndexOf('cargo build --release --locked'))) -and ($wfCode -match 'stage\.ps1 -BuildDir \$env:CARGO_TARGET_DIR -NotOlderThan'))
-  Check 'the compile follows staging and does not pass an extension id of its own' ((($wfCode.IndexOf('build.ps1')) -gt ($wfCode.IndexOf('stage.ps1'))) -and ($wfCode -notmatch '(?i)ExtensionId\s*=|-ExtensionId'))
+  Check 'staging happens after the builds in one explicit shared StageDir with a not-older-than time' ((($wfCode.IndexOf('stage.ps1')) -gt ($wfCode.LastIndexOf('cargo build --release --locked'))) -and ($wfCode -match '(?m)\$stageDir = Join-Path \$env:GITHUB_WORKSPACE ''target-dist\\stage''') -and ($wfCode -match 'stage\.ps1 -BuildDir \$env:CARGO_TARGET_DIR -StageDir \$stageDir -NotOlderThan'))
+  Check 'the compile follows staging, passes that same StageDir and does not pass an extension id of its own' ((($wfCode.IndexOf('build.ps1')) -gt ($wfCode.IndexOf('stage.ps1'))) -and ($wfCode -match 'StageDir = \$stageDir') -and ($wfCode -notmatch '(?i)ExtensionId\s*=|-ExtensionId'))
   Check 'the setup program is built from the dispatch inputs through env (version, channel, tag)' (($wfCode -match 'APP_VERSION: \$\{\{ inputs\.version \}\}') -and ($wfCode -match 'CHANNEL: \$\{\{ inputs\.channel \}\}') -and ($wfCode -match 'Version = \$env:APP_VERSION; Channel = \$env:CHANNEL'))
+  $manifestVersion = (ConvertFrom-Json $manifestText).version
+  $cargoVersions = @($nativeToml, $mcpToml, $trayToml, $visibleToml | ForEach-Object { [regex]::Match($_, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value })
+  Check 'the v0.2.0 product sources share one version and the installer validates it' (($manifestVersion -ceq '0.2.0') -and ($cargoVersions.Count -eq 4) -and (@($cargoVersions | Where-Object { $_ -cne '0.2.0' }).Count -eq 0) -and ($build -match "if \(\`$Channel -eq 'product'\)") -and ($build -match 'Cargo\.toml version does not match product version') -and ($build -match 'extension manifest version does not match product version'))
   $up = @([regex]::Matches($wfCode, '(?s)- name: (Upload[^\n]*)\n\s+if: \$\{\{ inputs\.channel == ''(\w+)'' \}\}\n\s+uses: actions/upload-artifact@[^\n]*\n\s+with:\n\s+name: ([^\n]+)\n\s+path: ([^\n]+)'))
   $testUp = @($up | Where-Object { $_.Groups[2].Value -eq 'test' })
   $prodUp = @($up | Where-Object { $_.Groups[2].Value -eq 'product' })
   Check 'the test build is uploaded only for the test channel, named INSTALLER-TEST-NOT-FOR-DISTRIBUTION, from dist/test/' (($testUp.Count -eq 1) -and ($testUp[0].Groups[3].Value -ceq 'INSTALLER-TEST-NOT-FOR-DISTRIBUTION') -and ($testUp[0].Groups[4].Value -ceq 'dist/test/'))
   Check 'the release candidate is uploaded only for the product channel, under another name, from dist/product/' (($prodUp.Count -eq 1) -and ($prodUp[0].Groups[3].Value -ceq 'memocampus-windows-release-candidate') -and ($prodUp[0].Groups[4].Value -ceq 'dist/product/'))
   Check 'the extension ZIP is its own artifact; the setup program is not in it' (($wfCode -match 'name: chrome-extension-store-package\n\s+path: dist/extension/') )
-  Check 'the extension package step uses the isolated-copy packager and only an optional exact version' (($wfCode -match 'scripts/package-extension\.mjs') -and ($wfCode -notmatch 'set-host-profile\.mjs product'))
+  Check 'product extension packaging requires the release version; an optional override must agree' (($wfCode -match "if \(\`$env:CHANNEL -eq 'product'\)") -and ($wfCode -match "--expect-version', \`$env:RELEASE_VERSION") -and ($wfCode -match 'EXTENSION_VERSION -and \$env:EXTENSION_VERSION -cne \$env:RELEASE_VERSION') -and ($wfCode -notmatch 'set-host-profile\.mjs product'))
   Check 'the summary states unsigned, tray window tests not run, real installer E2E not run' (($wfCode -match 'UNSIGNED') -and ($wfCode -match 'NOT_RUN here') -and ($wfCode -match 'install / update / uninstall: NOT_RUN'))
   Check 'the workflow runs the static, negative, compile, Native Messaging and lifecycle checks' (($wfCode -match 'verify-static\.ps1\n') -and ($wfCode -match 'verify-static\.ps1 -Negative') -and ($wfCode -match 'verify-static\.ps1 -Compile') -and ($wfCode -match 'run-selftest\.ps1') -and ($wfCode -match 'run-lifecycle-test\.ps1 .*-SkipTrays') -and ($wfCode -match 'verify-dist\.ps1 -Negative') -and ($wfCode -match 'npm test'))
 
@@ -100,11 +115,15 @@ function Invoke-DistChecks([string]$root, [bool]$quiet) {
   Check 'build.ps1: the product channel needs a real id from the release gate, never the synthetic one' (($build -match 'if \(-not \$ExtensionId\) \{ Fail ''the release gate is closed') -and ($build -match 'if \(\$ExtensionId -eq \$TestExtensionId\) \{ Fail ''that is the synthetic') -and ($build -match '-cnotmatch \$idPattern') -and ($build -match '#?\$TestExtensionId = ''abcdefghijklmnopabcdefghijklmnop'''))
   Check 'build.ps1: the test channel always uses the synthetic id' ($build -match "\`$ExtensionId = \`$TestExtensionId")
   Check 'build.ps1: the compiler must be exactly the required Inno Setup version, read from the compile output' (($build -match "RequiredInno = '7\.1\.1'") -and ($build -match 'Compiler engine version: Inno Setup') -and ($build -match '\$innoVersion -ne \$RequiredInno'))
-  Check 'build.ps1: the stage must hold exactly the three executables' ($build -match "memocampus-mcp\.exe', 'memocampus-native-host\.exe', 'memocampus-tray\.exe'")
+  Check 'build.ps1: StageDir is mandatory, absolute, explicit and contains exactly the three executables' (($build -match "memocampus-mcp\.exe', 'memocampus-native-host\.exe', 'memocampus-tray\.exe'") -and ($build -match '\[string\]\$StageDir') -and ($build -match 'StageDir is required') -and ($build -match 'GetFullPath\(\$StageDir\)') -and ($build -notmatch 'if \(-not \$StageDir\).*Join-Path \$here ''stage'''))
+  Check 'the checked StageDir is passed to ISCC and the same executable list is rehashed after compile' (($build -match '\$stageDefine = ''--define=StageDir='' \+ \$stage') -and ($build -match '\$stageDefine, "/O\$ch"') -and ($build -match 'stageExecutables = \$stageExecutables') -and ($build -match 'actualHash -cne \$expected\.sha256') -and ($build -match 'sizeBytes = \[long\]\$item\.Length') -and ($build -match 'sha256 = \(Get-FileHash -LiteralPath \$path -Algorithm SHA256\)'))
+  $issSources = @([regex]::Matches($iss, '(?m)^Source:\s*"\{#StageDir\}\\([^"\\]+\.exe)";\s*DestDir:\s*"\{app\}"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
+  Check 'all three installer EXEs use the explicitly defined StageDir with no legacy fixed-stage path' ((($issSources -join '|') -ceq 'memocampus-mcp.exe|memocampus-native-host.exe|memocampus-tray.exe') -and ($iss -match '#ifndef StageDir') -and ($iss -notmatch '(?m)^Source:\s*"stage\\'))
+  Check 'the staged Tray icon is checked by the existing release icon test' (($build -match '\$env:MEMOCAMPUS_ICON_EXE = Join-Path \$stage ''memocampus-tray\.exe''') -and ($build -match 'cargo\.Source test --release --locked --test exe_icon') -and ($trayIconTest -match 'MEMOCAMPUS_ICON_EXE') -and ($trayIconTest -match 'the_tray_executable_carries_the_memocampus_icon'))
   Check 'build.ps1: test = /DInstallerTestMode and no store link; product = /DStoreListing and no test mode' (($build -match "if \(\`$Channel -eq 'test'\) \{ \`$defs \+= '/DInstallerTestMode' \} else \{ \`$defs \+= '/DStoreListing' \}") -and (@([regex]::Matches($build, 'DInstallerTestMode')).Count -eq 1) -and (@([regex]::Matches($build, 'DStoreListing')).Count -eq 1))
   Check 'build.ps1: the two channels have different output folders and names' (($build -match "Join-Path \`$OutDir \`$Channel") -and ($build -match "'Memocampus-Setup-x64\.exe' \} else \{ 'Memocampus-Setup-x64-INSTALLER-TEST\.exe'") -and ($build -match 'NOT-FOR-DISTRIBUTION\.txt'))
   Check 'build.ps1: the program''s version resource is checked against the version' ($build -match 'FileVersion\.StartsWith\(\$Version\)')
-  Check 'build.ps1: SHA-256, commit and "signed": false are recorded' (($build -match 'Get-FileHash') -and ($build -match 'SHA256SUMS\.txt') -and ($build -match 'gitCommit') -and ($build -match 'signed\s+= \$false'))
+  Check 'build.ps1: installer and component file names, sizes and SHA-256 values are recorded' (($build -match 'Get-FileHash') -and ($build -match 'SHA256SUMS\.txt') -and ($build -match 'gitCommit') -and ($build -match 'signed\s+= \$false') -and ($build -match 'stageExecutables = \$stageExecutables') -and ($build -match 'fileName = \$name') -and ($build -match 'sizeBytes = \[long\]\$item\.Length') -and ($build -match 'sha256 = \(Get-FileHash'))
   Check 'build.ps1: a failure removes the output folder' ($build -match '(?s)catch \{.*?Remove-Item -LiteralPath \$ch -Recurse -Force.*?throw')
   Check 'build.ps1: no signing, no network, no upload, no publish' ($build -notmatch '(?i)signtool|SignTool|Invoke-WebRequest|Invoke-RestMethod|gh release|git push|git tag|Set-AuthenticodeSignature')
 
@@ -164,7 +183,7 @@ function Invoke-DistChecks([string]$root, [bool]$quiet) {
   Check 'the packager switches only its own copy to the product profile and verifies it' (($pkg -match 'withProfile\(config, "product"\)') -and ($pkg -match 'profileOf\(after\) !== "product"') -and ($pkg -match 'mkdtempSync') -and ($pkg -match 'rmSync\(work'))
 
   # --- No secrets or signing material in the pipeline sources ------------------------------------------------
-  $all = $wf + $build + $stage + $inno + $pkg + $gateText
+  $all = $wf + $build + $stage + $iss + $trayIconTest + $inno + $pkg + $gateText
   Check 'no private key, token or certificate material in the pipeline sources' ($all -notmatch '(?i)BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20}|github_pat_|\.pfx|\.p12|AKIA[0-9A-Z]{16}')
   return ,$failed
 }
@@ -189,6 +208,14 @@ if ($Negative) {
     @{ n = 'staging without the not-older-than guard'; f = '.github/workflows/windows-dist.yml'; a = ' -NotOlderThan ([datetime]::Parse($env:BUILD_START, [cultureinfo]::InvariantCulture, ''RoundtripKind''))'; b = '' },
     @{ n = 'tray tests run without the no-desktop switch'; f = '.github/workflows/windows-dist.yml'; a = 'cargo test --locked --features no-desktop'; b = 'cargo test --locked' },
     @{ n = 'a tray clippy step dropped'; f = '.github/workflows/windows-dist.yml'; a = "          cargo clippy --locked --all-targets -- -D warnings`n          cargo build --release --locked`n      - name: Stage"; b = "          cargo build --release --locked`n      - name: Stage" },
+    @{ n = 'workflow builds and packages from different StageDirs'; f = '.github/workflows/windows-dist.yml'; a = 'StageDir = $stageDir'; b = "StageDir = (Join-Path `$stageDir 'different')" },
+    @{ n = 'build.ps1 validates a StageDir but does not pass it to ISCC'; f = 'installer/build.ps1'; a = '"/DChromeExtensionId=$ExtensionId", $stageDefine, "/O$ch"'; b = '"/DChromeExtensionId=$ExtensionId", "/O$ch"' },
+    @{ n = 'StageDir missing is silently replaced with the legacy fixed folder'; f = 'installer/build.ps1'; a = "if ([string]::IsNullOrWhiteSpace(`$StageDir)) { Fail 'StageDir is required; there is no fallback to installer\stage' }"; b = "if ([string]::IsNullOrWhiteSpace(`$StageDir)) { `$StageDir = Join-Path `$here 'stage' }" },
+    @{ n = 'one Inno product EXE input falls back to the legacy fixed folder'; f = 'installer/memocampus.iss'; a = 'Source: "{#StageDir}\memocampus-tray.exe"; DestDir: "{app}"; Flags: ignoreversion'; b = 'Source: "stage\memocampus-tray.exe"; DestDir: "{app}"; Flags: ignoreversion' },
+    @{ n = 'build-info drops the component identity list'; f = 'installer/build.ps1'; a = '    stageExecutables = $stageExecutables'; b = '    components = @()' },
+    @{ n = 'build-info drops a component SHA-256'; f = 'installer/build.ps1'; a = '    sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()'; b = '    digest = ""' },
+    @{ n = 'a staged executable change during compile is not rejected'; f = 'installer/build.ps1'; a = 'if ($actualHash -cne $expected.sha256) { Fail "a staged executable changed while compiling: $($expected.fileName)" }'; b = 'if ($false) { Fail "a staged executable changed while compiling: $($expected.fileName)" }' },
+    @{ n = 'staged Tray icon verification points at another file'; f = 'installer/build.ps1'; a = '$env:MEMOCAMPUS_ICON_EXE = Join-Path $stage ''memocampus-tray.exe'''; b = '$env:MEMOCAMPUS_ICON_EXE = Join-Path $stage ''wrong.exe''' },
     @{ n = 'version check relaxed in build.ps1'; f = 'installer/build.ps1'; a = "'^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$'"; b = "'^[0-9.]+$'" },
     @{ n = 'tag check removed in build.ps1'; f = 'installer/build.ps1'; a = 'if ($Tag -and $Tag -ne "v$Version")'; b = 'if ($false)' },
     @{ n = 'release gate bypassed in build.ps1'; f = 'installer/build.ps1'; a = "if (-not `$ExtensionId) { Fail 'the release gate is closed"; b = "if (`$false) { Fail 'the release gate is closed" },

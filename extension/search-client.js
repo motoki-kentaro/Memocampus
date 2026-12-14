@@ -171,6 +171,21 @@ const ERROR_KEYS = {
   export_failed: "errorExportFailed",
   export_file_appeared: "errorExportFileAppeared",
   export_invalid_target: "errorExportInvalidTarget",
+  // Issue #105: one Chrome profile, its own Vault.
+  profile_scope_unavailable: "errorProfileScopeUnavailable",
+  profile_scope_invalid: "errorProfileScopeInvalid",
+  profile_scope_required: "errorProfileScopeRequired",
+  profile_scope_mismatch: "errorProfileScopeRequired",
+  host_update_required: "errorHostUpdateRequired",
+  vault_in_use_by_other_profile: "errorVaultInUseByOtherProfile",
+  vault_binding_unverifiable: "errorVaultBindingUnverifiable",
+  vault_selection_changed: "errorVaultSelectionChanged",
+  vault_selection_required: "errorVaultSelectionRequired",
+  recording_not_started: "errorRecordingNotStarted",
+  recording_state_invalid: "errorRecordingStateInvalid",
+  recording_state_unavailable: "errorRecordingStateUnavailable",
+  mcp_target_pending: "errorMcpTargetPending",
+  held_full: "errorHeldFull",
 };
 
 /** The message for a host or client error code, in the UI language; unknown codes get a generic one. */

@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { extensionDir, loadSidePanel, settle } from "./fake-dom.js";
 import { localDayBounds, localToday, monthBounds } from "../../extension/visit-calendar.js";
+import { scopedForHost, profileDir, startRecordingFor } from "./real-processes.js";
 
 const CALENDAR_HOST = ["navigation_v1", "visit_calendar_v1"];
 
@@ -526,12 +527,12 @@ test("end to end with the real host: counts per local day, a day's list AND a qu
         if (out.length < 4) return reject(new Error("no answer"));
         resolve(JSON.parse(out.subarray(4, 4 + out.readUInt32LE(0)).toString("utf8")));
       });
-      const body = Buffer.from(JSON.stringify(message), "utf8");
+      const body = Buffer.from(JSON.stringify(scopedForHost(message)), "utf8");
       const length = Buffer.alloc(4);
       length.writeUInt32LE(body.length);
       child.stdin.end(Buffer.concat([length, body]));
     });
-  const vault = path.join(appDir, "memocampus.sqlite3");
+  const vault = path.join(profileDir(appDir), "memocampus.sqlite3");
   try {
     assert.equal((await call({ type: "vault_create", requestId: "c", useDefault: true })).ok, true);
     const db = new DatabaseSync(vault);

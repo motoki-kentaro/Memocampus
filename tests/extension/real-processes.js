@@ -10,11 +10,13 @@
 // Only test code imports this file; it is not a test itself.
 
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import defaults from "../../extension/policy-defaults.json" with { type: "json" };
+import { TEST_SCOPE } from "./profile-fixtures.js";
 
 /** Existing-user regression fixture, deliberately using the pre-onboarding marker and dates.
  * Only isolated temp app directories; fresh onboarding tests use the real policy_start instead. */
@@ -25,6 +27,33 @@ export function seedLegacyPolicy(appDir) {
   for (const [name, value] of [["policy.json", JSON.stringify(defaults)], ["policy.initialized", "Memocampus policy initialization v1\n"], ["policy.lock", ""]]) {
     writeFileSync(path.join(appDir, name), value, { flag: "wx" });
   }
+}
+
+// Issue #105: the host serves one Chrome profile per process. The opt-in tests talk to it as the
+// extension of one profile does (`REAL_SCOPE`), whose own files are in `profileDir(appDir)`.
+// The same scope the fake service worker gives the pages (`profile-fixtures.js`), so a page's own
+// wrapped requests and the test's reach the same profile.
+export const REAL_SCOPE = TEST_SCOPE;
+export const TEST_MCP_INSTANCE = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+/** `message` as the extension sends it: wrapped with the profile (but the capability question, or one wrapped already). */
+export function scopedForHost(message) {
+  if (message?.type === "host_capabilities" || message?.type === "scoped_request") return message;
+  return { type: "scoped_request", profileScope: REAL_SCOPE, request: message };
+}
+
+/** Where the host keeps the test profile's config, work files and default vault. */
+export const profileDir = (appDir) => path.join(appDir, "profiles", REAL_SCOPE);
+
+/**
+ * Records that recording was started in the test profile (as its first-run step does), at 1970 +
+ * 1 ms, before every test timestamp. Only isolated temp app directories.
+ */
+export function startRecordingFor(appDir) {
+  const relative = path.relative(os.tmpdir(), appDir);
+  assert.ok(relative && !relative.startsWith("..") && !path.isAbsolute(relative));
+  mkdirSync(profileDir(appDir), { recursive: true });
+  writeFileSync(path.join(profileDir(appDir), "recording.json"), JSON.stringify({ version: 1, startedAt: 1 }));
 }
 
 export class ProcessFailure extends Error {
@@ -145,13 +174,74 @@ export function startMcp(bin, args, { env, timeoutMs = 15_000 } = {}) {
  * Confirms MCP publication of the active vault through the real host, as the side panel does:
  * the token is the one `vault_status` shows. `call` sends one Native Messaging message.
  */
-export async function confirmPublication(call) {
-  const shown = await call({ type: "vault_status", requestId: "s" });
-  const token = shown.status?.vaultToken;
-  assert.equal(typeof token, "string", JSON.stringify(shown));
-  assert.equal(shown.status.publication, "pending", "a vault is published only by an explicit confirmation");
-  const confirmed = await call({ type: "vault_publication_confirm", requestId: "c", expectedVaultToken: token });
-  assert.equal(confirmed.ok, true, JSON.stringify(confirmed));
-  assert.equal(confirmed.status.publication, "confirmed");
-  return token;
+export async function activeMcpArgs(call, instanceId = TEST_MCP_INSTANCE) {
+  const shown = await call({ type: "vault_status", requestId: "mcp-target" });
+  assert.equal(shown.ok, true, JSON.stringify(shown));
+  assert.equal(shown.status?.state, "ready", JSON.stringify(shown));
+  assert.equal(typeof shown.status?.vaultPath, "string", JSON.stringify(shown));
+  return ["--instance", instanceId, "--vault", shown.status.vaultPath];
+}
+
+export async function activeSelectionGeneration(call) {
+  const answer = await call({
+    type: "policy_evaluate_batch",
+    requestId: "selection-probe",
+    purpose: "record",
+    items: [{ id: "selection-probe", url: "https://synthetic.test/" }],
+  });
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(typeof answer.selectionGeneration, "string", JSON.stringify(answer));
+  return answer.selectionGeneration;
+}
+
+/** The current publication boundary is Instance-scoped Native Host administration. */
+export async function runMcpAdmin(hostBin, env, request) {
+  const child = spawn(hostBin, ["--mcp-admin"], {
+    env,
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  const chunks = [];
+  const errors = [];
+  child.stdout.on("data", (chunk) => chunks.push(chunk));
+  child.stderr.on("data", (chunk) => errors.push(chunk));
+  child.stdin.end(JSON.stringify(request));
+  const [code] = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (status, signal) => resolve([status, signal]));
+  });
+  const stderr = Buffer.concat(errors).toString("utf8");
+  assert.equal(stderr, "", "management IPC does not write diagnostics to stderr");
+  const response = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  assert.equal(code, 0, JSON.stringify(response));
+  return response;
+}
+
+export async function grantActiveMcpInstance(hostBin, env, call, instanceId = TEST_MCP_INSTANCE) {
+  const args = await activeMcpArgs(call, instanceId);
+  const response = await runMcpAdmin(hostBin, env, {
+    version: 1,
+    requestId: randomUUID(),
+    op: "grant",
+    instanceId,
+    vaultPath: args[3],
+  });
+  assert.equal(response.outcome, "ok", JSON.stringify(response));
+  return args;
+}
+
+export async function revokeMcpInstance(hostBin, env, instanceId = TEST_MCP_INSTANCE) {
+  const response = await runMcpAdmin(hostBin, env, {
+    version: 1,
+    requestId: randomUUID(),
+    op: "revoke",
+    instanceId,
+  });
+  assert.equal(response.outcome, "ok", JSON.stringify(response));
+  return response;
+}
+
+/** Kept as a test helper name: this now explicitly approves one synthetic MCP Instance. */
+export async function confirmPublication(call, hostBin, env, instanceId = TEST_MCP_INSTANCE) {
+  return grantActiveMcpInstance(hostBin, env, call, instanceId);
 }

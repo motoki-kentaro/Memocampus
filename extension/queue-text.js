@@ -11,6 +11,7 @@ export function describeRecordResult(result) {
     if (result.reason) lines.push(t("recordPendingReason", result.reason));
   }
   if (result.deadLettered > 0) lines.push(t("recordDeadLetteredCount", result.deadLettered));
+  if (result.held > 0) lines.push(t("recordHeldCount", result.held));
   return lines.join("\n");
 }
 
@@ -26,6 +27,7 @@ export function describeQueueStatus(status) {
   const parts = [];
   if (status.pending > 0) parts.push(status.blockedReason ? t("queuePendingReason", status.pending, status.blockedReason) : t("queuePending", status.pending));
   if (status.deadLetters > 0) parts.push(t("queueDeadLetters", status.deadLetters));
+  if (status.held > 0) parts.push(t("queueHeld", status.held));
   if (status.dropped > 0) parts.push(t("queueDropped", status.dropped));
   if (status.navigationInvalid > 0) parts.push(t("queueNavigationInvalid", status.navigationInvalid));
   if (status.navigationNotStored > 0) parts.push(t("queueNavigationNotStored", status.navigationNotStored));

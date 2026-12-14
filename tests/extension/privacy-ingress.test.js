@@ -12,6 +12,7 @@ import defaults from "../../extension/policy-defaults.json" with { type: "json" 
 import { readFileSync, readdirSync } from "node:fs";
 import { extensionDir, loadSidePanel, settle } from "./fake-dom.js";
 import { chromeI18n } from "./i18n-mock.js";
+import { TEST_SCOPE, TEST_SELECTION, asScopedHost } from "./profile-fixtures.js";
 
 const AUTH_URL = "https://accounts.google.com/signin/secret-path";
 const TOKEN_URL = "https://a.test/page?access_token=SECRET-VALUE";
@@ -93,9 +94,11 @@ function startWorker({ host = fakeHost(), tabs = {}, query = [], data = new Map(
         runtime.lastError = undefined;
         return;
       }
-      reply(clone(host.respond(clone(message))));
+      // Issue #105: as a host that keeps profiles apart (the request out of its wrapper).
+      reply(clone(scopedHost(clone(message))));
     },
   };
+  const scopedHost = asScopedHost((request) => host.respond(request));
   globalThis.chrome = {
     i18n: chromeI18n,
     runtime,
@@ -142,8 +145,9 @@ function startWorker({ host = fakeHost(), tabs = {}, query = [], data = new Map(
   }));
 }
 
-const visit = (id, url, title = SECRET_TITLE) => ({ type: "visit", id, url, title, incognito: false, visitedAt: "2026-10-30T00:00:00.000Z" });
-const snapshot = (id, url) => ({ type: "tab_snapshot", id, windowId: 1, tabIndex: 0, url, title: SECRET_TITLE, pinned: false, incognito: false, recordedAt: "2026-10-30T00:00:00.000Z" });
+// Issue #105: queued as the worker queues them, naming the selection they were accepted for.
+const visit = (id, url, title = SECRET_TITLE) => ({ type: "visit", id, url, title, incognito: false, visitedAt: "2026-10-30T00:00:00.000Z", selectionGeneration: TEST_SELECTION });
+const snapshot = (id, url) => ({ type: "tab_snapshot", id, windowId: 1, tabIndex: 0, url, title: SECRET_TITLE, pinned: false, incognito: false, recordedAt: "2026-10-30T00:00:00.000Z", selectionGeneration: TEST_SELECTION });
 const seeded = (queue = [], dead = []) => new Map([[QUEUE_KEY, queue], [DEAD_LETTER_KEY, dead]]);
 
 function assertNoTrace(worker, ...secrets) {
@@ -540,7 +544,9 @@ test("an unprovable Chrome occurrence time is refused for a new start", async ()
 });
 
 function gateWith(host, clock) {
-  const send = async (message) => clone(host.respond(message));
+  // Issue #105: answered as a host that keeps profiles apart (the transport wraps; the gate does not).
+  const scopedHost = asScopedHost((request) => host.respond(request));
+  const send = async (message) => clone(scopedHost({ type: "scoped_request", profileScope: TEST_SCOPE, request: message }));
   return createPolicyGate({ send, now: () => clock.now, ttlMs: 1000 });
 }
 

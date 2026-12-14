@@ -47,7 +47,6 @@ const NOTE_KEYS = Object.freeze({
   restore: "vaultRestoreNote",
   convertSpell: "vaultConvertSpellNote",
   reissueSpell: "vaultReissueSpellNote",
-  publicationReview: "vaultPublicationReview",
   location: "vaultLocationNote",
 });
 const NOTE = messageTable(NOTE_KEYS);
@@ -72,7 +71,6 @@ export const texts = Object.freeze({
   get RESTORE_NOTE() { return NOTE.restore; },
   get CONVERT_SPELL_NOTE() { return NOTE.convertSpell; },
   get REISSUE_SPELL_NOTE() { return NOTE.reissueSpell; },
-  get PUBLICATION_REVIEW() { return NOTE.publicationReview; },
   get LOCATION_NOTE() { return NOTE.location; },
 });
 
@@ -232,24 +230,6 @@ export function describeConversionPending(pending) {
   if (pending?.phase === "verified" && convertMakesSpell(pending.direction)) return t("vaultConversionPendingSpell", String(pending.path));
   if (pending?.phase === "verified") return t(ready, String(pending.path));
   return pending?.path ? t("vaultConversionInterruptedPath", String(pending.path)) : t("vaultConversionInterrupted");
-}
-
-/** MCP access to the vault shown (Issue #51): `status.publication` from a host that knows it. */
-const PUBLICATION_TEXT_KEYS = Object.freeze({ confirmed: "vaultPublicationConfirmed", pending: "vaultPublicationPending" });
-export const PUBLICATION_TEXT = messageTable(PUBLICATION_TEXT_KEYS);
-
-const PUBLICATION_NOTE_KEYS = Object.freeze({
-  confirmed: "vaultPublicationNoteConfirmed",
-  pending: "vaultPublicationNotePending",
-  unusable: "vaultPublicationNoteUnusable",
-});
-export const PUBLICATION_NOTE = messageTable(PUBLICATION_NOTE_KEYS);
-
-export function describePublication(status) {
-  const text = lookup(PUBLICATION_TEXT, status?.publication);
-  if (!text) return "";
-  const revision = status.publicationPolicyRevision;
-  return status.publication === "confirmed" && Number.isSafeInteger(revision) ? t("vaultPublicationConfirmedRevision", formatNumber(revision, { useGrouping: false })) : text;
 }
 
 const REASON_TEXT_KEYS = Object.freeze({

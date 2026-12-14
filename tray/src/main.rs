@@ -1,7 +1,8 @@
 //! `memocampus-tray.exe`: the Windows tray application (Issue #67). A GUI-subsystem program: no
 //! console window, ever. It shows the tray icon and menu, starts the Streamable HTTP server of
-//! `memocampus-mcp.exe` (the one beside it) when `server_autostart` is on, and registers itself for
-//! logon through the per-user Run key when the user asks (or, once, on the very first normal start).
+//! `memocampus-mcp.exe` (the one beside it) for each instance of `tray-settings.json` whose
+//! `server_autostart` is on, and registers itself for logon through the per-user Run key when the user
+//! asks (or, once, on the very first normal start).
 //!
 //!   memocampus-tray.exe                      the tray (what the Run key starts)
 //!
@@ -12,6 +13,11 @@
 //!   --mcp-exe <path>     another server executable (a stand-in); --mcp-arg <arg> adds an argument
 //!   --registry-root <id> use a private copy of the Run key under HKCU\Software\MemocampusTrayTest
 //!   --selftest           run a scripted sequence through the same actions as the menu, then quit
+//!   --selftest-scenario <name>
+//!                        with --selftest only: which scripted sequence (standard, start,
+//!                        operations, menu, unresponsive, close-while-busy, session-end-while-busy,
+//!                        gui, controller-end, controller-panic, edit, edit-picker-quit,
+//!                        edit-picker-session-end, edit-picker-stuck, edit-save-panic)
 //!   --headless           Slice 1's host: no icon, no menu, no registration (`--no-autostart`
 //!                        does not start the server)
 //!
@@ -24,7 +30,9 @@
 //! `--registry-root`.
 //!
 //! Exit codes: 0 done, 2 bad command line, 3 another tray runs for this application directory,
-//! 4 no usable application directory, 5 no tray icon could be created, 6 a self-test step failed.
+//! 4 no usable application directory, 5 no tray icon could be created, 6 a self-test step failed,
+//! 7 the quit did not finish cleanly (a server's stop was not confirmed in time), in the tray and in
+//! the headless host alike.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(not(windows))]
@@ -41,18 +49,43 @@ fn main() {
 mod host {
     use memocampus_tray::autostart::WinRegistry;
     use memocampus_tray::instance::{self, InstanceError};
+    use memocampus_tray::manager::{finish_all, Incarnation, InstanceManager, Spawner};
     use memocampus_tray::mode::{self, Flags, RunMode};
     use memocampus_tray::settings;
     use memocampus_tray::state::{RestartPolicy, ServerState, Snapshot};
-    use memocampus_tray::supervisor::{Command, Supervisor, Timings};
-    use memocampus_tray::ui::{self, UiConfig};
+    use memocampus_tray::supervisor::{SpecSource, Supervisor, Timings};
+    use memocampus_tray::ui::{self, snapshot_line, Scenario, UiConfig, EXIT_QUIT_INCOMPLETE};
     use memocampus_tray::winproc::WinLauncher;
     use std::ffi::OsString;
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
+    use std::sync::mpsc::{self, Sender};
     use std::time::{Duration, Instant};
+
+    /// The headless host's supervisors: the real launcher, reports to the main loop.
+    struct HeadlessSpawner {
+        exe: PathBuf,
+        extra_args: Vec<OsString>,
+        reports: Sender<(String, Incarnation, Snapshot)>,
+    }
+
+    impl Spawner for HeadlessSpawner {
+        fn spawn(&mut self, id: &str, incarnation: Incarnation, source: SpecSource) -> Supervisor {
+            let mut launcher = WinLauncher::new(self.exe.clone());
+            launcher.extra_args = self.extra_args.clone();
+            let (reports, owner) = (self.reports.clone(), id.to_owned());
+            Supervisor::spawn(
+                Box::new(launcher),
+                source,
+                Timings::standard(),
+                RestartPolicy::standard(),
+                Box::new(move |snapshot| {
+                    let _ = reports.send((owner.clone(), incarnation, snapshot.clone()));
+                }),
+            )
+        }
+    }
 
     struct Args {
         run_seconds: Option<u64>,
@@ -63,6 +96,7 @@ mod host {
         headless: bool,
         registry_root: Option<String>,
         selftest: bool,
+        scenario: Option<Scenario>,
     }
 
     fn parse() -> Option<Args> {
@@ -75,6 +109,7 @@ mod host {
             headless: false,
             registry_root: None,
             selftest: false,
+            scenario: None,
         };
         let mut it = std::env::args_os().skip(1);
         while let Some(name) = it.next() {
@@ -87,8 +122,15 @@ mod host {
                 "--headless" => args.headless = true,
                 "--selftest" => args.selftest = true,
                 "--registry-root" => args.registry_root = Some(it.next()?.to_str()?.to_owned()),
+                "--selftest-scenario" => {
+                    args.scenario = Some(Scenario::parse(it.next()?.to_str()?)?)
+                }
                 _ => return None,
             }
+        }
+        // A scenario is a self-test's: on its own it is a bad command line.
+        if args.scenario.is_some() && !args.selftest {
+            return None;
         }
         Some(args)
     }
@@ -116,6 +158,7 @@ mod host {
             log: args.log.clone(),
             run_seconds: args.run_seconds,
             selftest: args.selftest,
+            scenario: args.scenario.unwrap_or(Scenario::Standard),
         })
     }
 
@@ -155,7 +198,7 @@ mod host {
         let write_line = move |text: String| {
             if let Some(path) = &log {
                 if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-                    let _ = writeln!(file, "{text}");
+                    let _ = file.write_all(format!("{text}\n").as_bytes());
                 }
             }
         };
@@ -181,56 +224,72 @@ mod host {
 
         // The server executable: beside this one, as installed, unless a test says otherwise.
         let exe = args.mcp_exe.clone().unwrap_or_else(default_mcp_exe);
-        let mut launcher = WinLauncher::new(exe);
-        launcher.extra_args = args.mcp_args.clone();
-
-        let settings_dir = app_dir.clone();
-        let current = Arc::new(Mutex::new(None::<Snapshot>));
-        let seen = Arc::clone(&current);
-        let log_lines = write_line.clone();
-        let supervisor = Supervisor::spawn(
-            Box::new(launcher),
-            Box::new(move || settings::load(&settings_dir)),
-            Timings::standard(),
-            RestartPolicy::standard(),
-            Box::new(move |snapshot| {
-                log_lines(format!(
-                    "state={:?} pid={:?} port={:?} vault={:?} restarts={} last_exit={:?}",
-                    snapshot.state,
-                    snapshot.pid,
-                    snapshot.port,
-                    snapshot.vault,
-                    snapshot.restarts,
-                    snapshot.last_exit
-                ));
-                *seen.lock().unwrap() = Some(snapshot.clone());
+        let (reports, received) = mpsc::channel();
+        let mut manager = InstanceManager::new(
+            Box::new(HeadlessSpawner {
+                exe,
+                extra_args: args.mcp_args.clone(),
+                reports,
             }),
+            &app_dir,
         );
-
-        let wanted = match settings::load(&app_dir) {
-            Ok(settings) => settings.server_autostart,
-            // The supervisor reports the same error as a state; nothing is started on a guess.
-            Err(_) => true,
-        };
-        if args.autostart && wanted {
-            supervisor.send(Command::Start);
+        if manager.deletions_unavailable() {
+            write_line("deletion_intents_unavailable".into());
+        }
+        match settings::load(&app_dir) {
+            Ok(settings) => {
+                for change in manager.apply(&settings) {
+                    write_line(format!("settings_change={change:?}"));
+                }
+                if args.autostart {
+                    let started = manager.autostart();
+                    write_line(format!("autostart instances={}", started.len()));
+                }
+            }
+            // Nothing is started on guessed values, and the file is left as it is.
+            Err(error) => {
+                manager.load_failed(&error.code());
+                write_line(format!("settings_error={}", error.code()));
+            }
         }
         let until = args
             .run_seconds
             .map(|seconds| Instant::now() + Duration::from_secs(seconds));
-        loop {
-            if until.is_some_and(|until| Instant::now() >= until) {
-                break;
+        let deliver = |manager: &mut InstanceManager, wait: Duration| {
+            if let Ok((id, incarnation, snapshot)) = received.recv_timeout(wait) {
+                write_line(snapshot_line(&id, &snapshot));
+                manager.on_snapshot(&id, incarnation, snapshot);
             }
-            std::thread::sleep(Duration::from_millis(100));
+        };
+        while until.is_none_or(|until| Instant::now() < until) {
+            deliver(&mut manager, Duration::from_millis(100));
         }
-        supervisor.shutdown();
-        let end = current.lock().unwrap().clone();
+        // Every supervisor stops its server at once; they are waited for together.
+        let supervisors = manager.begin_quit();
+        let all_ended = finish_all(supervisors, Instant::now() + Duration::from_secs(15));
+        while let Ok(()) = received.try_recv().map(|(id, incarnation, snapshot)| {
+            write_line(snapshot_line(&id, &snapshot));
+            manager.on_snapshot(&id, incarnation, snapshot);
+        }) {}
+        let states: Vec<ServerState> = manager
+            .statuses()
+            .into_iter()
+            .map(|status| status.snapshot.state)
+            .collect();
+        let last = states
+            .iter()
+            .find(|state| **state != ServerState::Stopped)
+            .cloned()
+            .unwrap_or(ServerState::Stopped);
         write_line(format!(
-            "exit=done final={:?}",
-            end.map(|snapshot| snapshot.state)
-                .unwrap_or(ServerState::Stopped)
+            "exit={} final={last:?}",
+            if all_ended { "done" } else { "incomplete" }
         ));
-        0
+        // The same code as the tray's for a quit that did not finish cleanly.
+        if all_ended {
+            0
+        } else {
+            EXIT_QUIT_INCOMPLETE
+        }
     }
 }

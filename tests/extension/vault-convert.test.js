@@ -102,9 +102,9 @@ test("D1: a plain vault is encrypted into a new vault; the new spell is shown on
   await settle(40);
   assert.deepEqual(sent(host, "vault_convert_activate").map(({ expectedVaultToken }) => expectedVaultToken), [tokenOf(TARGET)]);
   assert.equal(host.active, TARGET);
-  assert.match($("#vault-message").textContent, /変換したVaultを使い始めました[\s\S]*変換元のVaultは削除していません[\s\S]*未承認/);
+  assert.match($("#vault-message").textContent, /変換したVaultを使い始めました[\s\S]*変換元のVaultは削除していません/);
   assert.equal($("#vault-converted").hidden, true);
-  assert.equal($("#vault-publication-state").textContent, "MCPへの公開: 未承認");
+  assert.match($("#vault-mcp-approval-note").textContent, /MCPサーバー設定/);
   // The spell travelled only in the start answer and the one confirmation; never to the worker.
   const carriers = host.requests.filter((message) => JSON.stringify(message).includes(NEW_SPELL));
   assert.deepEqual(carriers.map(({ type }) => type), ["vault_convert_confirm"]);
@@ -265,7 +265,7 @@ test("re-issuing the spell: offered for an encrypted vault only, a new spell sho
   $("#vault-convert-activate").dispatch("click");
   await settle(40);
   assert.equal(host.active, TARGET);
-  assert.equal($("#vault-publication-state").textContent, "MCPへの公開: 未承認");
+  assert.match($("#vault-mcp-approval-note").textContent, /MCPサーバー設定/);
   assert.equal($("#vault-reissue").hidden, false, "the new vault is encrypted too");
 });
 

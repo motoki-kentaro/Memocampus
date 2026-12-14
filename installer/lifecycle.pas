@@ -61,7 +61,8 @@ type
     Closed: Integer;      // verified trays that ended within the wait
     TimedOut: Integer;    // verified trays still running when the wait ran out
     Unclosable: Integer;  // verified trays the close request could not be posted to
-    Incomplete: Integer;  // verified trays that ended with the "quit incomplete" exit code (7)
+    Incomplete: Integer;  // verified trays that ended with exit 7 or another non-zero exit code
+    Unknown: Integer;     // verified tray exited, but its exit code could not be confirmed
     Report: String;
   end;
 
@@ -71,6 +72,22 @@ var
   // Test hook, always 0 in the product (only lifecycle-selftest.iss sets it): 2 = deleting the Run value fails.
   // (The registration step's failure is injected with NmhFailAt = 5, see nmh.pas.)
   LcFailAt: Integer;
+
+procedure LcRecordExitCode(var R: TLcResult; Pid, Code: DWORD; QuerySucceeded: Boolean);
+begin
+  R.Closed := R.Closed + 1;
+  if not QuerySucceeded then begin
+    R.Unknown := R.Unknown + 1;
+    R.Report := R.Report + 'tray ' + IntToStr(Pid) + ': ended, but its exit code could not be confirmed'#13#10;
+  end else if Code <> 0 then begin
+    R.Incomplete := R.Incomplete + 1;
+    if Code = LcExitQuitIncomplete then
+      R.Report := R.Report + 'tray ' + IntToStr(Pid) + ': ended, but its quit was incomplete (exit 7)'#13#10
+    else
+      R.Report := R.Report + 'tray ' + IntToStr(Pid) + ': ended with an unexpected exit code (' + IntToStr(Code) + ')'#13#10;
+  end else
+    R.Report := R.Report + 'tray ' + IntToStr(Pid) + ': ended (exit 0)'#13#10;
+end;
 
 function LcEnumProc(hWnd: HWND; lParam: LPARAM): BOOL;
 var
@@ -174,7 +191,7 @@ var
   Why: String;
 begin
   Result.Found := 0; Result.Verified := 0; Result.LeftAlone := 0; Result.Closed := 0;
-  Result.TimedOut := 0; Result.Unclosable := 0; Result.Incomplete := 0; Result.Report := '';
+  Result.TimedOut := 0; Result.Unclosable := 0; Result.Incomplete := 0; Result.Unknown := 0; Result.Report := '';
   LcListTrayWindows;
   Result.Found := LcWindowCount;
   for I := 0 to LcWindowCount - 1 do
@@ -202,9 +219,10 @@ var
   Pid, Code: DWORD;
   Why: String;
   Alive: Boolean;
+  ExitCodeKnown: Boolean;
 begin
   Result.Found := 0; Result.Verified := 0; Result.LeftAlone := 0; Result.Closed := 0;
-  Result.TimedOut := 0; Result.Unclosable := 0; Result.Incomplete := 0; Result.Report := '';
+  Result.TimedOut := 0; Result.Unclosable := 0; Result.Incomplete := 0; Result.Unknown := 0; Result.Report := '';
   LcListTrayWindows;
   Result.Found := LcWindowCount;
   N := 0;
@@ -259,19 +277,41 @@ begin
     for I := 0 to N - 1 do
       if WaitForSingleObject(Procs[I], 0) = 0 then begin
         Code := 0;
-        GetExitCodeProcess(Procs[I], Code);
-        if Code = LcExitQuitIncomplete then begin
-          Result.Incomplete := Result.Incomplete + 1;
-          Result.Report := Result.Report + 'tray ' + IntToStr(Pids[I]) + ': ended, but its quit was incomplete (exit 7)'#13#10;
-        end else
-          Result.Report := Result.Report + 'tray ' + IntToStr(Pids[I]) + ': ended (exit ' + IntToStr(Code) + ')'#13#10;
-        Result.Closed := Result.Closed + 1;
+        ExitCodeKnown := GetExitCodeProcess(Procs[I], Code);
+        LcRecordExitCode(Result, Pids[I], Code, ExitCodeKnown);
       end else if Posted[I] then begin
         Result.TimedOut := Result.TimedOut + 1;
         Result.Report := Result.Report + 'tray ' + IntToStr(Pids[I]) + ': still running after ' + IntToStr(WaitMs) + ' ms'#13#10;
       end;
   finally
     for I := 0 to N - 1 do CloseHandle(Procs[I]);
+  end;
+end;
+
+// A file lock is not proof of a clean Tray quit. Continue only when every observed process
+// exit was confirmed and no quit request timed out or failed.
+function LcMayContinue(const R: TLcResult): Boolean;
+begin
+  Result := (R.TimedOut = 0) and (R.Unclosable = 0) and (R.Incomplete = 0) and (R.Unknown = 0);
+end;
+
+// Detect a previous/partial product install before Inno can replace its files. The supported
+// v0.2.0 path is a clean install after uninstall, not an in-place upgrade.
+function LcExistingInstallFiles(const AppDir: String): String;
+begin
+  Result := '';
+  if FileExists(AddBackslash(AppDir) + 'memocampus-native-host.exe') then Result := 'memocampus-native-host.exe';
+  if FileExists(AddBackslash(AppDir) + 'memocampus-mcp.exe') then begin
+    if Result <> '' then Result := Result + ', ';
+    Result := Result + 'memocampus-mcp.exe';
+  end;
+  if FileExists(AddBackslash(AppDir) + 'memocampus-tray.exe') then begin
+    if Result <> '' then Result := Result + ', ';
+    Result := Result + 'memocampus-tray.exe';
+  end;
+  if FileExists(AddBackslash(AppDir) + 'unins000.exe') then begin
+    if Result <> '' then Result := Result + ', ';
+    Result := Result + 'unins000.exe';
   end;
 end;
 

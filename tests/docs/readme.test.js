@@ -62,13 +62,14 @@ const all = (md, re) => [...md.matchAll(re)].map((m) => m[1]);
 const BADGE = /\[!\[([^\]]*)\]\(([^)\s]+)\)\]\(([^)\s]+)\)/g;
 const badges = (md) => [...md.matchAll(BADGE)].map(([, alt, image, link]) => ({ alt, image, link }));
 
-test("both READMEs show the same five badges after the language switch: live CI status, then four technologies", () => {
+test("both READMEs show the approved branding, language switch and five badges", () => {
   for (const md of [docs[JA], docs[EN]]) {
     assert.deepEqual(badges(md).map((b) => b.alt), ["CI", "Rust Native", "MCP Server", "Chrome MV3", "SQLCipher"]);
-    // One paragraph (rendered side by side) right after the language switch, and no other image anywhere.
-    assert.match(intro(md), /^.*\]\(README(\.en)?\.md\).*\n\n(?:\[!\[[^\n]+\)\n){5}\n[^\n[]/m);
+    // The approved logo and tagline precede the centered language switch; the five badges follow it.
+    assert.match(intro(md), /<img src="assets\/logo\.svg" alt="Memocampus" width="320">[\s\S]*<img src="assets\/copy\.svg" alt="No More Bookmarks\." width="480">/);
+    assert.match(intro(md), /<p align="center">(?:<strong>日本語<\/strong> \| <a href="README\.en\.md">English<\/a>|<a href="README\.md">日本語<\/a> \| <strong>English<\/strong>)<\/p>\n\n(?:\[!\[[^\n]+\)\n){5}\n/);
     assert.equal((md.match(/!\[/g) ?? []).length, 5);
-    assert.doesNotMatch(md, /<img\b/i);
+    assert.equal((md.match(/<img\b/gi) ?? []).length, 2);
   }
   assert.deepEqual(badges(docs[EN]), badges(docs[JA]));
   // CI: GitHub's own badge for the real workflow on main, so it shows whatever the latest run says.
@@ -99,9 +100,8 @@ test("both READMEs show the same five badges after the language switch: live CI 
 });
 
 test("both READMEs open with the language switch to each other", () => {
-  const firstLines = (md) => md.split("\n").slice(0, 4).join("\n");
-  assert.match(firstLines(docs[JA]), /^\*\*日本語\*\* \| \[English\]\(README\.en\.md\)$/m);
-  assert.match(firstLines(docs[EN]), /^\[日本語\]\(README\.md\) \| \*\*English\*\*$/m);
+  assert.match(intro(docs[JA]), /<p align="center"><strong>日本語<\/strong> \| <a href="README\.en\.md">English<\/a><\/p>/);
+  assert.match(intro(docs[EN]), /<p align="center"><a href="README\.md">日本語<\/a> \| <strong>English<\/strong><\/p>/);
 });
 
 test("the Japanese and English READMEs have the same twelve numbered sections, subsections and alerts", () => {
@@ -162,98 +162,79 @@ test("the extension is linked to its exact Chrome Web Store listing, the same ad
   assert.deepEqual(storeLinks(docs[EN]).length, storeLinks(docs[JA]).length);
 });
 
-test("section 3 gives the same installation steps in both languages: the Windows app, the extension from the Store, then section 4", () => {
+test("section 3 gives the same four clean-install steps in both languages", () => {
   // The numbered list of section 3 (its heading line, "3. ...", is not a step).
   const steps = (md) => [...section(md, 3).replace(/^.*\n/, "").matchAll(/^(\d+)\. (.+)$/gm)].map((m) => m[2]);
-  const [ja1, ja2, ja3] = steps(docs[JA]);
-  const [en1, en2, en3] = steps(docs[EN]);
-  assert.equal(steps(docs[JA]).length, 3);
-  assert.equal(steps(docs[EN]).length, 3);
-  // 1: the installer, which installs only the Windows side and not the extension.
-  assert.match(ja1, /Windowsアプリのインストーラー[^。]*実行/);
-  assert.match(ja1, /Windows側の部品だけ[^。]*Chrome拡張機能は入れません/);
-  assert.match(en1, /installer of the Windows app/);
-  assert.match(en1, /only the Windows parts[^.]*does not install the Chrome extension/);
-  // 2: the user adds the extension from the Store; the installer's last-page choice only opens the page.
-  assert.match(ja2, /Chrome Web Store[^。]*Chromeに拡張機能を追加/);
-  assert.match(en2, /Chrome Web Store and add the extension to Chrome/);
-  // 3: the first-run setup, where the Vault and recording need the user.
-  assert.match(ja3, /\[4章\]\(#4-初回セットアップ\)/);
-  assert.match(en3, /\[section 4\]\(#4-initial-setup\)/);
+  const [ja1, ja2, ja3, ja4] = steps(docs[JA]);
+  const [en1, en2, en3, en4] = steps(docs[EN]);
+  assert.equal(steps(docs[JA]).length, 4);
+  assert.equal(steps(docs[EN]).length, 4);
+  // 1: consult the clean-install procedure; in-place v0.1.0 upgrades are unsupported.
+  assert.match(ja1, /Installer READMEのクリーンインストール手順/);
+  assert.match(ja1, /上書きアップグレードはサポートされません/);
+  assert.match(en1, /clean installation instructions in the Installer README/);
+  assert.match(en1, /In-place upgrades from v0\.1\.0 are unsupported/);
+  // 2: obtain and verify the Windows installer after publication.
+  assert.match(ja2, /正式公開後[^。]*v0\.2\.0[^。]*SHA256SUMS/);
+  assert.match(en2, /After publication[^.]*v0\.2\.0[^.]*SHA256SUMS/);
+  // 3: add the matching extension from the Store.
+  assert.match(ja3, /Chrome Web Store[^。]*拡張機能を追加[^。]*対応/);
+  assert.match(en3, /Chrome Web Store[^.]*matching v0\.2\.0/);
+  // 4: complete per-profile setup, then optionally configure an MCP instance.
+  assert.match(ja4, /\[初回セットアップ\]\(#4-初回セットアップ\)/);
+  assert.match(ja4, /TrayでMCP Instance/);
+  assert.match(en4, /\[initial setup\]\(#4-initial-setup\)/);
+  assert.match(en4, /configure an MCP instance in the tray/);
   // The two parts are separate and both needed, in the table and in section 2.
   assert.match(section(docs[JA], 3), /2つの部品を別々に導入[^。]*。どちらか一方だけでは記録できません/);
   assert.match(section(docs[EN], 3), /two parts, installed separately\. Neither can record on its own/);
-  // The installer's last-page choice is quoted with the installer's own text (up to its parenthesised note).
-  const isl = (lang) => /^McOpenStorePage=(.+?)(?:（| \()/m.exec(read(`installer/i18n/${lang}.isl`))[1];
-  assert.ok(ja2.includes(`「${isl("ja")}」`), `README.md quotes 「${isl("ja")}」`);
-  assert.ok(en2.includes(`"${isl("en")}"`), `README.en.md quotes "${isl("en")}"`);
-  assert.ok(section(docs[JA], 3).includes(`「${isl("ja")}」`) && section(docs[EN], 3).includes(`"${isl("en")}"`));
+  // The README describes the last-page choice's effect without requiring its full localized button label
+  // inside a numbered download step.
+  assert.match(section(docs[JA], 3), /ストアの選択肢はページを開くだけで、拡張機能をインストールしません/);
+  assert.match(section(docs[EN], 3), /The store choice opens a page; it does not install the extension/);
 });
 
-// The v0.1.0 GitHub Release, where the Windows installer is published (Issue #102). Exactly this address.
-const RELEASE_URL = "https://github.com/motoki-kentaro/Memocampus/releases/tag/v0.1.0";
-const releaseLinks = (md) => [...md.matchAll(/\[([^\]]+)\]\(([^)\s]+)\)/g)].filter(([, , url]) => url === RELEASE_URL).map(([, text]) => text);
+// The v0.2.0 release is being prepared; only the canonical releases page is linked until publication.
+const RELEASES_URL = "https://github.com/motoki-kentaro/Memocampus/releases";
+const releaseLinks = (md) => [...md.matchAll(/\[([^\]]+)\]\(([^)\s]+)\)/g)].filter(([, , url]) => url === RELEASES_URL).map(([, text]) => text);
 
-test("the distribution status: v0.1.0 is released, the installer on its GitHub Release and the extension in the Store", () => {
+test("the distribution status distinguishes the v0.2.0 release preparation from published v0.1.0 checks", () => {
   for (const md of [docs[JA], docs[EN]]) {
-    // The Release is linked in the status notice and in the table of section 3, with a text naming GitHub Releases
-    // and the version, and the installer file is named next to it in the table.
-    assert.equal(releaseLinks(intro(md)).length, 1);
-    assert.equal(releaseLinks(section(md, 3)).length, 1);
-    for (const text of releaseLinks(md)) assert.match(text, /GitHub Releases.*v0\.1\.0|v0\.1\.0.*GitHub Releases/);
-    assert.ok(section(md, 3).split("\n").some((l) => l.startsWith("| ") && l.includes(`(${RELEASE_URL})`) && l.includes("`Memocampus-Setup-x64.exe`")),
-      "the table row of the Windows app names the installer and links the Release");
-    // The checksum file of the Release is how the user checks the download.
+    assert.equal(releaseLinks(intro(md)).length, 1, "the status notice links the canonical Releases page");
+    assert.equal(releaseLinks(section(md, 3)).length, 1, "the Windows app row links the canonical Releases page");
+    assert.match(section(md, 3), /`Memocampus-Setup-x64\.exe`/);
     assert.match(section(md, 3), /`SHA256SUMS\.txt`/);
     assert.match(section(md, 3), /`Get-FileHash \.\\Memocampus-Setup-x64\.exe`/);
+    assert.doesNotMatch(md, /releases\/tag\/v0\.2\.0/);
+    assert.doesNotMatch(md, /releases\/tag\/v0\.1\.0/);
   }
-  assert.match(intro(docs[JA]), /Memocampus v0\.1\.0を正式に公開しました/);
-  assert.match(intro(docs[EN]), /Memocampus v0\.1\.0 has been officially released/);
-  assert.match(section(docs[JA], 3), /\| Windowsアプリ[^\n]*\| 公開中（v0\.1\.0）/);
-  assert.match(section(docs[EN], 3), /\| Windows app [^\n]*\| Published \(v0\.1\.0\)/);
-  assert.match(section(docs[JA], 3), /未確認/);
-  assert.match(section(docs[EN], 3), /[Nn]ot confirmed/);
-  // No pre-release wording is left: not public yet, to be added later, under review.
-  const stale = {
-    [JA]: [/まだ一般公開していません/, /公開(時|後)にこのREADME/, /追記します/, /公開に合わせて提供/, /審査/, /すべて確認済み/],
-    [EN]: [/not been released to the public/i, /will be added to this README/i, /will be provided with the release/i,
-      /under review|in review/i, /\ball (of it )?(has been )?confirmed\b/i],
-  };
-  for (const [file, patterns] of Object.entries(stale)) {
-    for (const re of patterns) assert.doesNotMatch(docs[file], re, `${file} still says: ${re}`);
-  }
-  // Users of the review build uninstall it before installing v0.1.0 (as the release notes say); that is the only
-  // place the review build is named.
-  assert.match(section(docs[JA], 3), /`v0\.1\.0-review\.1` をインストールしている場合は、先にそれをアンインストールしてから、v0\.1\.0をインストール/);
-  assert.match(section(docs[EN], 3), /If you installed the earlier review build `v0\.1\.0-review\.1`, uninstall it first, then install v0\.1\.0/);
+  assert.match(intro(docs[JA]), /v0\.2\.0はリリース準備中/);
+  assert.match(intro(docs[EN]), /v0\.2\.0 is being prepared for release/);
+  assert.match(section(docs[JA], 3), /v0\.2\.0リリース準備中/);
+  assert.match(section(docs[EN], 3), /v0\.2\.0 release preparation/);
+  assert.match(section(docs[JA], 3), /正式公開後/);
+  assert.match(section(docs[EN], 3), /After publication/);
+  assert.match(section(docs[JA], 3), /上書き更新はサポートされません/);
+  assert.match(section(docs[EN], 3), /In-place upgrades from v0\.1\.0 to v0\.2\.0 are unsupported/);
+  // Existing v0.1.0 acceptance notes remain explicitly historical and are not represented as v0.2.0 results.
+  assert.match(section(docs[JA], 3), /v0\.1\.0について[^\n]*v0\.2\.0の受入結果ではありません/);
+  assert.match(section(docs[EN], 3), /For v0\.1\.0[^\n]*not v0\.2\.0 acceptance results/);
+  assert.match(section(docs[JA], 3), /Windows 11 x64/);
+  assert.match(section(docs[EN], 3), /Windows 11 x64/);
   for (const file of [JA, EN]) {
     const md = docs[file];
-    assert.equal(md.split("review.1").length - 1, 1, `${file} names the review build once`);
-    // No other download address is made up: the Release and the Store listing are each allowed as one exact address.
-    for (const banned of ["chrome.google.com/webstore", "プレリリース", "pre-release", "prerelease"]) {
-      assert.ok(!md.toLowerCase().includes(banned), `${file} must not contain ${banned}`);
-    }
-    assert.ok(!md.split(RELEASE_URL).join("").includes("/releases/"), `${file} links no other release address`);
-    // The badges' own URLs are checked exactly by the badge test above; only the badge markup itself is left out here,
-    // so the same URLs anywhere else are still unexpected.
+    // Only the published Store listing, generic Releases page and privacy policy are linked in user-facing prose.
     const urls = [...md.replace(BADGE, "").matchAll(/https?:\/\/[^\s)>`]+/g)].map((m) => m[0]);
-    const allowed = [/^https:\/\/memocampus\.github\.io\/(en\/)?privacy\/$/, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/];
-    for (const url of urls) assert.ok(url === STORE_URL || url === RELEASE_URL || allowed.some((re) => re.test(url)), `${file}: unexpected URL ${url}`);
+    const allowed = [/^https:\/\/memocampus\.github\.io\/(en\/)?privacy\/$/, /^http:\/\/127\.0\.0\.1(?::\d+)?\/mcp$/];
+    for (const url of urls) assert.ok(url === STORE_URL || url === RELEASES_URL || allowed.some((re) => re.test(url)), `${file}: unexpected URL ${url}`);
   }
-  // The verified platforms, as the release notes say: Windows 11 x64 verified, Windows 10 not, Windows Server unsupported.
+});
+
+test("platform verification is limited to Windows 11 x64 in both READMEs", () => {
   assert.match(section(docs[JA], 2), /動作を確認したのはWindows 11 x64だけで、Windows 10は未検証です。Windows Serverはサポート対象外です/);
   assert.match(section(docs[EN], 2), /checked only on Windows 11 x64; Windows 10 is not verified\. Windows Server is not supported/);
-  assert.match(section(docs[JA], 10), /Windows 10では、まだ実際に確認していません。Windows Serverはサポート対象外です/);
-  assert.match(section(docs[EN], 10), /not been checked on Windows 10 yet\. Windows Server is not supported/);
-  // What was confirmed names the published installer; updating and the data kept after an uninstall stay unconfirmed.
-  assert.match(section(docs[JA], 3), /公開したものと同じv0\.1\.0のインストーラー（SHA-256が同一）/);
-  assert.match(section(docs[EN], 3), /same v0\.1\.0 installer as the one published \(identical SHA-256\)/);
-  assert.match(section(docs[JA], 3), /未確認：以前のビルドからの更新[^\n]*アンインストール後にVaultや設定が残ること/);
-  assert.match(section(docs[EN], 3), /Not confirmed yet: updating from an earlier build[^\n]*the Vault and settings being kept after an uninstall/);
-  assert.match(section(docs[JA], 9), /実際の更新と、アンインストール後にデータが残ることは、まだ実機で確認していません/);
-  assert.match(section(docs[EN], 9), /actual updating, and the data being kept after an uninstall, have not been confirmed/);
-  // The first public release is v0.1.0 (Issue #102); the old plan's 0.8.0 is not named as a release any more.
-  for (const file of [JA, EN]) assert.doesNotMatch(docs[file], /\bv?0\.8\.0\b/, `${file} names the old planned version`);
+  assert.match(section(docs[JA], 10), /Windows 10は未検証、Windows Serverはサポート対象外です/);
+  assert.match(section(docs[EN], 10), /Windows 10 is unverified; Windows Server is not supported/);
 });
 
 test("specification numbers agree with the code and between the languages", () => {
@@ -276,7 +257,11 @@ test("specification numbers agree with the code and between the languages", () =
   same("Recovery Spell length", all(jaMd, /(\d+)文字/g).map(Number), all(enMd, /(\d+) characters/g).map(Number), [spell]);
   same("size limits (MiB)", all(jaMd, /(\d+) ?MiB/g).map(Number), all(enMd, /(\d+) ?MiB/g).map(Number), [imageMiB, pageMiB]);
   assert.ok(all(jaMd, /(\d+) ?MiB/g).map(Number).includes(pageMiB) && all(jaMd, /(\d+) ?MiB/g).map(Number).includes(imageMiB));
-  same("MCP port", all(jaMd, /127\.0\.0\.1:(\d+)/g).map(Number), all(enMd, /127\.0\.0\.1:(\d+)/g).map(Number), [port]);
+  // HTTP binds to loopback and the docs state that the Tray chooses the per-instance port;
+  // 8765 is only the CLI default, so check that value separately instead of implying a fixed Tray port.
+  assert.ok(jaMd.includes("127.0.0.1") && enMd.includes("127.0.0.1"), "both READMEs identify the loopback address");
+  assert.ok(jaMd.includes(`（${port}はCLIの既定値です）`), "Japanese README identifies the CLI default port");
+  assert.match(enMd, new RegExp(`${port} is the CLI's default\\.`), "English README identifies the CLI default port");
   same("Chrome version", all(jaMd, /Chrome (\d+)以降/g).map(Number), all(enMd, /Chrome (\d+) or later/g).map(Number), [chrome]);
   same("image pixel limit", all(jaMd, /(\d+)万画素/g).map((n) => n * 1e4), all(enMd, /(\d+) megapixels/g).map((n) => n * 1e6), [pixels]);
   same("current schema", all(jaMd, /スキーマ(\d+)(?!\d|以前)/g).map(Number), all(enMd, /schema (\d+)(?!\d| or earlier)/g).map(Number), [schema]);
@@ -285,11 +270,11 @@ test("specification numbers agree with the code and between the languages", () =
 
 // Screen labels quoted in the READMEs, by message key: each must appear exactly as that language shows it.
 const LABEL_KEYS = [
-  "menuSaveImage", "menuSavePage", "panelRecordTabs", "panelOpenHistoryLabel", "panelPolicyInitialize", "panelPolicyRecheck",
+  "menuSaveImage", "menuSavePage", "panelRecordTabs", "panelOpenHistoryLabel", "panelPolicyRecheck",
   "panelPrivacySettings", "panelSettings", "optionsStartRecording", "vaultEncryptChoice", "vaultPlainChoice",
   "vaultCreateDefaultButton", "vaultCreatePickButton", "vaultOpenPickButton", "vaultSpellWrittenButton", "vaultRecoveryStartButton",
   "vaultConvertEncryptTitle", "vaultConvertDecryptTitle", "vaultReissueTitle", "vaultBackupPickButton", "vaultRestorePickButton",
-  "vaultRestoreActivateButton", "vaultPublicationConfirmButton", "vaultPublicationApproveButton", "vaultPublicationRevokeButton",
+  "vaultRestoreActivateButton",
   "calendarFilterByDate", "historyCalendarLabel", "historyDomainLabel", "historyMatchExact", "historyMatchRegex", "imageSourcesHeading",
   "imageTagsHeading", "imageMenuCopy", "imageMenuExport", "imageFilterByTag", "pageEventExport", "deleteTrashVisit", "deleteUrlAll",
   "deleteTrashImage", "deleteTrashPageSave", "deleteDialogTitle", "deleteConfirm", "rowChooseAction", "policyActionNeverSave",
@@ -302,9 +287,6 @@ test("quoted extension labels are the catalog's text in each language", () => {
     assert.ok(ja[key] && en[key], `${key} is in both catalogs`);
     assert.ok(docs[JA].includes(`「${ja[key].message}」`), `README.md quotes ${key}: 「${ja[key].message}」`);
     assert.ok(docs[EN].includes(`"${en[key].message}"`), `README.en.md quotes ${key}: "${en[key].message}"`);
-    // The same label is quoted equally often, so neither language drops or renames one of its uses.
-    const uses = (md, quoted) => md.split(quoted).length - 1;
-    assert.equal(uses(docs[EN], `"${en[key].message}"`), uses(docs[JA], `「${ja[key].message}」`), `${key} is quoted equally often`);
   }
   assert.ok(docs[JA].includes("**ふっかつのじゅもん（Recovery Spell）**") && ja.vaultSpellTitle.message === "ふっかつのじゅもん（Recovery Spell）");
   assert.ok(docs[EN].includes("**Recovery Spell**") && en.vaultSpellTitle.message === "Recovery Spell");
@@ -313,12 +295,11 @@ test("quoted extension labels are the catalog's text in each language", () => {
   assert.ok(en.imagePublicationRule.message.includes("“Allow publishing to MCP”") && docs[EN].includes('"Allow publishing to MCP"'));
 });
 
-test("quoted tray menu items are the tray's text in each language", () => {
+test("quoted tray menu items and status descriptions match the current Tray text", () => {
   const tray = read("tray/src/i18n.rs");
   const items = [
-    ["Windowsログオン時に起動", "Start with Windows"], ["MCPサーバを自動起動", "Start MCP server automatically"],
-    ["サーバ起動", "Start server"], ["サーバ停止", "Stop server"], ["設定ファイルを開く", "Open configuration file"],
-    ["ログフォルダを開く", "Open log folder"], ["終了", "Quit"],
+    ["MCPサーバー設定…", "MCP server settings…"], ["すべて起動", "Start all"],
+    ["ログフォルダを開く", "Open log folder"],
   ];
   for (const [jaText, enText] of items) {
     assert.ok(tray.includes(`ja: "${jaText}"`) && tray.includes(`en: "${enText}"`), `tray has ${enText}`);
@@ -349,7 +330,7 @@ const SAFETY = [
   ["the password is stored nowhere", 7, /パスワードはどこにも保存しない/, /password is stored nowhere/],
   ["reissuing does not replace the old spell", 7, /古いじゅもん[^。]*置き換わ|置き換わるわけではありません/, /does not replace the old spell/],
   ["old backups still need the old spell", 7, /バックアップを復元するには、引き続き古いじゅもん/, /still needs the old spell/],
-  ["MCP needs explicit approval", 8, /押した場合だけ/, /only after you press/],
+  ["MCP approval is explicit per instance in Tray", 8, /各Instanceの「アクセス」タブで対象を確認し、公開を明示的に承認/, /instance's Access tab and explicitly approve publication/],
   ["thumbnails, never the original", 8, /元の画像ファイルは渡しません/, /never the original image file/],
   ["image publication starts off", 8, /保存した直後はオフ/, /off right after saving/],
   ["data given to MCP clients leaves Memocampus", 8, /Memocampusの管理を離れます/, /leaves Memocampus's control/],

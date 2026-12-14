@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createDocument } from "./fake-dom.js";
 import { createHistoryApp } from "../../extension/history-app.js";
 import { at, createTimers, createWin, settle } from "./history-fixtures.js";
-import { seedLegacyPolicy } from "./real-processes.js";
+import { seedLegacyPolicy, scopedForHost, profileDir, startRecordingFor } from "./real-processes.js";
 
 const HOST_BIN = process.env.MEMOCAMPUS_TEST_HOST;
 
@@ -30,16 +30,17 @@ test("the full-page History over the real host: list, marks, domain modes, page 
         if (out.length < 4) return reject(new Error("no answer"));
         resolve(JSON.parse(out.subarray(4, 4 + out.readUInt32LE(0)).toString("utf8")));
       });
-      const body = Buffer.from(JSON.stringify(message), "utf8");
+      const body = Buffer.from(JSON.stringify(scopedForHost(message)), "utf8");
       const length = Buffer.alloc(4);
       length.writeUInt32LE(body.length);
       child.stdin.end(Buffer.concat([length, body]));
     });
   try {
     seedLegacyPolicy(appDir);
+    startRecordingFor(appDir);
     const created = await call({ type: "vault_create", requestId: "c", useDefault: true });
     assert.equal(created.ok, true);
-    const db = new DatabaseSync(path.join(appDir, "memocampus.sqlite3"));
+    const db = new DatabaseSync(path.join(profileDir(appDir), "memocampus.sqlite3"));
     const insert = db.prepare("INSERT INTO visits VALUES (?, ?, ?, ?)");
     for (let i = 0; i < 60; i++) insert.run(`g${String(i).padStart(2, "0")}`, `https://github.com/p/${i}`, `gh ${i}`, at(2026, 11, 17, 8, i, 0));
     insert.run("s1", "https://gist.github.com/x", "gist", at(2026, 11, 17, 9, 0, 0));

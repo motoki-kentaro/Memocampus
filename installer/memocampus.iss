@@ -2,7 +2,7 @@
 ; per-user Native Messaging host registration for Chrome (Slice 3B-2).
 ;
 ; Build (the version and the Chrome Web Store extension id are both required, there are no defaults):
-;   ISCC.exe /DAppVersion=0.1.0 /DChromeExtensionId=<32 letters a-p> installer\memocampus.iss
+;   ISCC.exe /DAppVersion=0.2.0 /DChromeExtensionId=<32 letters a-p> installer\memocampus.iss
 ; Needs installer\stage\ filled by installer\stage.ps1 (exactly the three executables).
 ;
 ; Isolated test build (never distributed; see installer\README.md): add /DInstallerTestMode. It uses
@@ -19,6 +19,10 @@
 
 #ifndef AppVersion
   #error AppVersion is required: ISCC.exe /DAppVersion=<x.y.z> /DChromeExtensionId=<id> installer\memocampus.iss
+#endif
+
+#ifndef StageDir
+  #error StageDir is required: ISCC.exe /DStageDir="<absolute stage directory>"
 #endif
 
 ; The Chrome Web Store extension id: exactly 32 characters, each a to p (lower case). A dummy is never
@@ -111,9 +115,16 @@ Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl,i18n\ja.isl"
 
 [Files]
 ; Exactly these three. A missing source file stops the compile; nothing is generated.
-Source: "stage\memocampus-native-host.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "stage\memocampus-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "stage\memocampus-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\memocampus-native-host.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\memocampus-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\memocampus-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+; License and notices for files distributed with the Windows binaries.
+Source: "..\LICENSE"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\NATIVE_THIRD_PARTY_NOTICES.md"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\LICENSES\Apache-2.0.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\LICENSES\OpenSSL.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\LICENSES\SQLCipher.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
 ; Start menu > Memocampus > Memocampus. No parameters, no working directory, no environment.
@@ -179,9 +190,10 @@ begin
   Result := '';
   R := LcCloseTrays(TrayExe, LcTrayWaitMs);
   Log('lifecycle: trays seen ' + IntToStr(R.Found) + ', ours ' + IntToStr(R.Verified) + ', left alone ' + IntToStr(R.LeftAlone) +
-    ', ended ' + IntToStr(R.Closed) + ', still running ' + IntToStr(R.TimedOut) + ', not asked ' + IntToStr(R.Unclosable));
+    ', ended ' + IntToStr(R.Closed) + ', still running ' + IntToStr(R.TimedOut) + ', not asked ' + IntToStr(R.Unclosable) +
+    ', incomplete ' + IntToStr(R.Incomplete) + ', exit unknown ' + IntToStr(R.Unknown));
   Log(R.Report);
-  if (R.TimedOut > 0) or (R.Unclosable > 0) then begin
+  if not LcMayContinue(R) then begin
     Result := MsgText('McTrayStillRunning', []);
     Exit;
   end;
@@ -194,12 +206,15 @@ end;
 // held by other programs each stop the installation here, with the reason.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Why: String;
+  Why, Existing: String;
 begin
   Result := '';
+  Existing := LcExistingInstallFiles(ExpandConstant('{app}'));
   if not NmhIsValidExtensionId(BuiltInExtensionId) then
     Result := MsgText('McInvalidExtensionId', [])
-  else if not NmhCheckRegistration(HostKeyPath, ManifestFile, Why) then
+  else if Existing <> '' then begin
+    Result := MsgText('McExistingInstall', [Existing]);
+  end else if not NmhCheckRegistration(HostKeyPath, ManifestFile, Why) then
     Result := Why
   else
     Result := Quiesce;

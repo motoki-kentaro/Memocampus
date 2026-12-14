@@ -3,6 +3,8 @@
 import { formatFullDate } from "./format.js";
 import { formatNumber, messageTable, t } from "./i18n.js";
 import { CENSORED_LABEL } from "./navigation-text.js";
+import { describeErrorCode } from "./search-client.js";
+import { PROFILE_ERROR_CODES } from "./profile-scope.js";
 
 const DELETE_TEXT_KEYS = Object.freeze({
   trashEvent: "deleteTrashVisit", trashImage: "deleteTrashImage", trashPageEvent: "deleteTrashPageSave",
@@ -30,7 +32,8 @@ const DELETE_ERROR_KEYS = Object.freeze({
   invalid_tag: "deleteErrorInvalidTag",
   item_response_too_large: "deleteErrorResponseTooLarge",
 });
-export const deleteErrorText = (code) => t(typeof code === "string" && Object.hasOwn(DELETE_ERROR_KEYS, code) ? DELETE_ERROR_KEYS[code] : "deleteErrorGeneric");
+// Issue #105: a profile scope failure (an outdated host, a damaged scope) has its own text, never the generic one.
+export const deleteErrorText = (code) => (PROFILE_ERROR_CODES.has(code) ? describeErrorCode(code) : t(typeof code === "string" && Object.hasOwn(DELETE_ERROR_KEYS, code) ? DELETE_ERROR_KEYS[code] : "deleteErrorGeneric"));
 /** Errors after which the list shown is no longer what the host has. */
 /**
  * A status line with a place for the one message that must never be overwritten: a delete that was sent and

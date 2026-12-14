@@ -2,7 +2,14 @@
 //! stdio, with synthetic vaults and policies in temporary directories only. `MEMOCAMPUS_APP_DIR`
 //! and `LOCALAPPDATA` both point into them, so neither the user's application directory nor their
 //! token is ever read. Every private value contains `CANARY`.
+//!
+//! Issue #105, Slice 2A: every server is an MCP instance (`--instance`) reading one target vault
+//! (`--vault`) under that instance's approval, which the tests write in the temporary app directory
+//! as the Native Host leaves it (`support/approvals.rs`); each instance has its own token. Round 1:
+//! a server reads only under the approval generation it started under.
 
+use memocampus_native_host::active_vault::VaultMode;
+use memocampus_native_host::mcp_publication::{self, InstanceId};
 use memocampus_native_host::policy_store::PolicyStore;
 use memocampus_native_host::schema;
 use rusqlite::{params, Connection};
@@ -20,17 +27,26 @@ const WAIT: Duration = Duration::from_secs(20);
 const LEGACY: &str = "2025-11-25";
 const MODERN: &str = "2026-07-28";
 
-/// Names `vault` as the active vault in `app/config.json`, as the Native Host writes it, with a
-/// publication `state` ("confirmed" / "pending") for its file, or none (Issue #51).
+/// The MCP instance the tests' servers are, and a second one.
+const INSTANCE: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const SECOND: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+#[path = "support/approvals.rs"]
+mod approvals;
+use approvals::{approve_for, approve_in};
+
+/// The test instance's approval of `vault` ("confirmed"), or none ("pending", None).
 fn publish(app: &Path, vault: &Path, state: Option<&str>) {
-    let mut config = json!({"version": 2, "activeVault": vault, "mode": "plain"});
-    if let Some(state) = state {
-        config["publication"] = json!({
-            "vaultToken": memocampus_native_host::active_vault::vault_token(vault).unwrap(),
-            "state": state,
-        });
+    if state == Some("confirmed") {
+        approve_for(app, INSTANCE, vault);
+    } else {
+        approvals::revoke(app, INSTANCE);
     }
-    fs::write(app.join("config.json"), config.to_string()).unwrap();
+}
+
+/// Where an instance's HTTP token is.
+fn token_path(app: &Path, instance: &str) -> PathBuf {
+    InstanceId::parse(instance).unwrap().token_path(app)
 }
 
 struct Env {
@@ -114,24 +130,17 @@ impl Env {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(EXE);
-        command
-            .arg("--vault")
-            .arg(&self.vault)
-            .args(args)
-            .env("MEMOCAMPUS_APP_DIR", &self.app)
-            .env("LOCALAPPDATA", self.dir.join("localappdata"))
-            .env_remove("MEMOCAMPUS_DB")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        command
+        self.command_for(INSTANCE, &self.vault, args)
     }
 
-    /// As `command`, without `--vault`: following the active vault (Issue #51).
-    fn command_following(&self, args: &[&str]) -> Command {
+    /// The server of `instance` reading `vault`.
+    fn command_for(&self, instance: &str, vault: &Path, args: &[&str]) -> Command {
         let mut command = Command::new(EXE);
         command
+            .arg("--instance")
+            .arg(instance)
+            .arg("--vault")
+            .arg(vault)
             .args(args)
             .env("MEMOCAMPUS_APP_DIR", &self.app)
             .env("LOCALAPPDATA", self.dir.join("localappdata"))
@@ -143,7 +152,11 @@ impl Env {
     }
 
     fn token(&self) -> String {
-        fs::read_to_string(self.app.join("mcp-http-token")).unwrap()
+        self.token_of(INSTANCE)
+    }
+
+    fn token_of(&self, instance: &str) -> String {
+        fs::read_to_string(token_path(&self.app, instance)).unwrap()
     }
 
     fn log(&self) -> String {
@@ -361,6 +374,12 @@ fn call_body(id: u64, name: &str, arguments: &Value) -> Value {
 
 /// The same calls over a stdio session, for comparison.
 fn stdio_answers(env: &Env, requests: &[Value]) -> Vec<Value> {
+    stdio_answers_after(env, requests, || {})
+}
+
+/// `stdio_answers`, with `between` done after the session started (its approval checked) and
+/// before the calls.
+fn stdio_answers_after(env: &Env, requests: &[Value], between: impl FnOnce()) -> Vec<Value> {
     let mut command = env.command(&[]);
     let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -376,6 +395,7 @@ fn stdio_answers(env: &Env, requests: &[Value]) -> Vec<Value> {
     let mut line = String::new();
     out.read_line(&mut line).unwrap();
     send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    between();
     let mut answers = Vec::new();
     for request in requests {
         send(request);
@@ -981,7 +1001,9 @@ fn only_loopback_addresses_are_listened_on_and_a_used_port_is_a_clear_error() {
 #[test]
 fn an_unusable_token_file_refuses_the_start_and_is_never_rewritten() {
     let env = Env::new();
-    fs::write(env.app.join("mcp-http-token"), "not a token").unwrap();
+    let file = token_path(&env.app, INSTANCE);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "not a token").unwrap();
     let output = env
         .command(&["--transport", "streamable-http", "--listen", "127.0.0.1:0"])
         .output()
@@ -991,10 +1013,7 @@ fn an_unusable_token_file_refuses_the_start_and_is_never_rewritten() {
         String::from_utf8(output.stderr).unwrap().trim(),
         "memocampus-mcp: cannot start: token_file_invalid"
     );
-    assert_eq!(
-        fs::read_to_string(env.app.join("mcp-http-token")).unwrap(),
-        "not a token"
-    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "not a token");
     // stdio needs no token and is unaffected.
     let answers = stdio_answers(
         &env,
@@ -1361,68 +1380,12 @@ fn an_extra_host_that_is_not_one_exact_name_and_port_refuses_the_start() {
         "memocampus-mcp: --allow-host needs --transport streamable-http"
     );
     assert!(
-        !env.app.join("mcp-http-token").exists(),
+        !env.app.join("mcp").exists(),
         "refused before anything is created"
     );
 }
 
-// --- Issue #51, Slice B0: the same gate on both transports -------------------------------------
-
-/// `stdio_answers` for a server without `--vault`.
-fn stdio_following(env: &Env, requests: &[Value]) -> Vec<Value> {
-    let mut child = env
-        .command_following(&[])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    let mut send = |value: &Value| {
-        stdin.write_all(value.to_string().as_bytes()).unwrap();
-        stdin.write_all(b"\n").unwrap();
-        stdin.flush().unwrap();
-    };
-    send(
-        &json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": LEGACY, "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
-    );
-    let mut line = String::new();
-    out.read_line(&mut line).unwrap();
-    send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-    let mut answers = Vec::new();
-    for request in requests {
-        send(request);
-        let mut line = String::new();
-        out.read_line(&mut line).unwrap();
-        answers.push(serde_json::from_str(&line).unwrap());
-    }
-    drop(stdin);
-    assert!(child.wait().unwrap().success());
-    answers
-}
-
-/// An HTTP server without `--vault`.
-fn start_following(env: &Env) -> Server {
-    let mut command =
-        env.command_following(&["--transport", "streamable-http", "--listen", "127.0.0.1:0"]);
-    let mut child = command.spawn().unwrap();
-    let stderr = lines_of(child.stderr.take().unwrap());
-    let mut seen = Vec::new();
-    let port = loop {
-        let line = stderr
-            .recv_timeout(WAIT)
-            .expect("the server reports its address");
-        seen.push(line.clone());
-        if let Some(rest) = line.strip_prefix("memocampus-mcp: listening on http://127.0.0.1:") {
-            break rest.strip_suffix("/mcp").unwrap().parse().unwrap();
-        }
-    };
-    Server {
-        child,
-        port,
-        stderr,
-        seen,
-    }
-}
+// --- Issue #51, Slice B0 / Issue #105, Slice 2A: the same gate on both transports --------------
 
 /// The `{"error": code}` of each failed tool call.
 fn tool_errors(answers: &[Value]) -> Vec<Value> {
@@ -1436,7 +1399,7 @@ fn tool_errors(answers: &[Value]) -> Vec<Value> {
 }
 
 #[test]
-fn both_transports_follow_the_same_active_vault_and_refuse_alike() {
+fn both_transports_read_their_target_under_its_approval_and_refuse_alike() {
     let env = Env::new();
     env.seed();
     let b = env.dir.join("b.sqlite3");
@@ -1458,15 +1421,22 @@ fn both_transports_follow_the_same_active_vault_and_refuse_alike() {
             &json!({"date": "2026-11-05", "utc_offset": "+00:00"}),
         ),
     ];
-    // Long-running HTTP servers, started while A is the active, confirmed vault.
-    let following = start_following(&env);
-    let pinned = Server::start(&env, "127.0.0.1:0");
+    // A second instance reading B, approved for it, running beside the first.
+    approve_for(&env.app, SECOND, &b);
+    let server = Server::start(&env, "127.0.0.1:0");
+    let second = Server::spawn(env.command_for(
+        SECOND,
+        &b,
+        &["--transport", "streamable-http", "--listen", "127.0.0.1:0"],
+    ));
     let token = env.token();
-    let over_http = |server: &Server| -> Vec<Value> {
+    let second_token = env.token_of(SECOND);
+    assert_ne!(token, second_token, "one token per instance");
+    let over_http = |server: &Server, token: &str| -> Vec<Value> {
         requests
             .iter()
             .map(|request| {
-                let reply = post(server, &token, request);
+                let reply = post(server, token, request);
                 assert_eq!(reply.status, 200, "{}", reply.body);
                 reply.json()
             })
@@ -1479,35 +1449,70 @@ fn both_transports_follow_the_same_active_vault_and_refuse_alike() {
         }
     };
 
-    // A active and confirmed: the same answers everywhere.
-    let a_stdio = stdio_following(&env, &requests);
-    same(&over_http(&following), &a_stdio);
-    same(&over_http(&pinned), &a_stdio);
+    // Each instance reads its own target, the same over both transports.
+    let a_stdio = stdio_answers(&env, &requests);
+    same(&over_http(&server, &token), &a_stdio);
     assert_eq!(a_stdio[1]["result"]["structuredContent"]["total_visits"], 3);
-
-    // Switched to B and confirmed: the following servers read B, the one pinned to A nothing.
-    publish(&env.app, &b, Some("confirmed"));
-    let b_stdio = stdio_following(&env, &requests);
-    same(&over_http(&following), &b_stdio);
-    assert_eq!(b_stdio[1]["result"]["structuredContent"]["total_visits"], 1);
-    for answer in tool_errors(&over_http(&pinned)) {
-        assert_eq!(answer, json!({"error": "vault_not_active"}));
+    let b_http = over_http(&second, &second_token);
+    assert_eq!(b_http[1]["result"]["structuredContent"]["total_visits"], 1);
+    // A credential of one instance opens no other.
+    for (server, token) in [(&server, &second_token), (&second, &token)] {
+        assert_eq!(post(server, token, &requests[0]).status, 401);
     }
 
-    // B pending: both transports refuse every tool with the same code and no data.
-    publish(&env.app, &b, Some("pending"));
-    let http = tool_errors(&over_http(&following));
-    assert_eq!(http.len(), requests.len());
-    for answer in &http {
-        assert_eq!(*answer, json!({"error": "vault_publication_pending"}));
+    // Round 1, F-01: the first instance's approval revoked: its token goes with it, so its running
+    // server refuses every request (401, no data); the second instance is untouched.
+    publish(&env.app, &env.vault, Some("pending"));
+    assert!(!token_path(&env.app, INSTANCE).exists());
+    for request in &requests {
+        assert_eq!(post(&server, &token, request).status, 401);
     }
+    assert_eq!(
+        over_http(&second, &second_token)[1]["result"]["structuredContent"]["total_visits"],
+        1
+    );
     // (A stdio server refuses to start in this state; see stdio_mcp.rs.)
-    let stdio = env.command_following(&[]).output().unwrap();
+    let stdio = env.command(&[]).output().unwrap();
     assert_eq!(stdio.status.code(), Some(2));
     assert_eq!(
         String::from_utf8(stdio.stderr).unwrap().trim(),
         "memocampus-mcp: vault refused: vault_publication_pending"
     );
+    // F-03: approved again, the old server is never revived: neither its own token (gone) nor the
+    // new one (not its own) opens it. A server started now reads, under a new token.
+    publish(&env.app, &env.vault, Some("confirmed"));
+    let renewed = Server::start(&env, "127.0.0.1:0");
+    let renewed_token = env.token();
+    assert_ne!(
+        renewed_token, token,
+        "a revoked credential is never issued again"
+    );
+    for presented in [&token, &renewed_token] {
+        assert_eq!(post(&server, presented, &requests[0]).status, 401);
+    }
+    same(&over_http(&renewed, &renewed_token), &a_stdio);
+    // Directly re-approved (the very same vault): the credential stays, but both transports
+    // refuse every tool of a server started before, alike and with no data; a server started
+    // after reads under the same credential.
+    let stdio = stdio_answers_after(&env, &requests, || {
+        publish(&env.app, &env.vault, Some("confirmed"));
+    });
+    assert_eq!(env.token(), renewed_token);
+    let http = tool_errors(&over_http(&renewed, &renewed_token));
+    assert_eq!(http, tool_errors(&stdio));
+    assert_eq!(http.len(), requests.len());
+    for answer in &http {
+        assert_eq!(*answer, json!({"error": "mcp_approval_superseded"}));
+    }
+    let latest = Server::start(&env, "127.0.0.1:0");
+    same(&over_http(&latest, &renewed_token), &a_stdio);
+    // The first instance approved for B instead: every server of it, fixed on A, is refused
+    // (401), and the credential issued while it served A is gone, never carried to B.
+    approve_for(&env.app, INSTANCE, &b);
+    for server in [&renewed, &latest] {
+        assert_eq!(post(server, &renewed_token, &requests[0]).status, 401);
+    }
+    assert!(!token_path(&env.app, INSTANCE).exists());
 }
 
 // --- Issue #51 Slice B: an encrypted vault ------------------------------------------------------
@@ -1536,14 +1541,13 @@ fn encrypt(
         )
         .unwrap(),
     );
-    let config = json!({
-        "version": 2, "activeVault": env.vault, "mode": "encrypted", "vaultId": id.to_hex(),
-        "publication": {
-            "vaultToken": memocampus_native_host::active_vault::vault_token(&env.vault).unwrap(),
-            "state": "confirmed",
-        },
-    });
-    fs::write(env.app.join("config.json"), config.to_string()).unwrap();
+    approve_in(
+        &env.app,
+        INSTANCE,
+        &env.vault,
+        VaultMode::Encrypted,
+        Some(id),
+    );
     (id, key)
 }
 
@@ -1600,16 +1604,9 @@ fn an_encrypted_vault_answers_the_same_over_http_as_over_stdio_and_never_without
         post(&server, &token, &requests[1]).json()["result"]["structuredContent"]["total_visits"],
         3
     );
-    // Pending: refused, whatever the key.
-    let mut config: Value =
-        serde_json::from_slice(&fs::read(env.app.join("config.json")).unwrap()).unwrap();
-    config["publication"]["state"] = "pending".into();
-    fs::write(env.app.join("config.json"), config.to_string()).unwrap();
-    let pending = post(&server, &token, &requests[0]).json();
-    assert!(
-        pending.to_string().contains("vault_publication_pending"),
-        "{pending}"
-    );
+    // Revoked: refused, whatever the key (its token went with the approval).
+    publish(&env.app, &env.vault, None);
+    assert_eq!(post(&server, &token, &requests[0]).status, 401);
     assert_eq!(
         fs::read(&env.vault).unwrap(),
         bytes,
@@ -1902,14 +1899,222 @@ fn the_thumbnail_tool_needs_the_token_and_a_local_origin_like_every_other_call()
 // whose read end the server inherited. These tests use the real `memocampus-mcp` process, synthetic
 // vaults only, and never a process or port they did not start.
 
+// --- Issue #105, Slice 2A: instances over HTTP --------------------------------------------------
+
+#[cfg(windows)]
+#[test]
+fn every_instance_has_its_own_token_and_port_and_none_is_taken_over() {
+    let env = Env::new();
+    env.seed();
+    approve_for(&env.app, SECOND, &env.vault);
+    // The token of earlier versions, valid in form: never read, never accepted.
+    let legacy = "0123456789abcdef".repeat(4);
+    fs::write(env.app.join("mcp-http-token"), &legacy).unwrap();
+    let first = Server::start(&env, "127.0.0.1:0");
+    let second = Server::spawn(env.command_for(
+        SECOND,
+        &env.vault,
+        &["--transport", "streamable-http", "--listen", "127.0.0.1:0"],
+    ));
+    assert_ne!(first.port, second.port);
+    let (token, second_token) = (env.token(), env.token_of(SECOND));
+    assert_ne!(token, second_token);
+    let stats = call_body(1, "memocampus_get_domain_stats", &json!({}));
+    for (server, own, other) in [
+        (&first, &token, &second_token),
+        (&second, &second_token, &token),
+    ] {
+        let ok = post(server, own, &stats);
+        assert_eq!(ok.status, 200, "{}", ok.body);
+        assert_eq!(
+            ok.json()["result"]["structuredContent"]["total_visits"],
+            3,
+            "the same vault"
+        );
+        assert_eq!(
+            post(server, other, &stats).status,
+            401,
+            "another instance's token"
+        );
+        assert_eq!(
+            post(server, &legacy, &stats).status,
+            401,
+            "the old common token"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(env.app.join("mcp-http-token")).unwrap(),
+        legacy
+    );
+    // A third start on the first one's port is refused; the first is untouched and still serves.
+    let taken = env
+        .command_for(
+            SECOND,
+            &env.vault,
+            &[
+                "--transport",
+                "streamable-http",
+                "--listen",
+                &format!("127.0.0.1:{}", first.port),
+            ],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(taken.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(taken.stderr)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+        "memocampus-mcp: cannot listen: address_in_use"
+    );
+    assert_eq!(post(&first, &token, &stats).status, 200);
+    // A restart of the same instance reads the same token.
+    let port = first.port;
+    let (status, _) = first.stop();
+    assert!(status.success());
+    let again = Server::start(&env, &format!("127.0.0.1:{port}"));
+    assert_eq!(env.token(), token, "the token file is never rewritten");
+    assert_eq!(post(&again, &token, &stats).status, 200);
+    let (status, _) = again.stop();
+    assert!(status.success());
+    // The cross-crate run supplies a freshly built Native Host. The ordinary HTTP regression
+    // above still runs in checkouts that build only the MCP Server.
+    if let Some(native_host) = std::env::var_os("MEMOCAMPUS_TEST_NATIVE_HOST") {
+        let instance = InstanceId::parse(INSTANCE).unwrap();
+        let admitted =
+            memocampus_native_host::mcp_publication::admit(&env.app, &instance, &env.vault)
+                .unwrap();
+        let mut host = Command::new(native_host)
+            .arg("--mcp-admin")
+            .env("MEMOCAMPUS_APP_DIR", &env.app)
+            .env("LOCALAPPDATA", env.dir.join("localappdata"))
+            .env_remove("MEMOCAMPUS_DB")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        host.stdin.take().unwrap().write_all(&serde_json::to_vec(&json!({
+            "version":1, "requestId":"rotation-test", "op":"regenerate_token",
+            "instanceId":INSTANCE, "vaultPath":env.vault, "generation":admitted.generation.as_str(),
+        })).unwrap()).unwrap();
+        let reply = host.wait_with_output().unwrap();
+        assert!(reply.status.success() && reply.stderr.is_empty());
+        let response: Value = serde_json::from_slice(&reply.stdout).unwrap();
+        assert_eq!(
+            response,
+            json!({"version":1,"requestId":"rotation-test",
+            "op":"regenerate_token","instanceId":INSTANCE,"outcome":"ok"})
+        );
+        let renewed = env.token();
+        assert!(renewed != token);
+        let restarted = Server::start(&env, &format!("127.0.0.1:{port}"));
+        assert_eq!(post(&restarted, &token, &stats).status, 401);
+        assert_eq!(post(&restarted, &renewed, &stats).status, 200);
+        assert!(env.token_of(SECOND) == second_token);
+        assert_eq!(post(&second, &second_token, &stats).status, 200);
+        assert_eq!(post(&second, &renewed, &stats).status, 401);
+        assert!(restarted.stop().0.success());
+    } else {
+        eprintln!(
+            "SKIP native-host token regeneration integration: set MEMOCAMPUS_TEST_NATIVE_HOST"
+        );
+    }
+    let (status, _) = second.stop();
+    assert!(status.success());
+    // No token was ever written anywhere but in each instance's own directory.
+    let mut names: Vec<_> = fs::read_dir(env.app.join("mcp").join("instances"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, [INSTANCE, SECOND]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_removed_token_file_refuses_the_old_token_at_once_and_a_restart_makes_a_new_one() {
+    let env = Env::new();
+    env.seed();
+    let server = Server::start(&env, "127.0.0.1:0");
+    let token = env.token();
+    let stats = call_body(1, "memocampus_get_domain_stats", &json!({}));
+    assert_eq!(post(&server, &token, &stats).status, 200);
+    // A damaged token file (another length, another token, garbage): refused at once, as long as
+    // it is damaged; the server never rewrites it.
+    let file = token_path(&env.app, INSTANCE);
+    for damaged in [
+        &token[..63],
+        &"0123456789abcdef".repeat(4)[..],
+        "not a token",
+        "",
+    ] {
+        fs::write(&file, damaged).unwrap();
+        assert_eq!(post(&server, &token, &stats).status, 401, "{damaged:?}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), damaged);
+    }
+    fs::write(&file, &token).unwrap();
+    assert_eq!(post(&server, &token, &stats).status, 200);
+    // The credential is withdrawn (an instance deleted, its token renewed): even this running
+    // server, which nobody may stop, refuses it from the next request on.
+    fs::remove_file(token_path(&env.app, INSTANCE)).unwrap();
+    assert_eq!(post(&server, &token, &stats).status, 401);
+    let (status, _) = server.stop();
+    assert!(status.success());
+    let restarted = Server::start(&env, "127.0.0.1:0");
+    let renewed = env.token();
+    assert_ne!(renewed, token);
+    assert_eq!(post(&restarted, &token, &stats).status, 401);
+    assert_eq!(post(&restarted, &renewed, &stats).status, 200);
+    let (status, _) = restarted.stop();
+    assert!(status.success());
+}
+
+#[test]
+fn an_unapproved_instance_makes_no_directory_no_token_and_listens_nowhere() {
+    let env = Env::new();
+    env.seed();
+    let third = "1b4e28ba-2fa1-41d2-883f-0016d3cca427";
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let output = env
+        .command_for(
+            third,
+            &env.vault,
+            &[
+                "--transport",
+                "streamable-http",
+                "--listen",
+                &format!("127.0.0.1:{port}"),
+            ],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap().trim(),
+        "memocampus-mcp: vault refused: vault_publication_pending"
+    );
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert!(
+        !env.app.join("mcp").exists(),
+        "no instance directory, no token"
+    );
+}
+
 #[cfg(windows)]
 mod management {
     use super::*;
-    use memocampus_tray::settings::{Settings, VaultMode};
+    use memocampus_tray::settings::Instance;
     use memocampus_tray::state::{
         ErrorKind, LastExit, RestartPolicy, ServerState, Snapshot, VaultStatus,
     };
-    use memocampus_tray::supervisor::{Command as Order, Supervisor, Timings};
+    use memocampus_tray::supervisor::{Command as Order, LaunchSpec, Supervisor, Timings};
     use memocampus_tray::winproc::WinLauncher;
     use std::fs::File;
     use std::os::windows::io::FromRawHandle;
@@ -2150,6 +2355,36 @@ mod management {
         }
     }
 
+    /// Slice 2C-6B: a notice that cannot be given (no pipe of the server's at that value) is
+    /// logged and changes nothing else: the server starts and serves under its approval as before.
+    #[test]
+    fn a_notice_that_cannot_be_given_changes_nothing_else() {
+        let env = Env::new();
+        env.seed();
+        let (read, _, mut write) = pipe(false);
+        let server = Server::spawn(env.command(&[
+            "--transport",
+            "streamable-http",
+            "--listen",
+            "127.0.0.1:0",
+            "--management-pipe-handle",
+            &read.to_string(),
+            "--generation-notice-handle",
+            "99996",
+        ]));
+        assert_eq!(reads(server.port, &env.token()), 200);
+        let events = events_of(&env, server.child.id());
+        let failed = events
+            .iter()
+            .find(|e| e["event"] == "generation_notice_failed")
+            .unwrap();
+        assert_eq!(failed["error"], "notice_not_a_pipe");
+        assert!(!env.log().contains("99996"), "the value is not logged");
+        write.write_all(b"S").unwrap();
+        let (status, _) = server.finish();
+        assert!(status.success());
+    }
+
     #[test]
     fn a_managed_server_has_no_stop_tool_and_no_stop_endpoint() {
         let env = Env::new();
@@ -2243,6 +2478,8 @@ mod management {
             .port()
     }
 
+    /// The tray's launcher, pointed at this test's isolated application directory. What to start
+    /// (the instance, its target, its port) comes from the tray's settings, as in the product.
     fn launcher(env: &Env) -> WinLauncher {
         let mut launcher = WinLauncher::new(PathBuf::from(EXE));
         launcher.env = vec![
@@ -2256,10 +2493,33 @@ mod management {
         launcher
     }
 
-    fn supervise(env: &Env, settings: Settings) -> Supervisor {
+    /// One instance of `tray-settings.json` version 2 (Issue #105, Slice 2B), with a name and a
+    /// description the server must take as they are, and an extra Host name.
+    fn instance_for(id: &str, vault: &Path, port: u16) -> Instance {
+        Instance {
+            id: id.into(),
+            name: "テスト Instance".into(),
+            description: Some("Integration test, 統合".into()),
+            vault_path: vault.to_string_lossy().into_owned(),
+            listen_port: port,
+            allow_hosts: vec!["muse.example.ts.net:443".into()],
+            server_autostart: true,
+        }
+    }
+
+    fn instance_on(env: &Env, port: u16) -> Instance {
+        instance_for(INSTANCE, &env.vault, port)
+    }
+
+    /// The tray's supervisor for one instance, started with exactly the arguments the tray makes.
+    fn supervise(env: &Env, instance: Instance) -> Supervisor {
         Supervisor::spawn(
             Box::new(launcher(env)),
-            Box::new(move || Ok(settings.clone())),
+            Box::new(move || {
+                Ok(LaunchSpec {
+                    args: instance.server_args(),
+                })
+            }),
             Timings::standard(),
             RestartPolicy::standard(),
             Box::new(|_| {}),
@@ -2279,11 +2539,18 @@ mod management {
         last
     }
 
-    fn settings_on(port: u16) -> Settings {
-        Settings {
-            listen_port: port,
-            ..Settings::default()
-        }
+    fn reads(port: u16, token: &str) -> u16 {
+        raw(
+            port,
+            "POST",
+            "/mcp",
+            &[
+                ("Authorization", &format!("Bearer {token}")),
+                ("MCP-Protocol-Version", LEGACY),
+            ],
+            &call_body(1, "memocampus_get_domain_stats", &json!({"limit": 1})).to_string(),
+        )
+        .status
     }
 
     #[test]
@@ -2291,24 +2558,18 @@ mod management {
         let env = Env::new();
         env.seed();
         let port = free_port();
-        let supervisor = supervise(&env, settings_on(port));
+        let supervisor = supervise(&env, instance_on(&env, port));
         supervisor.send(Order::Start);
         let up = wait_for(&supervisor, "running", |s| s.state == ServerState::Running);
         assert_eq!(up.port, Some(port));
         // Up is all the tray knows: it does not claim the vault is readable.
         assert_eq!(up.vault, VaultStatus::Unknown);
         let pid = up.pid.unwrap();
-        let ok = raw(
-            port,
-            "POST",
-            "/mcp",
-            &[
-                ("Authorization", &format!("Bearer {}", env.token())),
-                ("MCP-Protocol-Version", LEGACY),
-            ],
-            &call_body(1, "memocampus_get_domain_stats", &json!({"limit": 1})).to_string(),
+        assert_eq!(
+            reads(port, &env.token()),
+            200,
+            "the managed server serves as any other"
         );
-        assert_eq!(ok.status, 200, "the managed server serves as any other");
 
         supervisor.send(Order::Stop);
         let stopped = wait_for(&supervisor, "stopped", |s| s.state == ServerState::Stopped);
@@ -2334,6 +2595,12 @@ mod management {
         println!("startup_context of the supervised server: {started}");
         assert_eq!(started["console_window"], false, "{started}");
         assert_eq!(started["console_processes"], 0, "{started}");
+        // The instance it was started as is the one in the settings.
+        let init = events
+            .iter()
+            .find(|e| e["event"] == "vault_init_start")
+            .unwrap();
+        assert_eq!(init["instance"], INSTANCE, "{init}");
 
         // And it starts again on the same port.
         supervisor.send(Order::Start);
@@ -2346,8 +2613,76 @@ mod management {
         });
     }
 
+    /// Issue #105, Slice 2C-6B: the real server tells the tray's supervisor, on the pipe made for
+    /// it, the generation it pinned at its start; a re-approval afterwards (a newer generation in
+    /// the approvals) never changes what it said or holds; only a new start says the new one.
     #[test]
-    fn an_unpublished_or_missing_vault_is_an_error_not_a_running_server() {
+    fn the_real_server_tells_the_supervisor_the_generation_it_pinned_and_keeps_it() {
+        let env = Env::new();
+        env.seed();
+        let id = InstanceId::parse(INSTANCE).unwrap();
+        let first = mcp_publication::admit(&env.app, &id, &env.vault)
+            .unwrap()
+            .generation;
+        let port = free_port();
+        let supervisor = supervise(&env, instance_on(&env, port));
+        supervisor.send(Order::Start);
+        let up = wait_for(&supervisor, "the generation", |s| {
+            s.state == ServerState::Running && s.generation.of(s.launch).is_some()
+        });
+        assert_eq!(up.generation.of(up.launch), Some(first.as_str()));
+        let pid = up.pid.unwrap();
+        let events = events_of(&env, pid);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "generation_notice_sent"),
+            "{events:?}"
+        );
+        // Neither the generation nor the handle is logged.
+        assert!(!env.log().contains(first.as_str()));
+        // A re-approval of the same vault: the approvals now say B; the running server said A,
+        // holds A (its reads are refused as superseded) and is still reported with A.
+        let second = approve_for(&env.app, INSTANCE, &env.vault);
+        assert_ne!(second, first.as_str());
+        std::thread::sleep(Duration::from_millis(300));
+        let later = supervisor.snapshot();
+        assert_eq!(later.pid, Some(pid));
+        assert_eq!(later.generation.of(later.launch), Some(first.as_str()));
+        let reply = post_raw(port, &env.token());
+        assert!(
+            reply.contains("mcp_approval_superseded"),
+            "the running server holds A: {reply}"
+        );
+        // Only a new start reads under B, and says B.
+        supervisor.send(Order::Restart);
+        let again = wait_for(&supervisor, "the new generation", |s| {
+            s.state == ServerState::Running
+                && s.pid.is_some_and(|new| new != pid)
+                && s.generation.of(s.launch).is_some()
+        });
+        assert_eq!(again.generation.of(again.launch), Some(second.as_str()));
+        assert_eq!(reads(port, &env.token()), 200);
+        supervisor.shutdown();
+    }
+
+    /// One tool call's raw reply body.
+    fn post_raw(port: u16, token: &str) -> String {
+        raw(
+            port,
+            "POST",
+            "/mcp",
+            &[
+                ("Authorization", &format!("Bearer {token}")),
+                ("MCP-Protocol-Version", LEGACY),
+            ],
+            &call_body(1, "memocampus_get_domain_stats", &json!({"limit": 1})).to_string(),
+        )
+        .body
+    }
+
+    #[test]
+    fn an_unapproved_or_missing_vault_is_an_error_not_a_running_server() {
         for (state, code) in [
             (Some("pending"), "vault_publication_pending"),
             (None, "vault_publication_pending"),
@@ -2355,7 +2690,7 @@ mod management {
             let env = Env::new();
             env.seed();
             publish(&env.app, &env.vault, state);
-            let supervisor = supervise(&env, settings_on(free_port()));
+            let supervisor = supervise(&env, instance_on(&env, free_port()));
             supervisor.send(Order::Start);
             let end = wait_for(&supervisor, "error", |s| {
                 matches!(s.state, ServerState::Error(_))
@@ -2366,22 +2701,26 @@ mod management {
             );
             assert_eq!(end.vault, VaultStatus::Refused(code.into()));
             assert_eq!(end.pid, None);
+            // Slice 2C-6B: a refused start says no generation.
+            assert_eq!(end.generation.of(end.launch), None);
+            assert_eq!(end.launch, None);
+            assert!(!env.log().contains("generation_notice_sent"));
         }
-        // No config.json at all: nothing is created for it.
+        // No approvals file at all: nothing is created for it.
         let env = Env::new();
-        fs::remove_file(env.app.join("config.json")).unwrap();
+        fs::remove_file(env.app.join(mcp_publication::FILE_NAME)).unwrap();
         let before: Vec<_> = fs::read_dir(&env.app)
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        let supervisor = supervise(&env, settings_on(free_port()));
+        let supervisor = supervise(&env, instance_on(&env, free_port()));
         supervisor.send(Order::Start);
         let end = wait_for(&supervisor, "error", |s| {
             matches!(s.state, ServerState::Error(_))
         });
         assert_eq!(
             end.state,
-            ServerState::Error(ErrorKind::VaultRefused("vault_not_configured".into()))
+            ServerState::Error(ErrorKind::VaultRefused("vault_publication_pending".into()))
         );
         let mut after: Vec<_> = fs::read_dir(&env.app)
             .unwrap()
@@ -2390,52 +2729,133 @@ mod management {
         let mut before = before;
         before.sort();
         after.sort();
-        // Only the diagnostic log directory may appear; no config, no vault, no token.
+        // Only the diagnostic log directory may appear; no approval, no vault, no token.
         after.retain(|name| name != "logs");
         before.retain(|name| name != "logs");
         assert_eq!(before, after);
-        assert!(!env.app.join("config.json").exists());
+        assert!(!env.app.join(mcp_publication::FILE_NAME).exists());
+        assert!(!env.app.join("mcp").exists());
     }
 
+    /// Issue #105, Slice 2B: the settings name the target, the approval decides. A target the
+    /// instance is not approved for (another file, a copy, the target of an edited settings file
+    /// after the tray restarted) is refused by the server at its start, never served; editing the
+    /// settings revokes nothing either: the approved target still runs. Another instance id with
+    /// the approved file is not approved by it.
     #[test]
-    fn a_pinned_vault_does_not_widen_what_the_server_may_read() {
+    fn only_the_target_the_instance_is_approved_for_is_ever_served_whatever_the_settings_say() {
         let env = Env::new();
         env.seed();
-        // The pinned file is the active, confirmed vault: it runs.
-        let port = free_port();
-        let supervisor = supervise(
-            &env,
-            Settings {
-                listen_port: port,
-                vault_mode: VaultMode::Pinned,
-                pinned_vault_path: Some(env.vault.to_string_lossy().into_owned()),
-                ..Settings::default()
-            },
-        );
-        supervisor.send(Order::Start);
-        wait_for(&supervisor, "running", |s| s.state == ServerState::Running);
-        supervisor.shutdown();
-
-        // Another file that is not the active vault is refused, however it is pinned.
         let other = env.dir.join("other.sqlite3");
         fs::copy(&env.vault, &other).unwrap();
-        let supervisor = supervise(
-            &env,
-            Settings {
-                listen_port: free_port(),
-                vault_mode: VaultMode::Pinned,
-                pinned_vault_path: Some(other.to_string_lossy().into_owned()),
-                ..Settings::default()
-            },
+        for (id, vault) in [(INSTANCE, other.as_path()), (SECOND, env.vault.as_path())] {
+            let port = free_port();
+            let supervisor = supervise(&env, instance_for(id, vault, port));
+            supervisor.send(Order::Start);
+            let end = wait_for(&supervisor, "error", |s| {
+                matches!(s.state, ServerState::Error(_))
+            });
+            assert_eq!(
+                end.state,
+                ServerState::Error(ErrorKind::VaultRefused("vault_publication_pending".into())),
+                "{id} {vault:?}"
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                matches!(supervisor.snapshot().state, ServerState::Error(_)),
+                "a refusal is not retried"
+            );
+            assert!(
+                TcpStream::connect(("127.0.0.1", port)).is_err(),
+                "never listened"
+            );
+            supervisor.shutdown();
+        }
+        assert!(
+            !token_path(&env.app, SECOND).exists(),
+            "no token for an instance without an approval"
         );
+        // The approved target, unchanged by any of that, still runs.
+        let port = free_port();
+        let supervisor = supervise(&env, instance_on(&env, port));
         supervisor.send(Order::Start);
-        let end = wait_for(&supervisor, "error", |s| {
-            matches!(s.state, ServerState::Error(_))
+        wait_for(&supervisor, "running", |s| s.state == ServerState::Running);
+        assert_eq!(reads(port, &env.token()), 200);
+        supervisor.shutdown();
+    }
+
+    /// The tray's arguments reach the server intact: a target whose path has a space and Japanese
+    /// letters, a name and a description of the same kind, an extra Host name.
+    #[test]
+    fn a_target_path_with_spaces_and_japanese_reaches_the_server_as_it_is() {
+        let env = Env::new();
+        env.seed();
+        let folder = env.dir.join("My Vaults").join("日本語 フォルダ");
+        fs::create_dir_all(&folder).unwrap();
+        let vault = folder.join("個人 vault.sqlite3");
+        fs::copy(&env.vault, &vault).unwrap();
+        approve_for(&env.app, SECOND, &vault);
+        let port = free_port();
+        let supervisor = supervise(&env, instance_for(SECOND, &vault, port));
+        supervisor.send(Order::Start);
+        let up = wait_for(&supervisor, "running", |s| s.state == ServerState::Running);
+        assert_eq!(up.port, Some(port));
+        assert_eq!(reads(port, &env.token_of(SECOND)), 200);
+        // The extra Host name was taken as an argument: it is accepted, another one is not.
+        let through = |host: &str| {
+            raw(
+                port,
+                "POST",
+                "/mcp",
+                &[
+                    ("Host", host),
+                    ("Authorization", &format!("Bearer {}", env.token_of(SECOND))),
+                    ("MCP-Protocol-Version", LEGACY),
+                ],
+                &call_body(1, "memocampus_get_domain_stats", &json!({"limit": 1})).to_string(),
+            )
+            .status
+        };
+        assert_eq!(through("muse.example.ts.net:443"), 200);
+        assert_eq!(through("other.example.net:443"), 403);
+        supervisor.shutdown();
+    }
+
+    /// Two instances, as the tray runs them: two supervisors, two servers, two ports, two tokens.
+    /// Stopping one leaves the other serving.
+    #[test]
+    fn two_instances_run_side_by_side_and_stop_independently() {
+        let env = Env::new();
+        env.seed();
+        // The same vault may be approved for two instances: each has its own approval and token.
+        approve_for(&env.app, SECOND, &env.vault);
+        let (one, two) = (free_port(), free_port());
+        let first = supervise(&env, instance_for(INSTANCE, &env.vault, one));
+        let second = supervise(&env, instance_for(SECOND, &env.vault, two));
+        first.send(Order::Start);
+        second.send(Order::Start);
+        let a = wait_for(&first, "the first running", |s| {
+            s.state == ServerState::Running
         });
-        assert_eq!(
-            end.state,
-            ServerState::Error(ErrorKind::VaultRefused("vault_not_active".into()))
-        );
+        let b = wait_for(&second, "the second running", |s| {
+            s.state == ServerState::Running
+        });
+        assert_ne!(a.pid, b.pid);
+        assert_ne!(env.token_of(INSTANCE), env.token_of(SECOND));
+        assert_eq!(reads(one, &env.token_of(INSTANCE)), 200);
+        assert_eq!(reads(two, &env.token_of(SECOND)), 200);
+        // Each token is its own instance's only.
+        assert_eq!(reads(one, &env.token_of(SECOND)), 401);
+        first.send(Order::Stop);
+        wait_for(&first, "the first stopped", |s| {
+            s.state == ServerState::Stopped
+        });
+        assert!(TcpStream::connect(("127.0.0.1", one)).is_err());
+        assert_eq!(second.snapshot().state, ServerState::Running);
+        assert_eq!(second.snapshot().pid, b.pid);
+        assert_eq!(reads(two, &env.token_of(SECOND)), 200);
+        second.shutdown();
+        first.shutdown();
     }
 
     #[test]
@@ -2444,7 +2864,7 @@ mod management {
         env.seed();
         let holder = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = holder.local_addr().unwrap().port();
-        let supervisor = supervise(&env, settings_on(port));
+        let supervisor = supervise(&env, instance_on(&env, port));
         supervisor.send(Order::Start);
         let end = wait_for(&supervisor, "error", |s| {
             matches!(s.state, ServerState::Error(_))
@@ -2476,7 +2896,7 @@ mod management {
         // Another server of the same program holds the port (this is "the user's own" server).
         let outsider = Server::start(&env, "127.0.0.1:0");
         let port = outsider.port;
-        let supervisor = supervise(&env, settings_on(port));
+        let supervisor = supervise(&env, instance_on(&env, port));
         supervisor.send(Order::Start);
         let end = wait_for(&supervisor, "error", |s| {
             matches!(s.state, ServerState::Error(_))
@@ -2503,11 +2923,12 @@ mod management {
     /// to be killed. It does nothing unless the parent test sets its variables.
     #[test]
     fn the_stand_in_tray_process_for_the_orphan_test() {
-        let (Ok(app), Ok(local), Ok(port), Ok(info)) = (
+        let (Ok(app), Ok(local), Ok(port), Ok(info), Ok(vault)) = (
             std::env::var("MEMOCAMPUS_TEST_TRAY_APP"),
             std::env::var("MEMOCAMPUS_TEST_TRAY_LOCAL"),
             std::env::var("MEMOCAMPUS_TEST_TRAY_PORT"),
             std::env::var("MEMOCAMPUS_TEST_TRAY_INFO"),
+            std::env::var("MEMOCAMPUS_TEST_TRAY_VAULT"),
         ) else {
             return;
         };
@@ -2517,10 +2938,14 @@ mod management {
             ("LOCALAPPDATA".into(), Some(local.into())),
             ("MEMOCAMPUS_DB".into(), None),
         ];
-        let settings = settings_on(port.parse().unwrap());
+        let instance = instance_for(INSTANCE, Path::new(&vault), port.parse().unwrap());
         let supervisor = Supervisor::spawn(
             Box::new(launcher),
-            Box::new(move || Ok(settings.clone())),
+            Box::new(move || {
+                Ok(LaunchSpec {
+                    args: instance.server_args(),
+                })
+            }),
             Timings::standard(),
             RestartPolicy::standard(),
             Box::new(|_| {}),
@@ -2548,6 +2973,7 @@ mod management {
             .env("MEMOCAMPUS_TEST_TRAY_LOCAL", env.dir.join("localappdata"))
             .env("MEMOCAMPUS_TEST_TRAY_PORT", port.to_string())
             .env("MEMOCAMPUS_TEST_TRAY_INFO", &info)
+            .env("MEMOCAMPUS_TEST_TRAY_VAULT", &env.vault)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

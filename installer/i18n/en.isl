@@ -21,7 +21,8 @@ McOpenStorePage=Open Memocampus in the Chrome Web Store (you add the extension y
 
 ; Before anything is installed (PrepareToInstall) and before an uninstall (InitializeUninstall).
 McInvalidExtensionId=This installer was built with an invalid Chrome extension id.
-McTrayStillRunning=Memocampus is still running and did not quit in time. Nothing was changed.%n%nQuit Memocampus from its tray icon: right-click the icon and select "終了" (Quit). Wait a moment, and run this again.
+McTrayStillRunning=Memocampus did not confirm a clean quit. It may still be running, its quit may be incomplete, or the exit result may be unknown. Nothing was changed.%n%nQuit Memocampus from its tray icon: right-click the icon and select "終了" (Quit). Wait a moment, and run this again.
+McExistingInstall=Memocampus program files from an existing or incomplete installation remain:%n%n%1%nVersion 0.2.0 requires a clean install. Uninstall the existing version first, then run Setup again. Your Vaults, keys and other user data are stored separately and are not removed by this installer.
 ; %1 the file names, one per line.
 McFilesInUse=These Memocampus files are still in use by another program:%n%n%1%nSetup does not close other programs. Close AI clients that use Memocampus (for example an MCP client) and Chrome windows that use the Memocampus extension, then run this again. Nothing was changed.
 

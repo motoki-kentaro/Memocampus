@@ -44,7 +44,8 @@ mod visible_images;
 mod visible_set;
 mod visible_thumbnail;
 
-use memocampus_native_host::active_vault::{self, Admitted, GateError, VaultMode};
+use memocampus_native_host::active_vault::VaultMode;
+use memocampus_native_host::mcp_publication::{self, Admitted, GateError, Generation, InstanceId};
 
 use memocampus_native_host::policy::CompiledPolicy;
 use memocampus_native_host::policy_store::{PolicyStore, StoreError};
@@ -82,17 +83,18 @@ pub enum VisibleError {
     NotFound,
     /// A cursor this store did not issue, or not in the form it issues.
     InvalidCursor,
-    // --- Publication gate (Issue #51, B0): checked before anything is read. ---
-    /// No active vault is configured.
-    VaultNotConfigured,
-    /// `config.json` is damaged or of an unknown version.
-    ConfigInvalid,
-    /// A fixed-path store whose file is not the active vault.
-    VaultNotActive,
-    /// The active vault is not (or no longer) approved for MCP.
+    // --- Publication gate (Issue #51, B0; Issue #105, Slice 2A): checked before anything is read. ---
+    /// The approvals file (`mcp-publications.json`) is damaged or of an unknown version.
+    PublicationsInvalid,
+    /// The target vault is not (or no longer) approved for this instance: no approval, another
+    /// vault's, or one for another file at its path.
     VaultPublicationPending,
-    /// The active vault or its approval changed during the read; nothing of it is returned.
+    /// The target vault or its approval changed during the read; nothing of it is returned.
     VaultSwitched,
+    /// Round 1, F-03: the instance's approval is not the one this store (its server process) was
+    /// made under: re-approved, or approved again after a revocation. Final for this store; only a
+    /// new server, started under the new approval, reads.
+    ApprovalSuperseded,
     // --- Vault mode (B0-4). ---
     /// The file contradicts the mode the config records (plain SQLite in encrypted mode, or no
     /// SQLite header in plain mode). Never taken for damage, never resolved by switching modes.
@@ -125,11 +127,10 @@ impl VisibleError {
             Self::VisibleSetFailed => "visible_set_failed",
             Self::NotFound => "not_found",
             Self::InvalidCursor => "invalid_cursor",
-            Self::VaultNotConfigured => "vault_not_configured",
-            Self::ConfigInvalid => "config_invalid",
-            Self::VaultNotActive => "vault_not_active",
+            Self::PublicationsInvalid => "mcp_publications_invalid",
             Self::VaultPublicationPending => "vault_publication_pending",
             Self::VaultSwitched => "vault_switched",
+            Self::ApprovalSuperseded => "mcp_approval_superseded",
             Self::VaultModeMismatch => "vault_mode_mismatch",
             Self::VaultEncryptionUnsupported => "vault_encryption_unsupported",
             Self::VaultLocked => "vault_locked",
@@ -143,11 +144,11 @@ impl VisibleError {
 impl From<GateError> for VisibleError {
     fn from(error: GateError) -> Self {
         match error {
-            GateError::NotConfigured => Self::VaultNotConfigured,
-            GateError::ConfigInvalid => Self::ConfigInvalid,
+            GateError::Invalid => Self::PublicationsInvalid,
             GateError::Unavailable | GateError::VaultMissing => Self::VaultUnavailable,
-            GateError::NotActive => Self::VaultNotActive,
-            GateError::PublicationPending => Self::VaultPublicationPending,
+            GateError::NotApproved => Self::VaultPublicationPending,
+            GateError::Superseded => Self::ApprovalSuperseded,
+            GateError::NotLocal => Self::VaultUnsupported,
             GateError::Switched => Self::VaultSwitched,
         }
     }
@@ -334,10 +335,15 @@ pub(crate) struct Target {
 
 /// Which vault a store reads.
 enum Source {
-    /// The active vault `config.json` names now, resolved for every read (the default for MCP).
-    Active,
-    /// A fixed path, accepted only while it is the active vault file itself.
-    Pinned(PathBuf),
+    /// Issue #105, Slice 2A: the target vault of one MCP instance, fixed for the store's life, read
+    /// only while that instance's approval names this very file, at the generation the store was
+    /// made under (`mcp_publication::admit_pinned`; Round 1, F-03). Never a Chrome profile's active
+    /// vault, never the config.json of an earlier version. Nothing here ever changes `generation`.
+    Target {
+        instance: InstanceId,
+        path: PathBuf,
+        generation: Generation,
+    },
     /// This crate's tests only: a vault read without the publication gate.
     #[cfg(test)]
     Ungated(PathBuf, VaultMode, Option<VaultId>),
@@ -345,40 +351,57 @@ enum Source {
 
 pub struct VisibleStore {
     source: Source,
-    /// The global application directory: `config.json` and the policy, independent of the vault.
+    /// The global application directory: the policy and the MCP approvals, independent of the vault.
     app_dir: PathBuf,
     policy: PolicyStore,
     id_key: IdKey,
 }
 
 impl VisibleStore {
-    /// Reads whatever vault `app_dir/config.json` names as active and publishes (Issue #51 I1, I2):
-    /// every read passes the publication gate again, so a switch, a pending vault or a replaced
-    /// file is never read. `app_dir` also holds the global `policy.json`.
-    pub fn follow_active(app_dir: PathBuf) -> Result<Self, VisibleError> {
+    /// Issue #105, Slice 2A: reads `vault` for the MCP instance `instance`, and only while that
+    /// instance's approval in `app_dir` names this very file (same canonical path, same identity,
+    /// in its recorded mode) **at `generation`**, the generation the server admitted it under when
+    /// it started (Round 1, F-03): the store is bound to it for its whole life, and another
+    /// generation (a re-approval, an approval after a revocation) is `ApprovalSuperseded` for it.
+    /// Every read passes the gate before and after, so a revocation, a re-approval, another target
+    /// or a replaced file is never read. `app_dir` also holds the global `policy.json`.
+    pub fn target(
+        app_dir: PathBuf,
+        instance: InstanceId,
+        vault: PathBuf,
+        generation: Generation,
+    ) -> Result<Self, VisibleError> {
         let policy =
             PolicyStore::new(app_dir.clone()).map_err(|_| VisibleError::PolicyUnavailable)?;
-        Ok(Self::with_policy(Source::Active, app_dir, policy))
+        Ok(Self::with_policy(
+            Source::Target {
+                instance,
+                path: vault,
+                generation,
+            },
+            app_dir,
+            policy,
+        ))
     }
 
-    /// Reads only `vault`, and only while it is the active vault with a confirmed publication
-    /// (`vault_not_active` otherwise). For diagnostics and clients started with a path.
-    pub fn pinned(vault: PathBuf, app_dir: PathBuf) -> Result<Self, VisibleError> {
-        let policy =
-            PolicyStore::new(app_dir.clone()).map_err(|_| VisibleError::PolicyUnavailable)?;
-        Ok(Self::with_policy(Source::Pinned(vault), app_dir, policy))
-    }
-
-    /// The application directory `%LOCALAPPDATA%\Memocampus` (or `MEMOCAMPUS_APP_DIR`): pinned
-    /// to `vault` if given, else following the active vault.
-    pub fn from_process(vault: Option<PathBuf>) -> Result<Self, VisibleError> {
+    /// `target` in the application directory `%LOCALAPPDATA%\Memocampus` (or
+    /// `MEMOCAMPUS_APP_DIR`), as the MCP server reads it.
+    pub fn from_process(
+        instance: InstanceId,
+        vault: PathBuf,
+        generation: Generation,
+    ) -> Result<Self, VisibleError> {
         let policy = PolicyStore::from_process().map_err(|_| VisibleError::PolicyUnavailable)?;
         let app_dir = policy.app_dir().to_path_buf();
-        let source = match vault {
-            Some(vault) => Source::Pinned(vault),
-            None => Source::Active,
-        };
-        Ok(Self::with_policy(source, app_dir, policy))
+        Ok(Self::with_policy(
+            Source::Target {
+                instance,
+                path: vault,
+                generation,
+            },
+            app_dir,
+            policy,
+        ))
     }
 
     /// This crate's tests: `vault` without the publication gate, as a plain vault.
@@ -430,27 +453,27 @@ impl VisibleStore {
         }
     }
 
-    fn pinned_path(&self) -> Option<&std::path::Path> {
-        match &self.source {
-            Source::Pinned(path) => Some(path),
-            _ => None,
-        }
-    }
-
     /// The publication gate: the vault to open now, and what admitted it.
     fn admit(&self) -> Result<(Target, Option<Admitted>), VisibleError> {
-        #[cfg(test)]
-        if let Source::Ungated(path, mode, vault_id) = &self.source {
-            let target = Target {
-                path: path.clone(),
-                mode: *mode,
-                token: None,
-                vault_id: *vault_id,
-                app_dir: self.app_dir.clone(),
-            };
-            return Ok((target, None));
-        }
-        let admitted = active_vault::admit(&self.app_dir, self.pinned_path())?;
+        let (instance, path, generation) = match &self.source {
+            Source::Target {
+                instance,
+                path,
+                generation,
+            } => (instance, path, generation),
+            #[cfg(test)]
+            Source::Ungated(path, mode, vault_id) => {
+                let target = Target {
+                    path: path.clone(),
+                    mode: *mode,
+                    token: None,
+                    vault_id: *vault_id,
+                    app_dir: self.app_dir.clone(),
+                };
+                return Ok((target, None));
+            }
+        };
+        let admitted = mcp_publication::admit_pinned(&self.app_dir, instance, path, generation)?;
         let target = Target {
             path: admitted.path.clone(),
             mode: admitted.mode,
@@ -461,14 +484,15 @@ impl VisibleStore {
         Ok((target, Some(admitted)))
     }
 
-    /// After a read: the gate still admits the very same vault, else the read is discarded.
+    /// After a read: the gate still admits the very same vault under the very same approval
+    /// (generation included), else the read is discarded.
     fn still_admitted(&self, admitted: &Option<Admitted>) -> Result<(), VisibleError> {
-        match admitted {
-            Some(admitted) => {
-                active_vault::still_admitted(&self.app_dir, self.pinned_path(), admitted)
+        match (admitted, &self.source) {
+            (Some(admitted), Source::Target { instance, path, .. }) => {
+                mcp_publication::still_admitted(&self.app_dir, instance, path, admitted)
                     .map_err(VisibleError::from)
             }
-            None => Ok(()),
+            _ => Ok(()),
         }
     }
 

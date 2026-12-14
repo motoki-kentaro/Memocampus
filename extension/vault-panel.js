@@ -6,7 +6,6 @@ import { messageTable, t } from "./i18n.js";
 import {
   BACKUP_FORMAT_NOTE,
   CONVERT_TEXT,
-  PUBLICATION_NOTE,
   backupFormat,
   checkBackupPassword,
   checkSpell,
@@ -17,7 +16,6 @@ import {
   describeConverted,
   describeSpellProblem,
   describePolicyCopy,
-  describePublication,
   describeReasons,
   describeRestorePending,
   describeRestoreSource,
@@ -31,7 +29,6 @@ import {
   vaultRequest,
 } from "./vault-client.js";
 
-const PUBLICATION_TYPES = new Set(["vault_publication_confirm", "vault_publication_revoke"]);
 /** Requests that may open a Windows dialog when no path is given. */
 const DIALOG_TYPES = new Set(["vault_create", "vault_open", "vault_backup", "vault_create_encrypted", "vault_recover", "vault_restore_inspect", "vault_restore", "vault_convert_start"]);
 /** Issue #51 Slice C: the steps that end a restore. */
@@ -80,16 +77,7 @@ export function createVaultPanel({ send, onVaultChanged, reveal = () => {}, onSt
   const approveButton = $("#vault-approve");
   const approveCancel = $("#vault-approve-cancel");
   const messageText = $("#vault-message");
-  // MCP publication of the vault shown (Issue #51): decided here, never through MCP.
-  const publicationBox = $("#vault-publication");
-  const publicationState = $("#vault-publication-state");
-  const publicationNote = $("#vault-publication-note");
-  const publicationConfirm = $("#vault-publication-confirm");
-  const publicationRevoke = $("#vault-publication-revoke");
-  const publicationReview = $("#vault-publication-review");
-  const publicationReviewTitle = $("#vault-publication-review-title");
-  const publicationApprove = $("#vault-publication-approve");
-  const publicationCancel = $("#vault-publication-cancel");
+  $("#vault-mcp-approval-note").textContent = t("vaultMcpApprovalTrayNote");
   $("#vault-note").textContent = texts.LOCATION_NOTE;
   // Issue #51: encryption choice, the Recovery Spell (ふっかつのじゅもん) shown once, and recovery.
   const encryptionBox = $("#vault-encryption");
@@ -171,7 +159,7 @@ export function createVaultPanel({ send, onVaultChanged, reveal = () => {}, onSt
   $("#vault-spell-note").textContent = texts.SPELL_NOTE;
   $("#vault-spell-check-title").textContent = texts.SPELL_CHECK_TITLE;
 
-  const actionButtons = [createDefault, createPick, openPick, backupPick, restorePick, convertPick, reissuePick, publicationConfirm, publicationRevoke, publicationApprove, ...document.querySelectorAll("[data-manual]")];
+  const actionButtons = [createDefault, createPick, openPick, backupPick, restorePick, convertPick, reissuePick, ...document.querySelectorAll("[data-manual]")];
   const creationButtons = [createDefault, createPick, openPick, document.querySelector('[data-manual="vault_create"]'), document.querySelector('[data-manual="vault_open"]')];
   // The spell lives only here, in this page's memory, until the creation ends; it is never stored
   // (no chrome.storage, no queue, no log) and no request asks the host for it again.
@@ -205,9 +193,6 @@ export function createVaultPanel({ send, onVaultChanged, reveal = () => {}, onSt
       createDefault.disabled = status.defaultExists === true;
       backupPick.disabled = !backupSource();
       document.querySelector('[data-manual="vault_backup"]').disabled = !backupSource();
-      publicationConfirm.disabled = !backupSource() || status.publication !== "pending";
-      publicationApprove.disabled = publicationConfirm.disabled;
-      publicationRevoke.disabled = !backupSource() || status.publication !== "confirmed";
     }
     // No other vault is created or opened while a creation waits for its spell confirmation.
     const creationOpen = Boolean(onboarding) || Boolean(status?.creationPending);
@@ -287,7 +272,7 @@ export function createVaultPanel({ send, onVaultChanged, reveal = () => {}, onSt
     return encryptedChosen() ? "vault_create_encrypted" : "vault_create";
   }
 
-  /** The vault a backup or a publication decision is about: the one shown, if it is ready and named by a token. */
+  /** The vault a backup is about: the one shown, if it is ready and named by a token. */
   function backupSource() {
     if (status?.state !== "ready" || typeof status.vaultToken !== "string" || !/^[0-9a-f]{64}$/.test(status.vaultToken)) return null;
     return { vaultPath: status.vaultPath, vaultToken: status.vaultToken };
@@ -320,19 +305,6 @@ export function createVaultPanel({ send, onVaultChanged, reveal = () => {}, onSt
       verdictText.textContent = location.verdict === "needs_approval" && status.locationApproved ? t("vaultVerdictApproved", verdict) : verdict;
       fillList(reasonsList, describeReasons(location.reasons));
     }
-
-    const publication = status?.publication;
-    // Hidden for an older host (no field) and wherever MCP cannot read anything (null).
-    publicationBox.hidden = publication !== "confirmed" && publication !== "pending";
-    if (!publicationBox.hidden) {
-      publicationBox.dataset.state = publication;
-      publicationState.textContent = describePublication(status);
-      const usable = status.state === "ready";
-      publicationNote.textContent = publication === "pending" && !usable ? `${PUBLICATION_NOTE.pending}\n${PUBLICATION_NOTE.unusable}` : PUBLICATION_NOTE[publication];
-      publicationConfirm.hidden = publication !== "pending" || !usable;
-      publicationRevoke.hidden = publication !== "confirmed";
-    }
-    if (publication !== "pending") publicationReview.hidden = true;
 
     encryptionBox.hidden = !status?.managementEnabled;
     backupNote.textContent = BACKUP_FORMAT_NOTE[backupFormat(status?.mode, protection())];
@@ -433,8 +405,6 @@ export function createVaultPanel({ send, onVaultChanged, reveal = () => {}, onSt
     }
     if (type === "vault_restore_activate") return t("vaultRestoreActivated", String(response.path));
     if (type === "vault_restore_discard") return t("vaultRestoreDiscarded");
-    if (type === "vault_publication_confirm") return t("vaultPublicationApproved");
-    if (type === "vault_publication_revoke") return t("vaultPublicationRevoked");
     if (type === "vault_create") return t("vaultCreated", String(response.path));
     if (type === "vault_create_encrypted_commit") return t("vaultEncryptedCreated", String(response.path));
     if (type === "vault_create_encrypted_cancel") return t("vaultCreationDiscarded");
@@ -447,20 +417,17 @@ export function createVaultPanel({ send, onVaultChanged, reveal = () => {}, onSt
 
   async function run(type, params = {}) {
     if (busy) return;
-    // A backup (Issue #48) and a publication decision (Issue #51) name the vault shown: the host
-    // refuses them if another vault is active.
-    const isPublication = PUBLICATION_TYPES.has(type);
-    const namesShown = NAMES_SHOWN_TYPES.has(type) || isPublication;
+    // A backup or conversion names the vault shown: the host refuses it if another vault is active.
+    const namesShown = NAMES_SHOWN_TYPES.has(type);
     const source = namesShown ? backupSource() : null;
     if (namesShown && !source) {
-      setMessage(t(isPublication ? "vaultPublicationSourceUnknown" : type === "vault_convert_start" ? "vaultConvertSourceUnknown" : "vaultBackupSourceUnknown"));
+      setMessage(t(type === "vault_convert_start" ? "vaultConvertSourceUnknown" : "vaultBackupSourceUnknown"));
       await refresh();
       return;
     }
     if (source) params = { ...params, expectedVaultToken: source.vaultToken };
     busy = true;
     approvalBox.hidden = true;
-    publicationReview.hidden = true;
     pendingApproval = null;
     updateButtons();
     const usesDialog = DIALOG_TYPES.has(type) && !params.path && !params.directory && !params.useDefault;
@@ -516,7 +483,7 @@ export function createVaultPanel({ send, onVaultChanged, reveal = () => {}, onSt
       setMessage(successMessage(type, response));
       if (response.status) showStatus(response.status);
       const unchanged = ["vault_backup", "vault_create_encrypted_cancel", "vault_restore_discard", "vault_convert_keep", "vault_convert_discard"];
-      if (!isPublication && !unchanged.includes(type)) onVaultChanged();
+      if (!unchanged.includes(type)) onVaultChanged();
     } catch (error) {
       const response = error instanceof SearchError ? error.response : null;
       if (type === "vault_create_encrypted_commit" && (error.code === "vault_creation_not_pending" || error.code === "vault_creation_damaged")) clearOnboarding();
@@ -529,10 +496,8 @@ export function createVaultPanel({ send, onVaultChanged, reveal = () => {}, onSt
         setMessage(`${error.message}\n${t("vaultRecoverableHint")}`);
         startRecovery(response.path);
       } else if (source && error.code === "vault_switched") {
-        const switched = isPublication ? "vaultSwitchedPublication" : type === "vault_convert_start" ? "vaultSwitchedConvert" : "vaultSwitchedBackup";
+        const switched = type === "vault_convert_start" ? "vaultSwitchedConvert" : "vaultSwitchedBackup";
         setMessage(t(switched, String(source.vaultPath)));
-      } else if (isPublication && typeof error.code === "string" && error.code.startsWith("policy_")) {
-        setMessage(t("vaultPublicationPolicyUnreadable"));
       } else if (error.code === "location_needs_approval" && response?.path) {
         setMessage("");
         showApproval(type, params, response);
@@ -833,21 +798,6 @@ export function createVaultPanel({ send, onVaultChanged, reveal = () => {}, onSt
     pendingApproval = null;
     setMessage(t("vaultCancelled"));
   });
-  // Confirming takes two steps: what publishing means and which vault, then the approval itself.
-  publicationConfirm.addEventListener("click", () => {
-    const source = backupSource();
-    if (busy || !source || status?.publication !== "pending") return;
-    publicationReviewTitle.textContent = `${texts.PUBLICATION_REVIEW}\n${t("vaultTargetLine", String(source.vaultPath))}`;
-    publicationReview.hidden = false;
-    publicationApprove.focus();
-  });
-  publicationApprove.addEventListener("click", () => void run("vault_publication_confirm"));
-  publicationCancel.addEventListener("click", () => {
-    publicationReview.hidden = true;
-    setMessage(t("vaultPublicationCancelled"));
-  });
-  publicationRevoke.addEventListener("click", () => void run("vault_publication_revoke"));
-
   return {
     refresh,
     open: reveal,

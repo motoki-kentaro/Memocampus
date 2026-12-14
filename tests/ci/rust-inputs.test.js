@@ -53,12 +53,18 @@ test("no file a crate reads can be changed by a pull request that skips Rust", (
 test("the files outside the crates that they read are the reviewed ones", () => {
   const external = [...new Set(scan.external.map((e) => `${e.kind} ${e.target}`))].sort();
   assert.deepEqual(external, [
+    // The product icon tray/build.rs embeds in memocampus-tray.exe (and its test compares byte for byte).
+    "build-read assets/memocampus.ico",
+    "build-rerun assets/memocampus.ico",
     // include_str!: product data (native-host/src/policy.rs) and test inputs.
     "include_str docs/issue-025-policy-engine.md",
     "include_str extension/policy-builtins.json",
     "include_str extension/policy-defaults.json",
     "include_str tests/page-metadata/vectors.json",
     "include_str tests/privacy/vectors.json",
+    // The same icon: tray/build.rs names it, tray/tests/exe_icon.rs reads it from CARGO_MANIFEST_DIR.
+    "literal assets/memocampus.ico",
+    "manifest-dir assets/memocampus.ico",
     // Cargo path dependencies (mcp-server -> visible-store, tray, native-host; visible-store -> native-host).
     "toml-path native-host",
     "toml-path tray",
@@ -94,8 +100,25 @@ const REVIEWED = [
   ["native-host/src/policy/tests.rs", "dotdot-literal", "/x/../private/a", "a URL path"],
   ["native-host/src/policy/tests.rs", "dotdot-literal", "example.com/a/../b", "a URL rule pattern"],
   ["native-host/src/policy/tests.rs", "dotdot-literal", "example.com/a/*.png/..", "a URL rule pattern"],
+  // The longer literal first: a reviewed entry matches every text it begins.
+  ["native-host/src/profile_scope.rs", "dotdot-literal", "../profiles/3f2504e0-4f89-41d3-9a0c-0305e82c3301", "a hostile profile scope the parser must refuse (Issue #105)"],
+  ["native-host/src/profile_scope.rs", "dotdot-literal", "..", "a hostile profile scope the parser must refuse (Issue #105)"],
+  ["native-host/src/profile_scope.rs", "dotdot-literal", "3f2504e0-4f89-41d3-9a0c-0305e82c3301/..", "a hostile profile scope the parser must refuse (Issue #105)"],
+  ["native-host/tests/profile_scope.rs", "dotdot-literal", "../{SCOPE}", "a hostile profile scope the host must refuse (Issue #105)"],
+  ["native-host/tests/profile_scope.rs", "dotdot-literal", "{SCOPE}\\..", "a hostile profile scope the host must refuse (Issue #105)"],
+  ["native-host/tests/profile_scope.rs", "dotdot-literal", "..\\..\\Windows", "a hostile profile scope the host must refuse (Issue #105)"],
   ["native-host/src/secure_vault/container/tests.rs", "dotdot-literal", "../../etc", "a hostile vault id the container must refuse"],
   ["native-host/src/secure_vault/container/tests.rs", "dotdot-literal", "../evil", "a hostile section kind the container must refuse"],
+  // Issue #105, Slice 2A: hostile MCP instance ids the parsers must refuse (the longer literals first).
+  ["mcp-server/src/main.rs", "dotdot-literal", "..\\0f8fad5b-d9cb-469f-a165-70867728950e", "a hostile instance id the server must refuse"],
+  ["mcp-server/src/main.rs", "dotdot-literal", "..", "a hostile instance id the server must refuse"],
+  ["mcp-server/src/main.rs", "dotdot-literal", "0f8fad5b-d9cb-469f-a165-70867728950e/..", "a hostile instance id the server must refuse"],
+  ["mcp-server/tests/instances.rs", "dotdot-literal", "../x", "a hostile instance id the server must refuse"],
+  ["native-host/src/mcp_publication.rs", "dotdot-literal", "../0f8fad5b-d9cb-469f-a165-70867728950e", "a hostile instance id the parser must refuse"],
+  ["native-host/src/mcp_publication.rs", "dotdot-literal", "../x", "a hostile instance id in an approvals file, refused"],
+  ["native-host/src/mcp_publication.rs", "dotdot-literal", "..", "a hostile instance id the parser must refuse"],
+  ["native-host/src/mcp_publication.rs", "dotdot-literal", "0f8fad5b-d9cb-469f-a165-70867728950e\\..", "a hostile instance id the parser must refuse"],
+  ["native-host/src/mcp_admin_tests.rs", "dotdot-literal", "..", "an invalid instance id the management parser must refuse"],
   ["page-extract/tests/integration.rs", "manifest-dir-dynamic", "page-extract/tests/fixtures/chrome then .join(name)", "fixture(name): names are literals in this crate (checked below)"],
   ["page-extract/tests/quality.rs", "manifest-dir-dynamic", "page-extract/tests/fixtures/chrome then .join(name)", "fixture(name): names are literals in this crate (checked below)"],
   ["page-extract/tests/tokenizer.rs", "manifest-dir-dynamic", "page-extract/tests/fixtures/chrome then .join(name)", "fixture(name): names are literals in this crate (checked below)"],

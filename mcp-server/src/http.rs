@@ -7,7 +7,8 @@
 //!   names this server (`127.0.0.1:<port>` or `localhost:<port>`, against DNS rebinding, or exactly
 //!   one of the `--allow-host` names with its port, none by default); a request
 //!   carrying `Origin` is refused with 403 (no browser origin is allowed, and no CORS header is ever
-//!   sent); `Authorization: Bearer <token>` matches (`token`), otherwise 401 before any tool runs.
+//!   sent); `Authorization: Bearer <token>` matches this instance's token, still in its file
+//!   (`token`), otherwise 401 before any tool runs.
 //! - rmcp then applies the protocol itself: Accept / Content-Type, `MCP-Protocol-Version`, the
 //!   2026-07-28 header and `_meta` checks, JSON-RPC errors. It is configured statelessly: no
 //!   `MCP-Session-Id`, GET and DELETE answer 405, and each request is answered with one JSON object.
@@ -255,7 +256,10 @@ impl Gate {
         let (Some(value), None) = (values.next(), values.next()) else {
             return false;
         };
+        // Issue #105, Slice 2A: and the instance's token file still holds that token (not deleted or
+        // replaced since the start), so a revoked credential is refused at once.
         token::bearer(value.as_bytes()).is_some_and(|presented| self.token.matches(presented))
+            && self.token.is_current()
     }
 
     /// The response, and what the gate decided (for the log).

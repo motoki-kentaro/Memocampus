@@ -49,7 +49,12 @@ pub enum Head {
 }
 
 pub fn read_head(path: &Path) -> io::Result<Head> {
-    let mut file = File::open(path)?;
+    head_of(&mut File::open(path)?)
+}
+
+/// `read_head` of a file already open (Issue #105, Slice 2C-5: so the head, the length and the
+/// file's identity can all be taken from one handle), read from its current position.
+pub fn head_of(file: &mut impl Read) -> io::Result<Head> {
     let mut head = [0u8; 16];
     let mut read = 0;
     while read < head.len() {
@@ -71,8 +76,12 @@ pub fn read_head(path: &Path) -> io::Result<Head> {
 /// before it is opened with its key (its first bytes are random), so this is what still tells a
 /// short or odd-sized junk file from a vault this user may recover.
 pub fn plausible_size(path: &Path) -> bool {
-    fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.len() >= 512 && meta.len() % 512 == 0)
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && plausible_len(meta.len()))
+}
+
+/// `plausible_size` of a length already known.
+pub fn plausible_len(len: u64) -> bool {
+    len >= 512 && len.is_multiple_of(512)
 }
 
 /// True when this connection's engine is SQLCipher.

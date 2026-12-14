@@ -11,20 +11,20 @@ import { createPageClient } from "../../extension/page-client.js";
 import { createPagePanel } from "../../extension/page-panel.js";
 import { captureAndUploadPage } from "../../extension/page-upload.js";
 import { createDocument,settle } from "./fake-dom.js";
-import { seedLegacyPolicy,startMcp,confirmPublication } from "./real-processes.js";
+import { seedLegacyPolicy,startMcp,confirmPublication,scopedForHost } from "./real-processes.js";
 const allText = (el) => [el.textContent, ...el.children.map(allText)].join(" ").replace(/\s+/g, " ").trim();
 
 const hostBin=process.env.MEMOCAMPUS_TEST_HOST,mcpBin=process.env.MEMOCAMPUS_TEST_MCP;
 test("Page UI with real Host: grouped metadata, confirmed shared-blob deletion, no Page in approved MCP",{skip:hostBin&&mcpBin?false:"set MEMOCAMPUS_TEST_HOST and MEMOCAMPUS_TEST_MCP to run"},async()=>{
-  const app=mkdtempSync(path.join(os.tmpdir(),"memocampus-page-s2-"));const env={...process.env,MEMOCAMPUS_APP_DIR:app};delete env.MEMOCAMPUS_DB;seedLegacyPolicy(app);
+  const app=mkdtempSync(path.join(os.tmpdir(),"memocampus-page-s2-"));const env={...process.env,MEMOCAMPUS_APP_DIR:app,LOCALAPPDATA:path.join(app,"localappdata")};delete env.MEMOCAMPUS_DB;seedLegacyPolicy(app);
   const children=new Set();const event=()=>{const listeners=[];return{addListener:(f)=>listeners.push(f),emit:(v)=>listeners.forEach((f)=>f(v))};};
   const connect=()=>{
     const child=spawn(hostBin,[],{env,cwd:app,windowsHide:true,stdio:["pipe","pipe","pipe"]});children.add(child);let buffer=Buffer.alloc(0);
-    const port={onMessage:event(),onDisconnect:event(),postMessage(message){const body=Buffer.from(JSON.stringify(message));const head=Buffer.alloc(4);head.writeUInt32LE(body.length);child.stdin.write(Buffer.concat([head,body]));},disconnect(){child.kill();}};
+    const port={onMessage:event(),onDisconnect:event(),postMessage(message){const body=Buffer.from(JSON.stringify(scopedForHost(message)));const head=Buffer.alloc(4);head.writeUInt32LE(body.length);child.stdin.write(Buffer.concat([head,body]));},disconnect(){child.kill();}};
     child.stdin.on("error",()=>{});child.on("error",()=>port.onDisconnect.emit());child.on("close",()=>{children.delete(child);port.onDisconnect.emit();});child.stderr.resume();
     child.stdout.on("data",(chunk)=>{buffer=Buffer.concat([buffer,chunk]);while(buffer.length>=4){const len=buffer.readUInt32LE();assert.ok(len<1024*1024);if(buffer.length<len+4)break;const value=JSON.parse(buffer.subarray(4,4+len));buffer=buffer.subarray(4+len);port.onMessage.emit(value);}});return port;
   };
-  const call=(message)=>new Promise((resolve,reject)=>{const port=connect();let answered=false;const timeout=setTimeout(()=>{port.disconnect();reject(Error("bounded synthetic Host timeout"));},15000);port.onMessage.addListener((r)=>{answered=true;clearTimeout(timeout);resolve(r);port.disconnect();});port.onDisconnect.addListener(()=>{if(!answered){clearTimeout(timeout);reject(Error("synthetic Host exited"));}});port.postMessage(message);});
+  const call=(message)=>new Promise((resolve,reject)=>{const port=connect();let answered=false;const timeout=setTimeout(()=>{port.disconnect();reject(Error("bounded synthetic Host timeout"));},15000);port.onMessage.addListener((r)=>{answered=true;clearTimeout(timeout);resolve(r);port.disconnect();});port.onDisconnect.addListener(()=>{if(!answered){clearTimeout(timeout);reject(Error("synthetic Host exited"));}});port.postMessage(scopedForHost(message));});
   const raw=new Uint8Array([77,73,77,69,0,255]);const url="https://accounts.google.com/signin/PAGE_CANARY_PRIVATE";
   const save=(url,title)=>captureAndUploadPage({saveId:crypto.randomUUID(),metadata:{url,title,capturedAt:1,incognito:false},capture:async()=>new Blob([raw]),verify:async()=>{},connect,timeoutMs:15000});
   let panel,server;
@@ -42,7 +42,7 @@ test("Page UI with real Host: grouped metadata, confirmed shared-blob deletion, 
     await assert.rejects(bounded(reader.export({...row,id:"999999"})),{code:"page_not_found"});
     await assert.rejects(bounded(reader.export({...row,id:"0"})),{code:"invalid_target"});
     assert.equal((await reader.list("")).items.length,2);reader.close();
-    await confirmPublication(call);server=startMcp(mcpBin,[],{env});await server.initialize("page-slice2-synthetic");
+    const args=await confirmPublication(call,hostBin,env);server=startMcp(mcpBin,args,{env});await server.initialize("page-slice2-synthetic");
     const response=await server.request("tools/call",{name:"memocampus_search_visits",arguments:{query:""}});assert.ok(!JSON.stringify(response).includes("PAGE_CANARY"));
     const doc=createDocument();doc.querySelector("#panel-page").append(doc.querySelector("#page-groups"),doc.querySelector("#page-delete-dialog"));
     panel=createPagePanel({connect,runtime:{},document:doc,isActive:()=>true,openUrl:()=>{},setTimer:()=>null,clearTimer:()=>{}});panel.activate();

@@ -2,11 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { DEAD_LETTER_KEY, QUEUE_KEY, classifyResponse, createEventQueue } from "../../extension/event-queue.js";
+import { DEAD_LETTER_KEY, QUEUE_KEY, HELD_KEY, classifyResponse, createEventQueue } from "../../extension/event-queue.js";
 import { describeRecordResult } from "../../extension/queue-text.js";
 import { extensionDir } from "./fake-dom.js";
 import { chromeI18n } from "./i18n-mock.js";
 import defaults from "../../extension/policy-defaults.json" with { type: "json" };
+import { TEST_SELECTION, asScopedHost } from "./profile-fixtures.js";
 
 const SECRET_URL = "https://secret.test/private-page";
 const SECRET_TITLE = "Private title";
@@ -28,11 +29,15 @@ async function startWorker({ tabs = {}, query = [], seed = {} } = {}) {
       sendMessage: async () => {},
       connectNative() {},
       lastError: undefined,
-      sendNativeMessage(_host, event, reply) {
-        if (event.type === "policy_status") return reply({ ok: true, type: "policy_result", requestId: event.requestId, state: "ready", revision: defaults.revision, etag: "e" });
-        if (event.type === "policy_evaluate_batch") return reply({ ok: true, type: "policy_evaluate_batch_result", requestId: event.requestId, etag: "e", revision: 1, items: event.items.map((item) => ({ id: item.id, decision: "allow" })) });
-        sent.push(event);
-        reply({ ok: true, eventId: event.id });
+      // Issue #105: as a host that keeps profiles apart (the request out of its wrapper).
+      sendNativeMessage(_host, message, reply) {
+        reply(asScopedHost((event) => {
+          if (event.type === "policy_status") return { ok: true, type: "policy_result", requestId: event.requestId, state: "ready", revision: defaults.revision, etag: "e" };
+          if (event.type === "policy_evaluate_batch") return { ok: true, type: "policy_evaluate_batch_result", requestId: event.requestId, etag: "e", revision: 1, items: event.items.map((item) => ({ id: item.id, decision: "allow" })) };
+          if (event.type === "host_capabilities") return { ok: true, type: "host_capabilities_result", requestId: event.requestId, capabilities: [] };
+          sent.push(event);
+          return { ok: true, eventId: event.id };
+        })(message));
       },
     },
     webNavigation: { onBeforeNavigate: on("before"), onErrorOccurred: on("failed"), onCompleted: on("navigation"), onCommitted: on("committed"), onCreatedNavigationTarget: on("createdTarget"), onHistoryStateUpdated: on("historyState") },
@@ -137,7 +142,7 @@ test("recording only incognito tabs stores nothing and says so without mentionin
   assert.equal(describeRecordResult(result), "記録できる通常ウィンドウのタブ（http/https）がありません。");
 });
 
-test("queued events from an earlier version without a normal declaration are discarded, not sent", async () => {
+test("queued events from an earlier version without a normal declaration are discarded, not sent; a normal one is held (Issue #105)", async () => {
   const good = { type: "visit", id: "good", url: "https://normal.test/", title: "N", incognito: false, visitedAt: "2026-10-30T00:00:00.000Z" };
   const seed = {
     [QUEUE_KEY]: [
@@ -149,14 +154,17 @@ test("queued events from an earlier version without a normal declaration are dis
   };
   const worker = await startWorker({ seed });
   await worker.message({ type: "flush-queue" });
-  assert.deepEqual(worker.sent, [good]);
+  // Issue #105: an event of an earlier version names no vault selection, so it is never sent to the
+  // vault selected now: held, whole. The undeclared ones are discarded as before, leaving no trace.
+  assert.deepEqual(worker.sent, []);
   assert.deepEqual(worker.data.get(QUEUE_KEY), []);
   assert.deepEqual(worker.data.get(DEAD_LETTER_KEY) ?? [], []);
+  assert.deepEqual((worker.data.get(HELD_KEY) ?? []).map((entry) => [entry.heldCode, entry.event]), [["vault_selection_required", good]]);
   assert.ok(!worker.stored().includes(SECRET_URL));
 });
 
 test("a refusal by the host discards the event without a dead letter; a failure keeps normal events queued", async () => {
-  const event = { type: "visit", id: "e1", url: normalTab.url, title: "T", incognito: false };
+  const event = { type: "visit", id: "e1", url: normalTab.url, title: "T", incognito: false, selectionGeneration: TEST_SELECTION };
   assert.equal(classifyResponse(event, { ok: false, eventId: "e1", error: "incognito_not_allowed" }).kind, "discard");
   assert.equal(classifyResponse(event, { ok: false, eventId: null, error: "incognito_not_allowed" }).kind, "discard");
   assert.equal(classifyResponse(event, { ok: false, eventId: "other", error: "incognito_not_allowed" }).kind, "temporary", "not this event's answer");
@@ -170,7 +178,7 @@ test("a refusal by the host discards the event without a dead letter; a failure 
   const refusing = createEventQueue({ storage, policy, send: async (sent) => ({ ok: false, eventId: sent.id, error: "incognito_not_allowed" }) });
   await refusing.enqueue(event);
   assert.equal(await refusing.flush(), null, "delivery does not pause");
-  assert.deepEqual(await refusing.status(), { pending: 0, deadLetters: 0, deadLetterCodes: [], dropped: 0, navigationInvalid: 0, navigationNotStored: 0, blockedBy: null });
+  assert.deepEqual(await refusing.status(), { pending: 0, deadLetters: 0, deadLetterCodes: [], held: 0, dropped: 0, navigationInvalid: 0, navigationNotStored: 0, blockedBy: null });
 
   const busy = createEventQueue({ storage, policy, send: async (sent) => ({ ok: false, eventId: sent.id, error: "vault_busy" }) });
   await busy.enqueue(event);

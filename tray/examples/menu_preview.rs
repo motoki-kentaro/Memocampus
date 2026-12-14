@@ -7,7 +7,8 @@
 //!
 //!   menu_preview <ja|en> <state> <out-dir> [click <position> | key <downs>]
 //!
-//! `state`: stopped, starting, running, stopping, error-port, error-vault, crash-loop, quitting.
+//! `state` (of the first of two instances; the second runs): stopped, starting, running, stopping,
+//! error-port, error-vault, crash-loop, held, quitting; or `empty` (no instance configured).
 //! Writes `<out-dir>/menu-<lang>-<state>.bmp` (the menu as drawn on screen) and `.txt` (each item:
 //! position, id, enabled/grey state, text, darkest pixel), then closes the menu with Escape.
 //! `click <position>` clicks that item with the mouse, `key <downs>` presses Down that many times and
@@ -25,6 +26,8 @@ fn main() {
 mod preview {
     use memocampus_tray::autostart::{Approval, Autostart};
     use memocampus_tray::i18n::Lang;
+    use memocampus_tray::manager::{AppliedSettings, Hold, Previous, Status};
+    use memocampus_tray::settings::Instance;
     use memocampus_tray::state::{ErrorKind, ServerState, Snapshot, VaultStatus};
     use memocampus_tray::ui::build_menu;
     use memocampus_tray::view::{view, Inputs, SettingsNote};
@@ -50,11 +53,42 @@ mod preview {
         DefWindowProcW(h, m, w, l)
     }
 
+    fn status(id: &str, name: &str, port: u16, snapshot: Snapshot, hold: Option<Hold>) -> Status {
+        let saved = Instance {
+            id: id.into(),
+            name: name.into(),
+            description: None,
+            vault_path: format!(r"C:\Vaults\{name}.sqlite3"),
+            listen_port: port,
+            allow_hosts: Vec::new(),
+            server_autostart: true,
+        };
+        // A running server of the preview was started with the saved settings.
+        let applied = match snapshot.state {
+            ServerState::Running => AppliedSettings::Confirmed(saved.clone()),
+            ServerState::Starting | ServerState::Stopping => AppliedSettings::Unconfirmed,
+            _ => AppliedSettings::NotRunning,
+        };
+        Status {
+            id: id.into(),
+            saved,
+            snapshot,
+            hold,
+            deletion_block: None,
+            regeneration: None,
+            applied,
+            restart_needed: false,
+            hosts_changed: false,
+            previous: Previous::Ended,
+            incarnation: 1,
+        }
+    }
+
     fn inputs(state: &str) -> Option<Inputs> {
         let mut snapshot = Snapshot::initial();
-        let mut quitting = false;
+        let (mut quitting, mut hold) = (false, None);
         snapshot.state = match state {
-            "stopped" => ServerState::Stopped,
+            "stopped" | "empty" => ServerState::Stopped,
             "starting" => ServerState::Starting,
             "running" => {
                 snapshot.port = Some(8765);
@@ -67,6 +101,10 @@ mod preview {
                 ServerState::Error(ErrorKind::VaultRefused("vault_publication_pending".into()))
             }
             "crash-loop" => ServerState::Error(ErrorKind::CrashLoop),
+            "held" => {
+                hold = Some(Hold::TargetChanged);
+                ServerState::Stopped
+            }
             "quitting" => {
                 quitting = true;
                 snapshot.port = Some(8765);
@@ -74,15 +112,40 @@ mod preview {
             }
             _ => return None,
         };
+        let mut other = Snapshot::initial();
+        other.state = ServerState::Running;
+        other.port = Some(8766);
+        let instances = if state == "empty" {
+            Vec::new()
+        } else {
+            vec![
+                status(
+                    "0f8fad5b-d9cb-469f-a165-70867728950e",
+                    "Personal",
+                    8765,
+                    snapshot,
+                    hold,
+                ),
+                status(
+                    "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+                    "仕事 Work",
+                    8766,
+                    other,
+                    None,
+                ),
+            ]
+        };
         Some(Inputs {
-            snapshot,
-            listen_port: 8765,
-            autostart_setting: true,
-            server_autostart_setting: true,
-            autostart: Autostart::Registered(Approval::Enabled),
+            instances,
             settings_note: SettingsNote::InForce,
+            deletions_unavailable: false,
+            autostart_setting: true,
+            autostart: Autostart::Registered(Approval::Enabled),
             last_error: None,
+            copy_failed: false,
             quitting,
+            dialog: memocampus_tray::view::DialogShown::None,
+            app_dir: PathBuf::from(r"C:\Users\preview\AppData\Local\Memocampus"),
         })
     }
 
@@ -271,10 +334,11 @@ mod preview {
                 null_mut(),
             )
         };
-        let Ok((menu, items)) = build_menu(lang) else {
+        let shown = view(&inputs, lang);
+        let Ok((menu, items)) = build_menu(lang, &shown.instances, 1) else {
             return 3;
         };
-        items.apply(&view(&inputs, lang));
+        items.apply(&shown);
 
         let worker = std::thread::spawn(move || {
             let Some((popup, hmenu)) = open_menu() else {

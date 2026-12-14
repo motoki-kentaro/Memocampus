@@ -12,7 +12,7 @@
              refuses. Output: <OutDir>\product\Memocampus-Setup-x64.exe.
   Both write SHA256SUMS.txt and build-info.json. Neither signs the program (there is no certificate
   yet); build-info.json says "signed": false. Nothing is published, tagged or uploaded here.
-  The three executables must already be in installer\stage (installer\stage.ps1).
+  The three executables must already be in the explicitly selected -StageDir, populated by stage.ps1.
 #>
 [CmdletBinding()]
 param(
@@ -22,6 +22,7 @@ param(
   # When given (a release run), must be exactly v<Version>.
   [string]$Tag,
   [string]$OutDir,
+  [string]$StageDir,
   [string]$Iscc = 'C:\Program Files\Inno Setup 7\ISCC.exe',
   [string]$RequiredInno = '7.1.1',
   [string]$Commit
@@ -42,6 +43,21 @@ if ($Version -notmatch '^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]
 }
 foreach ($part in $Version.Split('.')) { if ([int]$part -gt 65535) { Fail "version part $part is above 65535" } }
 if ($Tag -and $Tag -ne "v$Version") { Fail "tag '$Tag' does not match version '$Version' (expected v$Version)" }
+
+# The product installer is a single release of the extension and all four Rust packages. Keep the
+# generic test channel usable with arbitrary test versions; product builds must agree with source.
+if ($Channel -eq 'product') {
+  foreach ($crate in 'native-host', 'mcp-server', 'tray', 'visible-store') {
+    $manifestPath = Join-Path $root "$crate\Cargo.toml"
+    $manifestText = Get-Content -LiteralPath $manifestPath -Raw
+    $match = [regex]::Match($manifestText, '(?m)^version\s*=\s*"([^"]+)"')
+    if (-not $match.Success -or $match.Groups[1].Value -cne $Version) {
+      Fail "$crate Cargo.toml version does not match product version $Version"
+    }
+  }
+  $extensionManifest = Get-Content -LiteralPath (Join-Path $root 'extension\manifest.json') -Raw | ConvertFrom-Json
+  if ($extensionManifest.version -cne $Version) { Fail "extension manifest version does not match product version $Version" }
+}
 
 # --- extension id by channel -----------------------------------------------------------------------------
 $idPattern = '^[a-p]{32}$'
@@ -65,10 +81,23 @@ if (-not (Test-Path -LiteralPath $Iscc -PathType Leaf)) { Fail "Inno Setup compi
 # and a program built by any other version is discarded.)
 
 # --- stage: exactly three files ------------------------------------------------------------------------
-$stage = Join-Path $here 'stage'
+if ([string]::IsNullOrWhiteSpace($StageDir)) { Fail 'StageDir is required; there is no fallback to installer\stage' }
+$stage = [IO.Path]::GetFullPath($StageDir)
+if (-not (Test-Path -LiteralPath $stage -PathType Container)) { Fail "StageDir is not an existing directory: $stage" }
 $want = @('memocampus-mcp.exe', 'memocampus-native-host.exe', 'memocampus-tray.exe')
 $have = @(if (Test-Path -LiteralPath $stage) { Get-ChildItem -LiteralPath $stage -Force | ForEach-Object Name | Sort-Object })
-if (($have -join '|') -ne ($want -join '|')) { Fail "installer\stage must hold exactly the three executables (found: $($have -join ', '))" }
+if (($have -join '|') -ne ($want -join '|')) { Fail "the stage directory must hold exactly the three executables (found: $($have -join ', '))" }
+$stageExecutables = @()
+foreach ($name in $want) {
+  $path = Join-Path $stage $name
+  $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+  if (-not $item -or $item.PSIsContainer) { Fail "StageDir entry is not a file: $path" }
+  $stageExecutables += [ordered]@{
+    fileName = $name
+    sizeBytes = [long]$item.Length
+    sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+  }
+}
 
 # --- no Visual C++ runtime dependency ---------------------------------------------------------------------
 # A clean Windows has no VCRUNTIME140.dll: the executables must link the C runtime statically
@@ -77,6 +106,27 @@ $node = Get-Command node -ErrorAction SilentlyContinue
 if (-not $node) { Fail 'node is needed to read the executables'' import tables (scripts\pe-imports.mjs); not found' }
 $peCheck = & node (Join-Path (Split-Path -Parent $here) 'scripts\pe-imports.mjs') --check (Get-ChildItem -LiteralPath $stage -File | ForEach-Object FullName) 2>&1
 if ($LASTEXITCODE -ne 0) { Fail ("an executable needs the Visual C++ runtime (build with the crates' .cargo\config.toml, crt-static):`n" + ($peCheck -join "`n")) }
+
+# Verify the icon contract against the exact staged Tray file, not Cargo's separate test binary.
+$rustc = Get-Command rustc -ErrorAction SilentlyContinue
+$cargo = Get-Command cargo -ErrorAction SilentlyContinue
+if (-not $rustc -or -not $cargo) { Fail 'rustc and cargo are required to verify the staged Tray icon resource' }
+$rustcInfo = (& $rustc.Source -vV 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 0 -or $rustcInfo -notmatch '(?m)^host: x86_64-pc-windows-msvc\r?$') {
+  Fail 'the staged Tray icon check requires the x86_64-pc-windows-msvc toolchain'
+}
+$oldIconExe = [Environment]::GetEnvironmentVariable('MEMOCAMPUS_ICON_EXE', 'Process')
+try {
+  $env:MEMOCAMPUS_ICON_EXE = Join-Path $stage 'memocampus-tray.exe'
+  Push-Location (Join-Path $root 'tray')
+  $iconLog = (& $cargo.Source test --release --locked --test exe_icon 2>&1 | Out-String)
+  $iconExit = $LASTEXITCODE
+  if ($iconExit -ne 0) { Fail "the staged Tray icon resource check failed (exit $iconExit)`n$iconLog" }
+} finally {
+  Pop-Location
+  if ($null -eq $oldIconExe) { [Environment]::SetEnvironmentVariable('MEMOCAMPUS_ICON_EXE', $null, 'Process') }
+  else { [Environment]::SetEnvironmentVariable('MEMOCAMPUS_ICON_EXE', $oldIconExe, 'Process') }
+}
 
 if (-not $Commit) { $Commit = (& git -C $root rev-parse HEAD 2>$null); if ($LASTEXITCODE -ne 0) { $Commit = 'unknown' } }
 $dirty = [bool](& git -C $root status --porcelain --untracked-files=no 2>$null)
@@ -87,7 +137,8 @@ New-Item -ItemType Directory -Path $ch | Out-Null
 $exeName = if ($Channel -eq 'product') { 'Memocampus-Setup-x64.exe' } else { 'Memocampus-Setup-x64-INSTALLER-TEST.exe' }
 
 try {
-  $defs = @("/DAppVersion=$Version", "/DChromeExtensionId=$ExtensionId", "/O$ch")
+  $stageDefine = '--define=StageDir=' + $stage
+  $defs = @("/DAppVersion=$Version", "/DChromeExtensionId=$ExtensionId", $stageDefine, "/O$ch")
   if ($Channel -eq 'test') { $defs += '/DInstallerTestMode' } else { $defs += '/DStoreListing' }
   $ErrorActionPreference = 'Continue'   # the compiler writes warnings to stderr
   $log = (& $Iscc @defs (Join-Path $here 'memocampus.iss') 2>&1 | Out-String)
@@ -101,6 +152,13 @@ try {
   if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { Fail "the compile did not produce $exeName" }
   $fv = (Get-Item -LiteralPath $exe).VersionInfo
   if (-not $fv.FileVersion -or -not $fv.FileVersion.StartsWith($Version)) { Fail "the program's version resource says '$($fv.FileVersion)', not $Version" }
+  foreach ($expected in $stageExecutables) {
+    $path = Join-Path $stage $expected.fileName
+    $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+    if (-not $item -or [long]$item.Length -ne $expected.sizeBytes) { Fail "a staged executable changed while compiling: $($expected.fileName)" }
+    $actualHash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -cne $expected.sha256) { Fail "a staged executable changed while compiling: $($expected.fileName)" }
+  }
   $sha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
   "$sha  $exeName" | Set-Content -LiteralPath (Join-Path $ch 'SHA256SUMS.txt') -Encoding ascii
   [ordered]@{
@@ -111,6 +169,7 @@ try {
     sha256    = $sha
     gitCommit = $Commit
     workingTreeModified = $dirty
+    stageExecutables = $stageExecutables
     innoSetup = $innoVersion
     signed    = $false
     forDistribution = ($Channel -eq 'product')

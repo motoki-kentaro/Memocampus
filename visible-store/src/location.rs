@@ -16,8 +16,9 @@ pub(crate) fn resolve_local(path: &Path) -> Result<PathBuf, VisibleError> {
     if !path.is_absolute() {
         return Err(VisibleError::VaultUnavailable);
     }
-    // Refused before any file access, so a read never touches a network path.
-    if is_unc(path) {
+    // Refused before any file access, so a read never touches a network, device or volume path
+    // (Round 1, F-04: the one allowlist the gate and the Native Host use, drive paths only).
+    if !memocampus_native_host::mcp_publication::is_local_form(path) {
         return Err(VisibleError::VaultUnsupported);
     }
     let canonical = std::fs::canonicalize(path).map_err(|_| VisibleError::VaultUnavailable)?;
@@ -25,17 +26,6 @@ pub(crate) fn resolve_local(path: &Path) -> Result<PathBuf, VisibleError> {
         Volume::Fixed => Ok(canonical),
         Volume::Other => Err(VisibleError::VaultUnsupported),
     }
-}
-
-pub(crate) fn is_unc(path: &Path) -> bool {
-    matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix))
-            if matches!(
-                prefix.kind(),
-                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
-            )
-    )
 }
 
 #[cfg(windows)]

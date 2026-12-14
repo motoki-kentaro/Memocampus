@@ -33,7 +33,7 @@ const rows = [...docs[E2E].matchAll(/^\| ([A-F]\d+) \|(.*)\|\s*$/gm)].map(([, id
 
 test("the release gate holds the published extension id the documents name", () => {
   assert.equal(JSON.parse(read("installer/release-gate.json")).extensionId, ID);
-  assert.equal(JSON.parse(read("extension/manifest.json")).version, "0.1.0");
+  assert.equal(JSON.parse(read("extension/manifest.json")).version, "0.2.0");
   for (const file of [E2E, INST]) {
     assert.ok(docs[file].includes(ID), `${file} names the recorded id`);
     // Any Store address is the published listing, or its template with <release id> / <extension id>.

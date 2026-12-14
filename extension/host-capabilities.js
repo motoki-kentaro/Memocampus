@@ -13,6 +13,12 @@ export const CAPABILITY_VAULT_ITEMS = "vault_items_v1";
 export const CAPABILITY_VISIT_CALENDAR = "visit_calendar_v1";
 /** `item_*` and `visit_history` (Issue #7): reviewed deletion of visits, URLs and images on a lasting port. */
 export const CAPABILITY_ITEM_DELETE = "item_delete_v1";
+/**
+ * Issue #105: the host takes requests wrapped with the Chrome profile (`profile-scope.js`) and keeps
+ * each profile's vault apart. Without it nothing is recorded or managed (`host_update_required`).
+ * This question is the one request sent unwrapped, so that an old host can still answer it.
+ */
+export const CAPABILITY_PROFILE_SCOPE = "profile_scope_v1";
 export const CAPABILITY_TIMEOUT_MS = 10_000;
 
 function withTimeout(promise, timeoutMs) {
@@ -24,7 +30,7 @@ function withTimeout(promise, timeoutMs) {
 }
 
 /**
- * `{ ok: true, navigation, vaultItems, visitCalendar, itemDelete }` when the host answered (an old host answers
+ * `{ ok: true, navigation, vaultItems, visitCalendar, itemDelete, profileScope }` when the host answered (an old host answers
  * `unknown_type`, which means all false), or `{ ok: false, code }`: "timeout" (no answer),
  * "host_unavailable" (the host could not be started or stopped), "invalid_response" (an answer of no
  * known form). Never throws.
@@ -42,9 +48,9 @@ export async function checkHostCapabilities({ send, createId = () => crypto.rand
   }
   if (response?.ok === true && response.type === "host_capabilities_result" && response.requestId === requestId && Array.isArray(response.capabilities)) {
     const named = (capability) => response.capabilities.includes(capability);
-    return { ok: true, navigation: named(CAPABILITY_NAVIGATION), vaultItems: named(CAPABILITY_VAULT_ITEMS), visitCalendar: named(CAPABILITY_VISIT_CALENDAR), itemDelete: named(CAPABILITY_ITEM_DELETE) };
+    return { ok: true, navigation: named(CAPABILITY_NAVIGATION), vaultItems: named(CAPABILITY_VAULT_ITEMS), visitCalendar: named(CAPABILITY_VISIT_CALENDAR), itemDelete: named(CAPABILITY_ITEM_DELETE), profileScope: named(CAPABILITY_PROFILE_SCOPE) };
   }
   // A host from before #41 does not know the message, and says so without an id.
-  if (response?.ok === false && response.error === "unknown_type" && response.eventId === null) return { ok: true, navigation: false, vaultItems: false, visitCalendar: false, itemDelete: false };
+  if (response?.ok === false && response.error === "unknown_type" && response.eventId === null) return { ok: true, navigation: false, vaultItems: false, visitCalendar: false, itemDelete: false, profileScope: false };
   return { ok: false, code: "invalid_response" };
 }

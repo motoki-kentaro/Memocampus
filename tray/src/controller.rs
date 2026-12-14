@@ -1,20 +1,118 @@
-//! The tray's own operations — everything that is not "start/stop the server" — on a thread that is
-//! not the UI thread: the two check-mark settings, the logon auto-start registration, reloading the
-//! settings file and opening the settings file and the log folder. File and registry access happens
-//! here, never in the message loop.
+//! The tray's own operations — everything that is not "start/stop a server" — on a thread that is
+//! not the UI thread: the logon auto-start setting and its registration, reading the settings file
+//! (at start and on "reload"), and opening the settings file and the log folder. File and registry
+//! access happens here, never in the message loop.
 //!
 //! Rules: a settings file that cannot be used is never overwritten (not by a toggle, not by a
 //! reload); the registry is changed first and read back, and the settings are saved after, with the
 //! registry put back to its exact previous value (absent, or the same text) if the save fails, and
-//! the put-back is read back too: if it fails the state is reported as inconsistent, never as undone; nothing is restarted by
-//! a settings change.
+//! the put-back is read back too: if it fails the state is reported as inconsistent, never as
+//! undone; nothing is started or restarted by a settings change. The toggle changes only
+//! `autostart` in the file as it is on disk, so an edit of the instances that was not reloaded yet
+//! is neither lost nor taken into force by it.
+//!
+//! Each reading of the file is published with a new `revision`: the instances of a valid file are
+//! then taken by the instance manager (`manager`), and a file that cannot be used is reported there,
+//! changing no instance. Nothing else applies instances.
+//!
+//! Issue #105, Slice 2C-5: MCP administration requests (`admin`) run here too, one at a time in
+//! the same queue as saves and reloads (so none of them interleaves with another), by starting the
+//! Native Host's administration mode (`adminproc`). A request is run at most once, never retried;
+//! its report (`ControllerState::admin`) changes neither the settings, nor their revision, nor any
+//! server: what to do about it is the UI's (a later slice).
 
+use crate::admin::{
+    AdminOp, AdminOutcome, AdminReport, AdminRequest, AdminResult, AdminRunner, CancelToken,
+    NotStarted,
+};
 use crate::autostart::{self, Autostart, RunRegistry};
-use crate::settings::{self, Settings, VaultMode, DEFAULT_PORT};
+use crate::deletions::RecordOutcome;
+use crate::fault::{self, Fault};
+use crate::manager::{DeletionStopError, DeletionTarget, OrphanRecoveryTarget};
+use crate::settings::{self, Disk, SaveOutcome, Settings};
 use crate::view::Action;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// A save asked for by the settings dialog (Issue #105, Slice 2C-4): the settings to write, and
+/// the file they were edited from (`basis`). `id` is the UI's number for this request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveRequest {
+    pub id: u64,
+    pub basis: Disk,
+    pub next: Settings,
+}
+
+/// The code of a settings file whose last save's result is not known (review round 1, S2C4-04):
+/// handled everywhere like a file that cannot be used, until a reload reads a valid one.
+pub const SAVE_UNKNOWN: &str = "settings_save_unknown";
+
+/// What became of the save `id` (published with the state that follows it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveReport {
+    pub id: u64,
+    pub outcome: SaveOutcome,
+}
+
+pub struct DeleteRequest {
+    pub(crate) forget: AdminRequest,
+    pub(crate) revision: u64,
+    pub(crate) saved_target: String,
+    pub(crate) target: DeletionTarget,
+    pub(crate) cancel: CancelToken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    SettingsChanged,
+    Cancelled,
+    Intent(RecordOutcome),
+    Stop(DeletionStopError),
+    Forget,
+    Save(SaveOutcome),
+    IntentClear(RecordOutcome),
+    Done,
+    /// The controller ended while the UI was waiting for the final report.
+    Unknown,
+}
+
+impl DeleteOutcome {
+    pub(crate) fn settings_removed(&self) -> bool {
+        matches!(self, Self::Done | Self::IntentClear(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteReport {
+    pub request: AdminRequest,
+    pub outcome: DeleteOutcome,
+}
+
+pub struct OrphanRecoveryRequest {
+    pub(crate) forget: AdminRequest,
+    pub(crate) revision: u64,
+    pub(crate) target: OrphanRecoveryTarget,
+    pub(crate) cancel: CancelToken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrphanRecoveryOutcome {
+    Done,
+    SettingsChanged,
+    ExitUnconfirmed,
+    Forget,
+    Intent(RecordOutcome),
+    Cancelled,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanRecoveryReport {
+    pub origin: u64,
+    pub instance_id: String,
+    pub outcome: OrphanRecoveryOutcome,
+}
 
 /// Opens a file or folder with its default application (Explorer, the user's editor).
 pub trait Opener: Send {
@@ -36,67 +134,40 @@ pub enum OpError {
     /// The settings file is invalid, so a toggle did not change it.
     SettingsInvalidNoChange,
     AutostartChangeFailed,
-    SettingsSaveFailed,
     AutostartRepairFailed,
     SettingsOpenFailed,
     LogsMissing,
     LogsOpenFailed,
+    /// A copy to the clipboard failed (reported by the UI thread, which does the copying).
+    CopyFailed,
 }
 
 /// What the UI needs from the controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControllerState {
-    pub listen_port: u16,
+    /// The last valid settings: the ones in force. `None` when there has never been a valid file
+    /// (a missing file counts as valid: no instance).
+    pub settings: Option<Settings>,
+    /// Bumped at every reading of the file (valid or not): the UI hands each new reading to the
+    /// instance manager once, and nothing else.
+    pub revision: u64,
     pub autostart_setting: bool,
-    pub server_autostart_setting: bool,
     pub autostart: Autostart,
     /// A fixed code when the settings file cannot be used (the last valid settings stay in force).
     pub settings_invalid: Option<String>,
-    /// The file is valid and differs, in a way that needs a restart, from what the server was
-    /// started with.
-    pub pending_restart: bool,
     /// A registry change could not be undone after its settings save failed: the logon entry and
     /// the setting disagree. Cleared by the next change that succeeds.
     pub registry_inconsistent: bool,
     pub last_error: Option<OpError>,
-}
-
-/// What the supervisor's settings source last did, shared with the controller and the UI (S2-04).
-///
-/// Every attempt to read the settings for a start bumps `generation`, whatever it found: the UI
-/// compares generations, not values, so a restart that reads the very same settings as before (or
-/// fails to read any) is still noticed. `settings` is what the server was started with; after an
-/// attempt that failed nothing was started on guessed values, so it is `None` and no "restart
-/// needed" is judged against an older start.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct Applied {
-    pub generation: u64,
-    pub settings: Option<Settings>,
-}
-
-impl Applied {
-    /// One attempt to read the settings for a start: `Some` if it succeeded.
-    pub fn record(&mut self, loaded: Option<&Settings>) {
-        self.generation += 1;
-        self.settings = loaded.cloned();
-    }
-}
-
-pub type SharedApplied = Arc<Mutex<Applied>>;
-
-/// Remembers the last generation seen. `news` is true once per attempt that happened since.
-#[derive(Debug, Default)]
-pub struct AppliedWatch {
-    seen: u64,
-}
-
-impl AppliedWatch {
-    pub fn news(&mut self, applied: &SharedApplied) -> bool {
-        let now = applied.lock().unwrap_or_else(|e| e.into_inner()).generation;
-        let changed = now != self.seen;
-        self.seen = now;
-        changed
-    }
+    /// The last valid reading was of a file that exists (`false`: there was none, and `settings`
+    /// are the defaults). With `settings`, the basis a draft is made from (Slice 2C-4).
+    pub present: bool,
+    /// The last save asked for by the settings dialog, and what became of it.
+    pub save: Option<SaveReport>,
+    /// The last MCP administration request, and what became of it (Slice 2C-5).
+    pub admin: Option<AdminReport>,
+    pub deletion: Option<DeleteReport>,
+    pub orphan_recovery: Option<Box<OrphanRecoveryReport>>,
 }
 
 pub struct Controller {
@@ -108,30 +179,36 @@ pub struct Controller {
     /// (a missing file counts as valid: the defaults).
     settings: Option<Settings>,
     invalid: Option<String>,
-    /// What the server was last started with, written by the supervisor's settings source.
-    applied: SharedApplied,
+    revision: u64,
     autostart: Autostart,
     registry_inconsistent: bool,
     last_error: Option<OpError>,
-}
-
-/// The fields the server only reads when it starts.
-fn server_fields(settings: &Settings) -> (u16, &[String], VaultMode, &Option<String>) {
-    (
-        settings.listen_port,
-        &settings.allow_hosts,
-        settings.vault_mode,
-        &settings.pinned_vault_path,
-    )
+    present: bool,
+    save: Option<SaveReport>,
+    /// Runs administration requests; `None` where the Native Host cannot be found.
+    admin_runner: Option<Box<dyn AdminRunner>>,
+    admin: Option<AdminReport>,
+    deletion: Option<DeleteReport>,
+    orphan_recovery: Option<Box<OrphanRecoveryReport>>,
 }
 
 impl Controller {
+    /// For the operations thread in 2C-6D. Only `Recorded` permits the next deletion step.
+    /// A failed or busy write keeps the target blocked for this run and may be retried.
+    /// An unknown or unavailable store blocks all starts until a new Tray reads the file.
+    pub fn record_deletion_intent(
+        &mut self,
+        gate: &crate::manager::DeletionGate,
+        id: &str,
+    ) -> crate::deletions::RecordOutcome {
+        gate.record(&self.app_dir, id)
+    }
+
     pub fn new(
         app_dir: PathBuf,
         exe: PathBuf,
         registry: Box<dyn RunRegistry + Send>,
         opener: Box<dyn Opener>,
-        applied: SharedApplied,
     ) -> Self {
         let mut controller = Self {
             app_dir,
@@ -140,10 +217,16 @@ impl Controller {
             opener,
             settings: None,
             invalid: None,
-            applied,
+            revision: 0,
             autostart: Autostart::Unreadable,
             registry_inconsistent: false,
             last_error: None,
+            present: false,
+            save: None,
+            admin_runner: None,
+            admin: None,
+            deletion: None,
+            orphan_recovery: None,
         };
         controller.load();
         controller.autostart = autostart::status(controller.registry.as_ref(), &controller.exe);
@@ -151,9 +234,11 @@ impl Controller {
     }
 
     fn load(&mut self) {
-        match settings::load(&self.app_dir) {
-            Ok(settings) => {
-                self.settings = Some(settings);
+        self.revision += 1;
+        match settings::read(&self.app_dir) {
+            Ok(disk) => {
+                self.present = matches!(disk, Disk::Present(_));
+                self.settings = Some(disk.settings());
                 self.invalid = None;
             }
             // The previous valid settings (or none) stay; the file is not touched.
@@ -162,31 +247,407 @@ impl Controller {
     }
 
     pub fn state(&self) -> ControllerState {
-        let in_force = self.settings.clone().unwrap_or_default();
-        let pending_restart = match (
-            &self.settings,
-            &self
-                .applied
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .settings,
-        ) {
-            (Some(file), Some(applied)) => server_fields(file) != server_fields(applied),
-            _ => false,
-        };
         ControllerState {
-            listen_port: if self.settings.is_some() {
-                in_force.listen_port
-            } else {
-                DEFAULT_PORT
-            },
-            autostart_setting: in_force.autostart,
-            server_autostart_setting: in_force.server_autostart,
+            settings: self.settings.clone(),
+            revision: self.revision,
+            autostart_setting: self
+                .settings
+                .as_ref()
+                .map_or(Settings::default().autostart, |s| s.autostart),
             autostart: self.autostart,
             settings_invalid: self.invalid.clone(),
-            pending_restart,
             registry_inconsistent: self.registry_inconsistent,
             last_error: self.last_error,
+            present: self.present,
+            save: self.save.clone(),
+            admin: self.admin.clone(),
+            deletion: self.deletion.clone(),
+            orphan_recovery: self.orphan_recovery.clone(),
+        }
+    }
+
+    /// The runner of administration requests (Slice 2C-5). Without one, every request is reported
+    /// as never started (`NotStarted::Unavailable`).
+    pub fn with_admin(mut self, runner: Box<dyn AdminRunner>) -> Self {
+        self.admin_runner = Some(runner);
+        self
+    }
+
+    /// One administration request, run once (never again, whatever became of it) and reported
+    /// under its own id. Nothing else of the controller changes: not the settings in force, not
+    /// their revision, not the logon entry, and no server is started or stopped.
+    pub fn admin(&mut self, request: AdminRequest) {
+        let outcome = match &mut self.admin_runner {
+            Some(runner) => runner.run(&request),
+            None => AdminOutcome::NotStarted(NotStarted::Unavailable),
+        };
+        self.admin = Some(AdminReport { request, outcome });
+    }
+
+    /// A GUI request may run after an earlier reload or save in this queue. Refuse it before
+    /// starting the host unless the settings revision and the saved target still match the
+    /// target fixed when the dialog confirmed the operation.
+    pub fn admin_checked(&mut self, request: AdminRequest, revision: u64) {
+        let saved = self
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.instance(&request.instance_id));
+        let matches_target = saved.is_some_and(|saved| {
+            !request.op.names_a_vault()
+                || request.vault_path.as_deref() == Some(saved.vault_path.as_str())
+        });
+        if request.op == AdminOp::Forget
+            || self.revision != revision
+            || self.invalid.is_some()
+            || !matches_target
+        {
+            self.admin = Some(AdminReport {
+                request,
+                outcome: AdminOutcome::NotStarted(NotStarted::SettingsChanged),
+            });
+        } else {
+            self.admin(request);
+        }
+    }
+
+    pub(crate) fn read_token(
+        &mut self,
+        request: &AdminRequest,
+        revision: u64,
+        gate: &crate::manager::DeletionGate,
+    ) -> crate::connect::TokenOutcome {
+        use crate::connect::TokenOutcome;
+        if let Some(block) = gate.token_block(&request.instance_id) {
+            return match block {
+                crate::state::DeletionBlock::Pending => TokenOutcome::DeletionBlocked,
+                crate::state::DeletionBlock::Unavailable => TokenOutcome::Unavailable,
+            };
+        }
+        if !self.token_target_matches(request, revision) {
+            return TokenOutcome::Expired;
+        }
+        self.admin_runner
+            .as_mut()
+            .map_or(TokenOutcome::Unavailable, |runner| {
+                runner.read_token(request)
+            })
+    }
+
+    fn token_target_matches(&self, request: &AdminRequest, revision: u64) -> bool {
+        self.revision == revision
+            && self.invalid.is_none()
+            && self.settings.as_ref().is_some_and(|saved| {
+                saved
+                    .instance(&request.instance_id)
+                    .is_some_and(|instance| {
+                        request.vault_path.as_deref() == Some(&instance.vault_path)
+                    })
+                    && matches!(settings::read(&self.app_dir), Ok(Disk::Present(now)) if &now == saved)
+            })
+    }
+
+    pub(crate) fn regenerate_token(
+        &mut self,
+        mut job: crate::connect::RegenerationRequest,
+    ) -> crate::connect::RegenerationCompletion {
+        use crate::connect::{RegenerationCompletion, RegenerationOutcome as Result};
+        let current = |controller: &Self, job: &crate::connect::RegenerationRequest| {
+            !job.cancel.is_cancelled()
+                && job.target.matches(
+                    &job.request.instance_id,
+                    job.request.vault_path.as_deref().unwrap_or_default(),
+                )
+                && controller.token_target_matches(&job.request, job.revision)
+        };
+        let approved = |controller: &mut Self, job: &crate::connect::RegenerationRequest| {
+            matches!(controller.admin_runner.as_mut().map(|runner| runner.run(&job.request)),
+                Some(AdminOutcome::Answered(AdminResult::Status(report))) if report.approval == crate::admin::Relation::ThisTarget
+                    && report.generation.as_deref() == Some(job.generation.as_str()))
+        };
+        let mut restart = false;
+        let mut was_running = false;
+        let outcome = if !current(self, &job) || !approved(self, &job) || !current(self, &job) {
+            Result::NotStarted
+        } else {
+            match job.target.stop(&job.cancel) {
+                Err(crate::manager::DeletionStopError::Cancelled) => Result::NotStarted,
+                Err(_) => Result::StopUnconfirmed,
+                Ok(running) => {
+                    was_running = running;
+                    if current(self, &job) {
+                        let result = self
+                            .admin_runner
+                            .as_mut()
+                            .map_or(Result::NotStarted, |runner| {
+                                runner.regenerate_token(&job.request, &job.generation)
+                            });
+                        restart = result == Result::Updated
+                            && was_running
+                            && current(self, &job)
+                            && approved(self, &job)
+                            && current(self, &job);
+                        result
+                    } else {
+                        Result::NotStarted
+                    }
+                }
+            }
+        };
+        RegenerationCompletion {
+            outcome,
+            restart,
+            was_running,
+            target: job.target,
+        }
+    }
+
+    /// Each accepted deletion occupies exactly one item in the operations queue. No report or
+    /// UI callback can resume part of it. Quit can cancel it between stages and in the host runner.
+    pub(crate) fn delete_instance(&mut self, mut request: DeleteRequest) {
+        self.admin = Some(AdminReport {
+            request: request.forget.clone(),
+            outcome: AdminOutcome::NotStarted(NotStarted::Unavailable),
+        });
+        let outcome = self.delete_steps(&mut request);
+        self.deletion = Some(DeleteReport {
+            request: request.forget,
+            outcome,
+        });
+    }
+
+    pub(crate) fn recover_orphan(&mut self, mut request: OrphanRecoveryRequest) {
+        let id = request.forget.instance_id.clone();
+        let outcome = self.recover_orphan_steps(&mut request);
+        self.orphan_recovery = Some(Box::new(OrphanRecoveryReport {
+            origin: request.forget.origin,
+            instance_id: id,
+            outcome,
+        }));
+    }
+
+    fn recover_orphan_steps(
+        &mut self,
+        request: &mut OrphanRecoveryRequest,
+    ) -> OrphanRecoveryOutcome {
+        let Some(saved) = self.settings.clone() else {
+            return OrphanRecoveryOutcome::SettingsChanged;
+        };
+        let basis = Disk::Present(saved.clone());
+        if request.forget.op != AdminOp::Forget
+            || request.forget.encode().is_err()
+            || !self.orphan_recovery_current(request, &saved, &basis)
+        {
+            return if request.cancel.is_cancelled() {
+                OrphanRecoveryOutcome::Cancelled
+            } else {
+                OrphanRecoveryOutcome::SettingsChanged
+            };
+        }
+        if !request.target.exit_confirmed() {
+            return OrphanRecoveryOutcome::ExitUnconfirmed;
+        }
+        if request.cancel.is_cancelled() {
+            return OrphanRecoveryOutcome::Cancelled;
+        }
+        self.admin(request.forget.clone());
+        if !self.admin.as_ref().is_some_and(|report| {
+            report.request == request.forget
+                && matches!(
+                    report.outcome,
+                    AdminOutcome::Answered(AdminResult::Forgotten { .. })
+                )
+        }) {
+            return if request.cancel.is_cancelled() {
+                OrphanRecoveryOutcome::Cancelled
+            } else {
+                OrphanRecoveryOutcome::Forget
+            };
+        }
+        if !self.orphan_recovery_current(request, &saved, &basis)
+            || !request.target.exit_confirmed()
+        {
+            return if request.cancel.is_cancelled() {
+                OrphanRecoveryOutcome::Cancelled
+            } else {
+                OrphanRecoveryOutcome::SettingsChanged
+            };
+        }
+        match request.target.clear() {
+            RecordOutcome::Recorded => OrphanRecoveryOutcome::Done,
+            outcome => OrphanRecoveryOutcome::Intent(outcome),
+        }
+    }
+
+    fn orphan_recovery_current(
+        &self,
+        request: &OrphanRecoveryRequest,
+        saved: &Settings,
+        basis: &Disk,
+    ) -> bool {
+        let id = &request.forget.instance_id;
+        !request.cancel.is_cancelled()
+            && self.revision == request.revision
+            && self.invalid.is_none()
+            && self.present
+            && !saved.instances.iter().any(|instance| instance.id == *id)
+            && settings::read(&self.app_dir) == Ok(basis.clone())
+            && request.target.matches(id)
+    }
+
+    fn delete_steps(&mut self, request: &mut DeleteRequest) -> DeleteOutcome {
+        let id = &request.forget.instance_id;
+        if request.cancel.is_cancelled() {
+            return DeleteOutcome::Cancelled;
+        }
+        let Some(saved) = self.settings.clone() else {
+            return DeleteOutcome::SettingsChanged;
+        };
+        let basis = Disk::Present(saved.clone());
+        let still_current = || {
+            request.target.matches(id, &request.saved_target)
+                && settings::read(&self.app_dir) == Ok(basis.clone())
+        };
+        if request.forget.op != AdminOp::Forget
+            || request.forget.encode().is_err()
+            || self.revision != request.revision
+            || self.invalid.is_some()
+            || !self.present
+            || !saved
+                .instance(id)
+                .is_some_and(|instance| instance.vault_path == request.saved_target)
+            || !still_current()
+        {
+            return DeleteOutcome::SettingsChanged;
+        }
+        if request.cancel.is_cancelled() {
+            return DeleteOutcome::Cancelled;
+        }
+        let recorded = self.record_deletion_intent(&request.target.gate, id);
+        if recorded != RecordOutcome::Recorded {
+            return DeleteOutcome::Intent(recorded);
+        }
+        if let Err(reason) = request.target.stop_and_confirm(&request.cancel) {
+            return DeleteOutcome::Stop(reason);
+        }
+        // The stop can take time. Validate the same saved target and basis before the host runs.
+        if !request.target.matches(id, &request.saved_target)
+            || settings::read(&self.app_dir) != Ok(basis.clone())
+        {
+            return DeleteOutcome::SettingsChanged;
+        }
+        if request.cancel.is_cancelled() {
+            return DeleteOutcome::Cancelled;
+        }
+        self.admin(request.forget.clone());
+        if !self.admin.as_ref().is_some_and(|report| {
+            report.request == request.forget
+                && matches!(
+                    report.outcome,
+                    AdminOutcome::Answered(AdminResult::Forgotten { .. })
+                )
+        }) {
+            return DeleteOutcome::Forget;
+        }
+        let mut next = saved;
+        next.instances.retain(|instance| instance.id != *id);
+        Self::prepare_save();
+        // Admit the whole save here. An admitted write and its read-back can finish
+        // without holding the cancellation lock over I/O.
+        if request.cancel.is_cancelled() {
+            return DeleteOutcome::Cancelled;
+        }
+        let outcome = self.write_save(&basis, &next);
+        self.apply_save_result(&next, &outcome);
+        if outcome != SaveOutcome::Saved {
+            return DeleteOutcome::Save(outcome);
+        }
+        if request.cancel.is_cancelled() {
+            return DeleteOutcome::IntentClear(RecordOutcome::Quitting);
+        }
+        if settings::read(&self.app_dir) != Ok(Disk::Present(next)) {
+            return DeleteOutcome::IntentClear(RecordOutcome::Unknown);
+        }
+        if request.cancel.is_cancelled() {
+            return DeleteOutcome::IntentClear(RecordOutcome::Quitting);
+        }
+        let clear = request.target.gate.clear_completed(id);
+        if clear != RecordOutcome::Recorded {
+            return DeleteOutcome::IntentClear(clear);
+        }
+        DeleteOutcome::Done
+    }
+
+    /// A save from the settings dialog (Slice 2C-4): `settings::save_over` decides and writes. Only
+    /// a save that took (`Saved`) changes the settings in force: they are then exactly what was
+    /// written, as a new reading (a new `revision`), which the UI hands to the instance manager the
+    /// way it hands a reload. Whatever else became of it changes nothing here: a conflict, a
+    /// refusal, a failure, and a result that is not known (the file is then neither the basis nor
+    /// what was written, and is not taken as either).
+    ///
+    /// Review round 1 (S2C4-04): a save whose result is not known makes the file this controller's
+    /// own "not known" state (`SAVE_UNKNOWN`, a new reading): the settings it last read are no
+    /// longer taken as what is on disk; the UI hands that to the manager like an unusable file
+    /// (nothing starts on the old settings); every save after it, queued already or asked for
+    /// later, is refused here without touching the file, until a reload reads a valid file again.
+    pub fn save(&mut self, request: SaveRequest) {
+        Self::prepare_save();
+        let outcome = self.write_save(&request.basis, &request.next);
+        self.take_outcome(request, outcome);
+    }
+
+    fn prepare_save() {
+        if fault::take(Fault::SaveSlow) {
+            // Self-test: a slow save, until the self-test lets it go.
+            fault::pause_while_held(Fault::SaveSlow, Duration::from_secs(20));
+        }
+        #[cfg(test)]
+        tests::BEFORE_SAVE.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook();
+            }
+        });
+    }
+
+    fn write_save(&self, basis: &Disk, next: &Settings) -> SaveOutcome {
+        match &self.invalid {
+            // The file is not known to be what was last read (or is not usable): nothing is
+            // written over it.
+            Some(code) => SaveOutcome::Conflict(settings::Conflict::Unusable(code.clone())),
+            None => {
+                let outcome = settings::save_over(&self.app_dir, basis, next);
+                if outcome == SaveOutcome::Saved && fault::take(Fault::SaveUnknown) {
+                    // Self-test: written, and then not known to be (as after a rename that
+                    // reported an error and a file that reads as neither).
+                    SaveOutcome::Unknown
+                } else {
+                    outcome
+                }
+            }
+        }
+    }
+
+    /// What a save's outcome does to this controller's state.
+    fn take_outcome(&mut self, request: SaveRequest, outcome: SaveOutcome) {
+        self.apply_save_result(&request.next, &outcome);
+        self.save = Some(SaveReport {
+            id: request.id,
+            outcome,
+        });
+    }
+
+    fn apply_save_result(&mut self, next: &Settings, outcome: &SaveOutcome) {
+        match outcome {
+            SaveOutcome::Saved => {
+                self.revision += 1;
+                self.settings = Some(next.clone());
+                self.present = true;
+                self.invalid = None;
+            }
+            SaveOutcome::Unknown => {
+                self.revision += 1;
+                self.invalid = Some(SAVE_UNKNOWN.into());
+            }
+            _ => {}
         }
     }
 
@@ -282,45 +743,47 @@ impl Controller {
         self.refresh_autostart();
     }
 
+    /// The file as it is on disk now, to change one field of it: `None` (and said so) when it, or
+    /// the last reading of it, cannot be used.
     fn settings_for_change(&mut self) -> Option<Settings> {
         if self.invalid.is_some() {
             self.fail(OpError::SettingsInvalidNoChange);
             return None;
         }
-        Some(self.settings.clone().unwrap_or_default())
+        match settings::load(&self.app_dir) {
+            Ok(on_disk) => Some(on_disk),
+            Err(_) => {
+                self.fail(OpError::SettingsInvalidNoChange);
+                None
+            }
+        }
     }
 
+    /// Turns the tray's own start at logon on or off: the registry, then `autostart` in the file.
+    /// Nothing else in the file changes, and the instances in force are not touched.
     pub fn toggle_autostart(&mut self) {
         let Some(mut next) = self.settings_for_change() else {
             return;
         };
-        next.autostart = !next.autostart;
-        let Ok(before) = self.change_registry(next.autostart, OpError::AutostartChangeFailed)
-        else {
+        let wanted = !self
+            .settings
+            .as_ref()
+            .map_or(Settings::default().autostart, |s| s.autostart);
+        next.autostart = wanted;
+        let Ok(before) = self.change_registry(wanted, OpError::AutostartChangeFailed) else {
             return;
         };
         if settings::save(&self.app_dir, &next).is_err() {
             self.undo_after_failed_save(&before);
             return;
         }
-        self.settings = Some(next);
+        match &mut self.settings {
+            Some(in_force) => in_force.autostart = wanted,
+            None => self.settings = Some(next),
+        }
         self.last_error = None;
         self.registry_inconsistent = false;
         self.refresh_autostart();
-    }
-
-    pub fn toggle_server_autostart(&mut self) {
-        let Some(mut next) = self.settings_for_change() else {
-            return;
-        };
-        next.server_autostart = !next.server_autostart;
-        match settings::save(&self.app_dir, &next) {
-            Ok(()) => {
-                self.settings = Some(next);
-                self.last_error = None;
-            }
-            Err(_) => self.fail(OpError::SettingsSaveFailed),
-        }
     }
 
     /// The user asked to point the Run value at this executable (it was moved). Only when the
@@ -340,24 +803,16 @@ impl Controller {
         self.refresh_autostart();
     }
 
-    /// Reads the settings file again without touching the last error: a server start happened, so
-    /// what "restart needed" is judged against changed. Nothing is written and nothing restarted.
-    pub fn resync(&mut self) {
-        self.load();
-        self.refresh_autostart();
-    }
-
     /// One operation from the menu. The write operations are finished (saved, or restored and
     /// verified) before this returns: nothing here is interrupted half way.
     pub fn perform(&mut self, action: Action) {
         match action {
             Action::ToggleAutostart => self.toggle_autostart(),
-            Action::ToggleServerAutostart => self.toggle_server_autostart(),
             Action::RepairAutostart => self.repair_autostart(),
             Action::OpenSettings => self.open_settings(),
             Action::Reload => self.reload(),
             Action::OpenLogs => self.open_logs(),
-            Action::Start | Action::Stop | Action::Restart | Action::Quit => {}
+            Action::StartAll | Action::StopAll | Action::Quit | Action::OpenSettingsDialog => {}
         }
     }
 
@@ -403,11 +858,16 @@ impl Controller {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::autostart::{Approval, RunRegistry};
     use std::fs;
-    use std::sync::Mutex as StdMutex;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    thread_local! {
+        pub(crate) static BEFORE_SAVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     /// `Controller` needs `Send`; a registry shared with the test is wrapped in a mutex. Faults can
     /// be injected per operation: the Nth write (set or delete) fails, the Nth read lies.
@@ -494,17 +954,26 @@ mod tests {
         dir: PathBuf,
         registry: Shared,
         opened: Opened,
-        applied: SharedApplied,
         controller: Controller,
     }
     impl Drop for Rig {
         fn drop(&mut self) {
+            mend_the_settings_file(self);
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
 
     fn exe() -> PathBuf {
         PathBuf::from(r"C:\Program Files\Memocampus\memocampus-tray.exe")
+    }
+
+    pub(crate) fn controller_at(app_dir: &Path) -> Controller {
+        Controller::new(
+            app_dir.to_path_buf(),
+            exe(),
+            Box::new(Shared::default()),
+            Box::new(Opened::default()),
+        )
     }
 
     fn rig(name: &str) -> Rig {
@@ -519,19 +988,16 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let registry = Shared::default();
         let opened = Opened::default();
-        let applied: SharedApplied = Arc::default();
         let controller = Controller::new(
             dir.clone(),
             exe(),
             Box::new(registry.clone()),
             Box::new(opened.clone()),
-            Arc::clone(&applied),
         );
         Rig {
             dir,
             registry,
             opened,
-            applied,
             controller,
         }
     }
@@ -548,8 +1014,9 @@ mod tests {
     fn without_a_file_the_defaults_are_shown_and_nothing_is_written_or_registered() {
         let rig = rig("fresh");
         let state = rig.controller.state();
-        assert_eq!(state.listen_port, 8765);
-        assert!(state.autostart_setting && state.server_autostart_setting);
+        let in_force = state.settings.clone().unwrap();
+        assert!(in_force.instances.is_empty(), "no instance is made up");
+        assert!(state.autostart_setting);
         assert_eq!(state.autostart, Autostart::NotRegistered);
         assert!(
             !settings::path(&rig.dir).exists(),
@@ -656,7 +1123,6 @@ mod tests {
             Some("settings_invalid_json")
         );
         rig.controller.toggle_autostart();
-        rig.controller.toggle_server_autostart();
         assert_eq!(
             fs::read_to_string(settings::path(&rig.dir)).unwrap(),
             "{ not json"
@@ -671,64 +1137,21 @@ mod tests {
     #[test]
     fn a_reload_keeps_the_previous_valid_settings_when_the_file_turns_invalid() {
         let mut rig = rig("reload");
-        write_settings(
-            &rig,
-            &Settings {
-                listen_port: 9100,
-                ..Settings::default()
-            },
-        );
+        let port =
+            |state: &ControllerState| state.settings.as_ref().unwrap().instances[0].listen_port;
+        write_settings(&rig, &one_instance(9100));
         rig.controller.reload();
-        assert_eq!(rig.controller.state().listen_port, 9100);
+        assert_eq!(port(&rig.controller.state()), 9100);
         fs::write(settings::path(&rig.dir), "garbage").unwrap();
         rig.controller.reload();
         let state = rig.controller.state();
-        assert_eq!(
-            state.listen_port, 9100,
-            "the last valid settings stay in force"
-        );
+        assert_eq!(port(&state), 9100, "the last valid settings stay in force");
         assert!(state.settings_invalid.is_some());
-        write_settings(
-            &rig,
-            &Settings {
-                listen_port: 9200,
-                ..Settings::default()
-            },
-        );
+        write_settings(&rig, &one_instance(9200));
         rig.controller.reload();
         let state = rig.controller.state();
-        assert_eq!(state.listen_port, 9200);
+        assert_eq!(port(&state), 9200);
         assert_eq!(state.settings_invalid, None);
-    }
-
-    #[test]
-    fn a_change_that_needs_a_restart_is_flagged_and_nothing_is_restarted() {
-        let mut rig = rig("pending");
-        write_settings(&rig, &Settings::default());
-        rig.controller.reload();
-        rig.applied
-            .lock()
-            .unwrap()
-            .record(Some(&Settings::default()));
-        assert!(!rig.controller.state().pending_restart);
-        write_settings(
-            &rig,
-            &Settings {
-                listen_port: 8080,
-                ..Settings::default()
-            },
-        );
-        rig.controller.reload();
-        assert!(
-            rig.controller.state().pending_restart,
-            "the running server still uses 8765"
-        );
-        // The two toggles are not read by the server, so they never ask for a restart.
-        write_settings(&rig, &Settings::default());
-        rig.controller.reload();
-        rig.controller.toggle_server_autostart();
-        assert!(!rig.controller.state().pending_restart);
-        assert!(!rig.controller.state().server_autostart_setting);
     }
 
     #[test]
@@ -828,9 +1251,23 @@ mod tests {
         rig
     }
 
-    /// Makes the next save fail: the file turns into one the tray will not overwrite.
+    /// Makes the next save fail after the registry was changed: the file is still a valid one (the
+    /// change reads it first), but it is read-only, so it cannot be replaced.
     fn break_the_settings_file(rig: &Rig) {
-        fs::write(settings::path(&rig.dir), "{\"version\":2}").unwrap();
+        let file = settings::path(&rig.dir);
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+    }
+
+    fn mend_the_settings_file(rig: &Rig) {
+        let file = settings::path(&rig.dir);
+        if let Ok(metadata) = fs::metadata(&file) {
+            let mut permissions = metadata.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(&file, permissions);
+        }
     }
 
     fn untouched_other(rig: &Rig) {
@@ -997,6 +1434,7 @@ mod tests {
         rig.controller.toggle_autostart();
         assert!(rig.controller.state().registry_inconsistent);
         // The user fixes the file and the registry value is still ours: toggling on now agrees.
+        mend_the_settings_file(&rig);
         write_settings(
             &rig,
             &Settings {
@@ -1011,133 +1449,272 @@ mod tests {
         assert_eq!(state.last_error, None);
     }
 
-    #[test]
-    fn the_restart_flag_follows_what_the_server_was_started_with() {
-        // S2-04: the file differs while the server runs with the old values: flagged. After a
-        // restart the server was started with the file's values, so the flag is recomputed away.
-        let mut rig = rig("afterrestart");
-        write_settings(&rig, &Settings::default());
-        rig.controller.reload();
-        rig.applied
-            .lock()
-            .unwrap()
-            .record(Some(&Settings::default()));
-        let edited = Settings {
-            listen_port: 8123,
-            allow_hosts: vec!["muse.example.ts.net".into()],
-            ..Settings::default()
-        };
-        write_settings(&rig, &edited);
-        rig.controller.reload();
-        assert!(
-            rig.controller.state().pending_restart,
-            "right after the reload"
-        );
-        // The restart: the supervisor's settings source recorded what it started with.
-        rig.applied.lock().unwrap().record(Some(&edited));
-        rig.controller.reload();
-        assert!(
-            !rig.controller.state().pending_restart,
-            "after the restart completed"
-        );
-    }
-
-    fn with_port(port: u16) -> Settings {
+    fn one_instance(port: u16) -> Settings {
         Settings {
-            listen_port: port,
+            instances: vec![settings::Instance {
+                id: "0f8fad5b-d9cb-469f-a165-70867728950e".into(),
+                name: "Personal".into(),
+                description: None,
+                vault_path: r"C:\Vaults\p.sqlite3".into(),
+                listen_port: port,
+                allow_hosts: Vec::new(),
+                server_autostart: true,
+            }],
             ..Settings::default()
         }
     }
 
-    /// What the UI does on a snapshot: look at the generation and, if a start happened, resync.
-    fn ui_step(rig: &mut Rig, watch: &mut AppliedWatch) {
-        if watch.news(&rig.applied) {
-            rig.controller.resync();
-        }
-    }
-
     #[test]
-    fn a_to_b_to_a_without_a_reload_clears_the_stale_notice_after_a_restart() {
-        // S2-04 (second review): started with A, the file becomes B and is reloaded (notice), the
-        // file goes back to A and is NOT reloaded, then a restart. The applied value is A both
-        // before and after, so comparing values sees nothing; the generation does.
-        let mut rig = rig("aba");
-        let mut watch = AppliedWatch::default();
-        write_settings(&rig, &with_port(8000)); // A
+    fn every_reading_of_the_file_is_a_new_revision_and_a_toggle_is_not() {
+        let mut rig = rig("revision");
+        let first = rig.controller.state().revision;
+        write_settings(&rig, &one_instance(9100));
         rig.controller.reload();
-        rig.applied.lock().unwrap().record(Some(&with_port(8000)));
-        ui_step(&mut rig, &mut watch);
-        write_settings(&rig, &with_port(9000)); // B
-        rig.controller.reload();
-        assert!(rig.controller.state().pending_restart);
-        assert_eq!(rig.controller.state().listen_port, 9000);
-        write_settings(&rig, &with_port(8000)); // back to A, not reloaded
-        assert!(rig.controller.state().pending_restart, "stale, still B");
-        // The restart reads A again.
-        rig.applied.lock().unwrap().record(Some(&with_port(8000)));
-        ui_step(&mut rig, &mut watch);
-        let state = rig.controller.state();
-        assert!(!state.pending_restart, "no notice: the server runs with A");
-        assert_eq!(state.listen_port, 8000, "and the tray shows A");
-    }
-
-    #[test]
-    fn a_restart_that_read_the_same_settings_is_still_noticed() {
-        let mut watch = AppliedWatch::default();
-        let applied: SharedApplied = Arc::default();
-        assert!(!watch.news(&applied), "nothing has happened yet");
-        applied.lock().unwrap().record(Some(&Settings::default()));
-        assert!(watch.news(&applied));
-        assert!(!watch.news(&applied), "once per attempt");
-        applied.lock().unwrap().record(Some(&Settings::default()));
-        assert!(watch.news(&applied), "same value, new attempt");
-    }
-
-    #[test]
-    fn a_failed_read_at_start_is_not_shown_as_applied() {
-        // The server was started with 8000; the file is then broken and a restart refuses to start
-        // (fail closed): nothing runs with the old values on the tray's say-so, no notice is
-        // judged against them, and the invalid file is reported.
-        let mut rig = rig("readfail");
-        let mut watch = AppliedWatch::default();
-        write_settings(&rig, &with_port(8000));
-        rig.controller.reload();
-        rig.applied.lock().unwrap().record(Some(&with_port(8000)));
-        ui_step(&mut rig, &mut watch);
+        let valid = rig.controller.state();
+        assert!(valid.revision > first);
+        assert_eq!(valid.settings, Some(one_instance(9100)));
         fs::write(settings::path(&rig.dir), "garbage").unwrap();
-        rig.applied.lock().unwrap().record(None); // the attempt that failed
-        ui_step(&mut rig, &mut watch);
-        let state = rig.controller.state();
-        assert!(state.settings_invalid.is_some(), "the file is reported");
-        assert!(!state.pending_restart, "no start is claimed to be applied");
-        assert_eq!(
-            fs::read_to_string(settings::path(&rig.dir)).unwrap(),
-            "garbage",
-            "the file is not touched"
+        rig.controller.reload();
+        let invalid = rig.controller.state();
+        assert!(
+            invalid.revision > valid.revision,
+            "an invalid reading is one too"
         );
-        // Fixed and started again: applied, nothing pending.
-        write_settings(&rig, &with_port(8100));
-        rig.applied.lock().unwrap().record(Some(&with_port(8100)));
-        ui_step(&mut rig, &mut watch);
-        let state = rig.controller.state();
-        assert_eq!(state.settings_invalid, None);
-        assert!(!state.pending_restart);
-        assert_eq!(state.listen_port, 8100);
+        assert_eq!(
+            invalid.settings,
+            Some(one_instance(9100)),
+            "the last valid settings stay in force"
+        );
+        write_settings(&rig, &one_instance(9100));
+        rig.controller.reload();
+        let revision = rig.controller.state().revision;
+        rig.controller.toggle_autostart();
+        assert_eq!(rig.controller.state().revision, revision);
     }
 
     #[test]
-    fn a_resync_does_not_clear_an_error_and_writes_nothing() {
-        let mut rig = rig("resync");
-        write_settings(&rig, &Settings::default());
+    fn the_toggle_keeps_an_unreloaded_edit_of_the_instances_and_takes_none_into_force() {
+        let mut rig = rig("keepedit");
+        write_settings(&rig, &one_instance(9100));
         rig.controller.reload();
-        let before = fs::read_to_string(settings::path(&rig.dir)).unwrap();
-        rig.controller.open_logs(); // no log folder: an error is shown
-        assert!(rig.controller.state().last_error.is_some());
-        rig.controller.resync();
-        assert!(rig.controller.state().last_error.is_some());
+        // The user edits the instances and has not reloaded yet.
+        write_settings(&rig, &one_instance(9200));
+        rig.controller.toggle_autostart();
+        let on_disk = settings::load(&rig.dir).unwrap();
+        assert_eq!(
+            on_disk.instances,
+            one_instance(9200).instances,
+            "the edit is kept"
+        );
+        assert!(!on_disk.autostart, "and only autostart changed");
+        let state = rig.controller.state();
+        assert_eq!(
+            state.settings.unwrap().instances,
+            one_instance(9100).instances,
+            "the instances in force change only by a reload"
+        );
+        assert!(!state.autostart_setting);
+    }
+
+    fn request(id: u64, basis: Disk, next: Settings) -> SaveRequest {
+        SaveRequest { id, basis, next }
+    }
+
+    /// Slice 2C-4: a save that took is a new reading of exactly what was written; anything else
+    /// changes nothing in force, and each says what became of it under its own id.
+    #[test]
+    fn only_a_save_that_took_changes_the_settings_in_force_as_a_new_reading() {
+        let mut rig = rig("save");
+        write_settings(&rig, &one_instance(9100));
+        rig.controller.reload();
+        let before = rig.controller.state();
+        assert!(before.present && before.save.is_none());
+        rig.controller.save(request(
+            7,
+            Disk::Present(one_instance(9100)),
+            one_instance(9200),
+        ));
+        let saved = rig.controller.state();
+        assert_eq!(
+            saved.save,
+            Some(SaveReport {
+                id: 7,
+                outcome: SaveOutcome::Saved
+            })
+        );
+        assert_eq!(saved.settings, Some(one_instance(9200)));
+        assert!(
+            saved.revision > before.revision,
+            "a new reading for the manager"
+        );
+        assert_eq!(settings::load(&rig.dir).unwrap(), one_instance(9200));
+        // The file changed behind the dialog's back: a conflict, nothing in force changes.
+        write_settings(&rig, &one_instance(9300));
+        rig.controller.save(request(
+            8,
+            Disk::Present(one_instance(9200)),
+            one_instance(9400),
+        ));
+        let conflict = rig.controller.state();
+        assert_eq!(
+            conflict.save,
+            Some(SaveReport {
+                id: 8,
+                outcome: SaveOutcome::Conflict(settings::Conflict::Changed)
+            })
+        );
+        assert_eq!(conflict.settings, Some(one_instance(9200)));
+        assert_eq!(conflict.revision, saved.revision);
+        assert_eq!(settings::load(&rig.dir).unwrap(), one_instance(9300));
+        // A refusal by the rules: nothing written, nothing in force changes.
+        let mut bad = one_instance(9300);
+        bad.instances[0].name = String::new();
+        rig.controller
+            .save(request(9, Disk::Present(one_instance(9300)), bad));
+        let refused = rig.controller.state();
+        assert!(matches!(
+            refused.save,
+            Some(SaveReport {
+                id: 9,
+                outcome: SaveOutcome::Refused(_)
+            })
+        ));
+        assert_eq!(refused.revision, saved.revision);
+        assert_eq!(settings::load(&rig.dir).unwrap(), one_instance(9300));
+        // The logon start and the registry are never touched by a save.
+        assert!(rig.registry.value.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn no_file_is_told_apart_from_an_empty_one_and_the_first_save_makes_it() {
+        let mut rig = rig("save-first");
+        let fresh = rig.controller.state();
+        assert!(!fresh.present, "no file");
+        assert_eq!(fresh.settings, Some(Settings::default()));
+        rig.controller
+            .save(request(1, Disk::Missing, one_instance(9100)));
+        let state = rig.controller.state();
+        assert_eq!(state.save.unwrap().outcome, SaveOutcome::Saved);
+        assert!(state.present);
+        assert_eq!(settings::load(&rig.dir).unwrap(), one_instance(9100));
+        // A save whose basis was "no file", when there is one now: a conflict.
+        rig.controller
+            .save(request(2, Disk::Missing, one_instance(9200)));
+        assert_eq!(
+            rig.controller.state().save.unwrap().outcome,
+            SaveOutcome::Conflict(settings::Conflict::Created)
+        );
+        assert_eq!(settings::load(&rig.dir).unwrap(), one_instance(9100));
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_file_and_the_settings_in_force() {
+        let mut rig = rig("save-fail");
+        write_settings(&rig, &one_instance(9100));
+        rig.controller.reload();
+        let revision = rig.controller.state().revision;
+        break_the_settings_file(&rig);
+        rig.controller.save(request(
+            3,
+            Disk::Present(one_instance(9100)),
+            one_instance(9200),
+        ));
+        mend_the_settings_file(&rig);
+        let state = rig.controller.state();
+        assert_eq!(state.save.unwrap().outcome, SaveOutcome::Failed);
+        assert_eq!(state.revision, revision);
+        assert_eq!(state.settings, Some(one_instance(9100)));
+        assert_eq!(settings::load(&rig.dir).unwrap(), one_instance(9100));
+    }
+
+    /// Review round 1 (S2C4-04, path B): a save whose result is not known, the controller alive.
+    #[test]
+    fn a_save_whose_result_is_not_known_fails_closed_until_a_valid_reading() {
+        let mut rig = rig("save-unknown");
+        write_settings(&rig, &one_instance(9100));
+        rig.controller.reload();
+        let before = rig.controller.state();
+        rig.controller.take_outcome(
+            request(4, Disk::Present(one_instance(9100)), one_instance(9200)),
+            SaveOutcome::Unknown,
+        );
+        let unknown = rig.controller.state();
+        // A new reading that says "not known": the UI hands it to the manager as unusable.
+        assert!(unknown.revision > before.revision);
+        assert_eq!(unknown.settings_invalid.as_deref(), Some(SAVE_UNKNOWN));
+        assert_eq!(unknown.save.as_ref().unwrap().outcome, SaveOutcome::Unknown);
+        // The settings last read are kept for the record, never taken as the file's now.
+        assert_eq!(unknown.settings, Some(one_instance(9100)));
+        // Every save after it is refused here, the file untouched (the dialog's state aside).
+        let file = fs::read(settings::path(&rig.dir)).unwrap();
+        for basis in [Disk::Present(one_instance(9100)), Disk::Missing] {
+            rig.controller.save(request(5, basis, one_instance(9300)));
+            assert_eq!(
+                rig.controller.state().save.unwrap().outcome,
+                SaveOutcome::Conflict(settings::Conflict::Unusable(SAVE_UNKNOWN.into()))
+            );
+        }
+        assert_eq!(fs::read(settings::path(&rig.dir)).unwrap(), file);
+        // A reload that cannot read a valid file does not end it (another code says why).
+        fs::write(settings::path(&rig.dir), "{ not json").unwrap();
+        rig.controller.reload();
+        let still = rig.controller.state();
+        assert!(still.settings_invalid.is_some());
+        rig.controller.save(request(
+            6,
+            Disk::Present(one_instance(9100)),
+            one_instance(9300),
+        ));
+        assert!(matches!(
+            rig.controller.state().save.unwrap().outcome,
+            SaveOutcome::Conflict(settings::Conflict::Unusable(_))
+        ));
         assert_eq!(
             fs::read_to_string(settings::path(&rig.dir)).unwrap(),
-            before
+            "{ not json"
         );
+        // Only a valid reading ends it, as a new revision; saving works again.
+        write_settings(&rig, &one_instance(9200));
+        rig.controller.reload();
+        let recovered = rig.controller.state();
+        assert_eq!(recovered.settings_invalid, None);
+        assert!(recovered.revision > still.revision);
+        assert_eq!(recovered.settings, Some(one_instance(9200)));
+        rig.controller.save(request(
+            7,
+            Disk::Present(one_instance(9200)),
+            one_instance(9300),
+        ));
+        assert_eq!(
+            rig.controller.state().save.unwrap().outcome,
+            SaveOutcome::Saved
+        );
+    }
+
+    #[test]
+    fn a_version_1_file_is_reported_and_never_rewritten_by_any_operation() {
+        let mut rig = rig("legacy");
+        let v1 = r#"{"version":1,"autostart":true,"server_autostart":true,"listen_port":8765,"allow_hosts":[],"vault_mode":"follow_active","pinned_vault_path":null}"#;
+        fs::write(settings::path(&rig.dir), v1).unwrap();
+        rig.controller.reload();
+        let state = rig.controller.state();
+        assert_eq!(
+            state.settings_invalid.as_deref(),
+            Some("settings_v1_needs_update")
+        );
+        rig.controller.first_run();
+        rig.controller.toggle_autostart();
+        rig.controller.open_settings();
+        rig.controller.reload();
+        // Nor by a save from the settings dialog (Slice 2C-4), whatever basis it names.
+        for basis in [Disk::Missing, Disk::Present(Settings::default())] {
+            rig.controller.save(request(1, basis, one_instance(9100)));
+            assert!(matches!(
+                rig.controller.state().save.unwrap().outcome,
+                SaveOutcome::Conflict(settings::Conflict::Unusable(_))
+            ));
+        }
+        assert_eq!(fs::read_to_string(settings::path(&rig.dir)).unwrap(), v1);
+        assert!(rig.registry.value.lock().unwrap().is_none());
     }
 }

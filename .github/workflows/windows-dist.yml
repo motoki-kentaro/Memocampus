@@ -37,7 +37,7 @@ on:
         required: false
         type: string
       extension_version:
-        description: "Optional. If set, extension/manifest.json must carry exactly this version"
+        description: "Optional for test runs; product packaging always requires the Windows release version"
         required: false
         type: string
 
@@ -97,9 +97,17 @@ jobs:
         shell: pwsh
         env:
           EXTENSION_VERSION: ${{ inputs.extension_version }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ inputs.channel }}
         run: |
           $argsList = @('scripts/package-extension.mjs', '--out', 'dist/extension')
-          if ($env:EXTENSION_VERSION) { $argsList += @('--expect-version', $env:EXTENSION_VERSION) }
+          if ($env:CHANNEL -eq 'product') {
+            if (-not $env:RELEASE_VERSION) { throw 'product extension packaging requires the Windows release version' }
+            if ($env:EXTENSION_VERSION -and $env:EXTENSION_VERSION -cne $env:RELEASE_VERSION) { throw 'extension_version must match the product version input' }
+            $argsList += @('--expect-version', $env:RELEASE_VERSION)
+          } elseif ($env:EXTENSION_VERSION) {
+            $argsList += @('--expect-version', $env:EXTENSION_VERSION)
+          }
           node @argsList
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v7.0.1
@@ -169,14 +177,17 @@ jobs:
           cargo build --release --locked
       - name: Stage exactly the three release executables
         shell: pwsh
-        run: ./installer/stage.ps1 -BuildDir $env:CARGO_TARGET_DIR -NotOlderThan ([datetime]::Parse($env:BUILD_START, [cultureinfo]::InvariantCulture, 'RoundtripKind'))
+        run: |
+          $stageDir = Join-Path $env:GITHUB_WORKSPACE 'target-dist\stage'
+          ./installer/stage.ps1 -BuildDir $env:CARGO_TARGET_DIR -StageDir $stageDir -NotOlderThan ([datetime]::Parse($env:BUILD_START, [cultureinfo]::InvariantCulture, 'RoundtripKind'))
       - name: Installer static checks incl. the stage (after staging)
         shell: pwsh
         run: ./installer/verify-static.ps1
       - name: Build the setup program
         shell: pwsh
         run: |
-          $params = @{ Version = $env:APP_VERSION; Channel = $env:CHANNEL; Iscc = $env:ISCC_PATH; Commit = $env:GITHUB_SHA; OutDir = 'dist' }
+          $stageDir = Join-Path $env:GITHUB_WORKSPACE 'target-dist\stage'
+          $params = @{ Version = $env:APP_VERSION; Channel = $env:CHANNEL; Iscc = $env:ISCC_PATH; Commit = $env:GITHUB_SHA; OutDir = 'dist'; StageDir = $stageDir }
           if ($env:TAG) { $params.Tag = $env:TAG }
           ./installer/build.ps1 @params
       - name: Summary (what this run did and did not prove)

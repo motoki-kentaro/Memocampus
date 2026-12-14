@@ -24,6 +24,19 @@
         </div>
       </section>
 
+      <section id="profile-start" class="card" aria-labelledby="profile-start-heading" hidden>
+        <h2 id="profile-start-heading" data-i18n="optionsProfileStartHeading"></h2>
+        <p data-i18n="optionsProfileStartText"></p>
+        <p data-i18n="optionsOnboardingNotYet"></p>
+        <p id="profile-start-vault" class="status" role="status"></p>
+        <div class="actions">
+          <a href="sidepanel.html#settings" target="_blank" rel="noopener" data-i18n="optionsOpenVaultSettings"></a>
+          <button id="profile-vault-recheck" type="button" data-i18n="optionsVaultRecheck"></button>
+          <button id="profile-start-recording" type="button" class="primary" disabled data-i18n="optionsProfileStartRecording"></button>
+        </div>
+        <p id="profile-start-status" class="status" role="status" hidden></p>
+      </section>
+
       <section class="card" aria-labelledby="active-heading">
         <h2 id="active-heading" tabindex="-1" data-i18n="optionsActiveHeading"></h2>
         <dl class="facts">

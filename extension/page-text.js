@@ -1,6 +1,8 @@
 // Page UI text. Every text is a message of the extension's catalogs (Issue #77); keep text out of UI logic.
 import { formatFullDate } from "./format.js";
 import { formatNumber, messageTable, t } from "./i18n.js";
+import { describeErrorCode } from "./search-client.js";
+import { PROFILE_ERROR_CODES } from "./profile-scope.js";
 const PAGE_TEXT_KEYS = Object.freeze({
   tab: "pageTabName", search: "pageSearchPlaceholder", refresh: "pageRefresh", more: "pageMore",
   bulk: "pageDeleteMatching", all: "pageDeleteAll", open: "pageOpen", openNote: "pageOpenNote",
@@ -38,7 +40,8 @@ const PAGE_ERROR_TEXT_KEYS = Object.freeze({
   export_recovery_needed: "pageErrorExportRecoveryNeeded",
   invalid_query: "pageErrorInvalidQuery", page_response_too_large: "pageErrorResponseTooLarge",
 });
-export const pageErrorText = (code) => t(typeof code === "string" && Object.hasOwn(PAGE_ERROR_TEXT_KEYS, code) ? PAGE_ERROR_TEXT_KEYS[code] : "pageErrorGeneric");
+// Issue #105: a profile scope failure (an outdated host, a damaged scope) has its own text, never the generic one.
+export const pageErrorText = (code) => (PROFILE_ERROR_CODES.has(code) ? describeErrorCode(code) : t(typeof code === "string" && Object.hasOwn(PAGE_ERROR_TEXT_KEYS, code) ? PAGE_ERROR_TEXT_KEYS[code] : "pageErrorGeneric"));
 export const pageDate = (ms) => { try { return formatFullDate(new Date(ms).toISOString()); } catch { return "—"; } };
 export const pageBytes = (n) => `${formatNumber(Number(n))} bytes`;
 export const historyLabel = (item) => t("pageHistoryLabel", formatNumber(item.matchedCount), formatNumber(item.eventCount));

@@ -3,6 +3,8 @@
 Status: **implemented on `feature/8-local-mcp-server`; Codex review, PO dogfood and CI pending.**
 Labels as in `issue-012-visible-store-design.md`: **[verified]** was run, **[code]** was read, **[inferred]** is reasoning.
 
+> **Historical design record:** this Issue #8 document predates Profile-scoped Vaults and fixed-target MCP instances. Its early commands and active-Vault behavior describe the original design, not the current product contract. For current stdio and Streamable HTTP setup, see [the current MCP connection guide](mcp-streamable-http.md).
+
 ```text
 Claude Desktop / Claude Code
         │ MCP over stdio (JSON-RPC, one message per line)
