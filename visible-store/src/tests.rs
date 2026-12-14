@@ -2364,7 +2364,11 @@ fn image_and_source_ids_are_opaque_of_two_kinds_and_stable_per_store() {
     let source = sources_of(&f, &image.id).unwrap().items.remove(0);
     opaque(&image.id, "image_");
     opaque(&source.id, "source_");
-    let text = format!("{image:?} {source:?}");
+    // The two IDs are random hex (checked above by `opaque`), so a short canary such as "777" can occur in them by
+    // chance; they are taken out before looking for internal values in every other field.
+    let text = format!("{image:?} {source:?}")
+        .replace(&image.id, "")
+        .replace(&source.id, "");
     let sha = format!("{:064}", 1);
     for internal in [sha.as_str(), PUBLIC_SAVE.id, "777"] {
         assert!(!text.contains(internal), "{internal}");
