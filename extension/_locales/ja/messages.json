@@ -85,6 +85,38 @@
     "message": "MHTML原本と保存履歴をVaultへ保存しました。MCPには公開しません。",
     "description": "Privacy: notification body after a page was saved. Must keep saying that saved pages are not published to MCP."
   },
+  "pageFailures": {
+    "message": "MHTML 保存失敗（このプロファイルの全 Vault）",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureUnread": {
+    "message": "未読",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureRead": {
+    "message": "既読",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureMark": {
+    "message": "既読にする",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureDelete": {
+    "message": "通知を削除",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureVault": {
+    "message": "保存先 Vault",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureUnknown": {
+    "message": "不明",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureStorage": {
+    "message": "通知を読み込めないか、更新できません。",
+    "description": "Page tab MHTML failure notifications."
+  },
   "pageSaveFailedTitle": {
     "message": "ページを保存できませんでした",
     "description": "Notification title when saving a page failed."

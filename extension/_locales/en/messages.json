@@ -85,6 +85,38 @@
     "message": "Saved the original MHTML and its save record to the Vault. It is not published to MCP.",
     "description": "Privacy: notification body after a page was saved. Must keep saying that saved pages are not published to MCP."
   },
+  "pageFailures": {
+    "message": "MHTML save failures (all Vaults in this profile)",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureUnread": {
+    "message": "Unread",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureRead": {
+    "message": "Read",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureMark": {
+    "message": "Mark as read",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureDelete": {
+    "message": "Delete notification",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureVault": {
+    "message": "Target Vault",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureUnknown": {
+    "message": "Unknown",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureStorage": {
+    "message": "Could not load or update notifications.",
+    "description": "Page tab MHTML failure notifications."
+  },
   "pageSaveFailedTitle": {
     "message": "Could not save the page",
     "description": "Notification title when saving a page failed."

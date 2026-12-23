@@ -74,13 +74,13 @@ function fakeHost() {
   };
 }
 
-async function startWorker({ i18n = chromeI18n, host = fakeHost(), menus: existing = null, session = {} } = {}) {
+async function startWorker({ i18n = chromeI18n, host = fakeHost(), menus: existing = null, session = {}, data = new Map() } = {}) {
   const listeners = {};
   const on = (name) => ({ addListener: (fn) => ((listeners[name] ??= []).push(fn)) });
-  const data = new Map();
   const writes = [];
   const calls = { notifications: [], badge: [], titles: [] };
   const runtime = {
+    getURL: (path) => "chrome-extension://test/" + path,
     onStartup: on("startup"), onInstalled: on("installed"), onMessage: on("message"),
     sendMessage: async () => {}, connectNative() {}, lastError: undefined,
     // Issue #105: as a host that keeps profiles apart (the request out of its wrapper).
@@ -343,4 +343,92 @@ test("the stand-in substitutes like Chrome even for a catalog in another folder"
   assert.equal(i18n.getMessage("noSuch"), "");
   assert.deepEqual(i18n.missing, ["noSuch"]);
   assert.throws(() => i18n.getMessage("badgeEventsNotRecorded", ["1"]), /takes 2 substitution/);
+});
+
+const pageClick = { menuItemId: "memocampus-save-page" };
+const pageTab = { id: 5, url: "https://private.test/?token=SECRET", title: "<img onerror=SECRET>", incognito: false, status: "loading" };
+function act(worker, type, id) {
+  return new Promise((resolve, reject) => {
+    const sender = { url: chrome.runtime.getURL("sidepanel.html") };
+    if (!worker.listeners.message.some((fn) => fn({ type, id }, sender, resolve))) reject(new Error("No handler"));
+  });
+}
+
+test("manual MHTML failures survive success and restart, concurrent edits affect only their ids", async () => {
+  const data = new Map();
+  const rows = () => data.get("pageSaveFailures");
+  const worker = await startWorker({ data });
+  const fail = () => worker.fire("menuClick", pageClick, pageTab);
+  await Promise.all([fail(), fail(), fail()]);
+  assert.equal(rows().length, 3);
+  assert.equal(new Set(rows().map((r) => r.id)).size, 3);
+  assert.ok(rows().every((r) => !r.read && r.code === "navigation_changed" && Date.parse(r.at)));
+  assert.doesNotMatch(worker.stored(), /SECRET|private\.test/);
+  assert.equal(worker.calls.notifications.length, 3);
+  assert.equal(worker.calls.badge.at(-1), "!");
+  const [a, b, c] = rows();
+  await Promise.all([act(worker, "page-failure-read", a.id), act(worker, "page-failure-delete", b.id), fail()]);
+  assert.deepEqual(rows().slice(1), [{ ...a, read: true }, c]);
+  assert.equal(rows().length, 3);
+  assert.equal(worker.calls.badge.at(-1), "!");
+  const before = structuredClone(rows());
+  const tab = { ...pageTab, status: "complete" };
+  chrome.tabs.get = async () => tab;
+  chrome.webNavigation.getFrame = async () => ({ url: tab.url, documentId: "doc", documentLifecycle: "active" });
+  chrome.pageCapture = { saveAsMHTML: async () => new Blob(["x"]) };
+  chrome.runtime.connectNative = () => {
+    let reply;
+    const types = { page_save_open: "page_save_opened", page_save_begin: "page_save_ready", page_save_chunk: "page_save_chunk_ack", page_save_prepare: "page_save_prepared", page_save_commit: "page_saved" };
+    return {
+      onMessage: { addListener(fn) { reply = fn; } }, onDisconnect: { addListener() {} }, disconnect() {},
+      postMessage({ request }) {
+        reply({ ok: true, type: types[request.type], saveId: request.saveId, vaultToken: "a".repeat(64), generation: "A",
+          maxBytes: 128 * 1024 * 1024, chunkBytes: 1024 * 1024, index: 0, received: 1, byteLength: 1, sha256: "b".repeat(64) });
+      },
+    };
+  };
+  await worker.fire("menuClick", pageClick, tab);
+  assert.equal(worker.calls.notifications.at(-1).priority, 0);
+  assert.deepEqual(rows(), before);
+  assert.equal(worker.calls.badge.at(-1), "!");
+  chrome.pageCapture.saveAsMHTML = async () => { throw Error("SECRET"); };
+  await worker.fire("menuClick", pageClick, tab);
+  assert.equal(rows()[0].vaultHint, "aaaaaaaaaaaa");
+  assert.doesNotMatch(worker.stored(), /SECRET|private\.test|a{64}/);
+  const other = await startWorker();
+  assert.equal(other.calls.badge.at(-1), "");
+  const restart = await startWorker({ data });
+  assert.equal(restart.calls.badge.at(-1), "!");
+  assert.equal(rows()[0].vaultHint, "aaaaaaaaaaaa");
+  await act(restart, "page-failure-delete", rows()[0].id);
+  await act(restart, "page-failure-delete", rows()[0].id);
+  assert.equal(restart.calls.badge.at(-1), "!");
+  await act(restart, "page-failure-read", c.id);
+  assert.equal(restart.calls.badge.at(-1), "");
+  assert.deepEqual(rows(), [a, c].map((r) => ({ ...r, read: true })));
+  await restart.fire("menuClick", pageClick, pageTab);
+  await act(restart, "page-failure-delete", rows()[0].id);
+  assert.equal(restart.calls.badge.at(-1), "");
+});
+
+test("excluded visits and private or unsupported manual targets create no durable failure", async () => {
+  const data = new Map();
+  const worker = await startWorker({ data });
+  await worker.navigate(REFUSED);
+  await worker.fire("menuClick", pageClick, { ...pageTab, incognito: true });
+  await worker.fire("menuClick", pageClick, { ...pageTab, url: "chrome://settings" });
+  assert.equal(data.has("pageSaveFailures"), false);
+  assert.equal(worker.calls.notifications.length, 2);
+  chrome.storage.local.set = async () => { throw Error("quota"); };
+  await worker.fire("menuClick", pageClick, pageTab);
+  assert.equal(worker.calls.notifications.length, 3);
+});
+
+test("clearing page failures preserves the image warning", async () => {
+  const data = new Map();
+  const worker = await startWorker({ data, session: { imageSaveFailure: { code: "http_error", status: 404 } } });
+  await worker.fire("menuClick", pageClick, pageTab);
+  await act(worker, "page-failure-delete", data.get("pageSaveFailures")[0].id);
+  assert.equal(worker.calls.badge.at(-1), "!");
+  assert.match(worker.calls.titles.at(-1), /404/);
 });

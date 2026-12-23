@@ -33,6 +33,7 @@ export function createPageSaver(deps) {
       // Never select activeTab/linkUrl/frameUrl. Freeze primitives before the first await.
       const operation = { tabId: tab.id, url: tab.url, title: tab.title ?? "", generation: 0, controller: new AbortController() };
       active = operation;
+      let vaultHint = null;
       const check = () => { if (operation.generation !== 0 || operation.controller.signal.aborted) throw new PageSaveError(operation.controller.signal.reason?.code ?? "navigation_changed"); };
       try {
         const initial = await deps.webNavigation.getFrame({ tabId: operation.tabId, frameId: 0 });
@@ -46,13 +47,14 @@ export function createPageSaver(deps) {
           if (current?.incognito !== false || current.url !== operation.url || current.status === "loading" || frame?.documentId !== initial.documentId || frame.url !== operation.url || frame.errorOccurred || frame.documentLifecycle !== "active") throw new PageSaveError("navigation_changed");
         };
         const saved = await captureAndUploadPage({
+          onOpened: (token) => { vaultHint = token.slice(0, 12); },
           saveId: deps.randomUUID(),
           metadata: { url: operation.url, title: operation.title, capturedAt: deps.now(), incognito: false },
           capture: () => deps.capture({ tabId: operation.tabId }), verify,
           connect: deps.connect, signal: operation.controller.signal, timeoutMs: deps.timeoutMs,
         });
         return { ok: true, saved };
-      } catch (error) { return { ok: false, code: error instanceof PageSaveError ? error.code : "capture_failed" }; }
+      } catch (error) { return { ok: false, vaultHint, code: error instanceof PageSaveError ? error.code : "capture_failed" }; }
       finally { if (active === operation) active = null; }
     },
   };
@@ -78,6 +80,13 @@ const PAGE_ERROR_KEYS = Object.freeze({
   save_id_conflict: "pageSaveErrorSaveIdConflict",
   db_error: "pageSaveErrorDbError",
 });
+
+// Never copy arbitrary host errors, page metadata or the full Vault binding to local storage.
+export function pageFailureCode(code) {
+  if (typeof code !== "string" || code === "never_save" || code.startsWith("policy_") ||
+      code === "unsupported_url" || code === "incognito_not_allowed") return null;
+  return PROFILE_ERROR_CODES.has(code) || Object.hasOwn(PAGE_ERROR_KEYS, code) ? code : "unknown";
+}
 
 export function describePageSaveResult(result) {
   if (result.ok) return { title: t("pageSavedTitle"), message: t("pageSavedMessage") };

@@ -158,6 +158,8 @@ The side panel has four tabs: "URL", "Image", "Page" and "Settings" (⚙).
 - Right-click a page and choose "Save page to Memocampus" to save the page of the tab you clicked in to the Vault as Chrome's MHTML original. A link's target page is not saved.
   - Only `http` / `https` pages can be saved, up to 128 MiB each.
   - Pages in incognito windows are not saved.
+- Review failed saves in the Page tab. The toolbar “!” stays on while any failure is unread, even after a successful save. “Mark as read” keeps the notification available. “Delete notification” removes only the notification. Other warnings can also keep “!” on.
+  - Notifications cover all Vaults in this Chrome profile. The extension stores the time, reason code, abbreviated target Vault identifier when known, notification ID and read status in plain text. Notifications omit page URLs and titles.
 - The "Page" tab lists the saved pages.
   - Saves of the same URL are shown together. You can search by part of the URL or title.
   - "Export MHTML" on each save record writes the original, unchanged, to a file.
