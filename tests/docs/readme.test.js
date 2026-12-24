@@ -177,9 +177,9 @@ test("section 3 gives the same four clean-install steps in both languages", () =
   // 2: obtain the v0.2.0 Windows installer from the Releases page and verify it.
   assert.match(ja2, /GitHub Releasesからv0\.2\.0[^。]*SHA256SUMS/);
   assert.match(en2, /v0\.2\.0 Windows installer from GitHub Releases[^.]*SHA256SUMS/);
-  // 3: add the extension from the Store and check that its version matches the Windows app.
-  assert.match(ja3, /Chrome Web Store[^。]*拡張機能を追加[^。]*Windowsアプリと同じv0\.2\.0/);
-  assert.match(en3, /Chrome Web Store[^.]*v0\.2\.0, the same as the Windows app/);
+  // 3: add the extension from the Store and check the extension version for MHTML notifications.
+  assert.match(ja3, /Chrome Web Store[^。]*拡張機能を追加[^。]*拡張機能がv0\.2\.1/);
+  assert.match(en3, /Chrome Web Store[^.]*extension is v0\.2\.1/);
   // 4: complete per-profile setup, then optionally configure an MCP instance.
   assert.match(ja4, /\[初回セットアップ\]\(#4-初回セットアップ\)/);
   assert.match(ja4, /TrayでMCP Instance/);
@@ -194,12 +194,12 @@ test("section 3 gives the same four clean-install steps in both languages", () =
   assert.match(section(docs[EN], 3), /The store choice opens a page; it does not install the extension/);
 });
 
-// v0.2.0 is the current release; only the canonical releases page is linked (the release's own SHA256SUMS.txt is the
+// v0.2.0 is the Windows release; only the canonical releases page is linked (the release's own SHA256SUMS.txt is the
 // reference for its files, so no release tag or file hash is copied into the READMEs).
 const RELEASES_URL = "https://github.com/motoki-kentaro/Memocampus/releases";
 const releaseLinks = (md) => [...md.matchAll(/\[([^\]]+)\]\(([^)\s]+)\)/g)].filter(([, , url]) => url === RELEASES_URL).map(([, text]) => text);
 
-test("the distribution status names v0.2.0 as the release and keeps the v0.1.0 checks separate from its acceptance", () => {
+test("the distribution status pairs extension v0.2.1 with Windows v0.2.0 and keeps the v0.1.0 checks separate from its acceptance", () => {
   for (const md of [docs[JA], docs[EN]]) {
     assert.equal(releaseLinks(intro(md)).length, 1, "the status notice links the canonical Releases page");
     assert.equal(releaseLinks(section(md, 3)).length, 1, "the Windows app row links the canonical Releases page");
@@ -209,11 +209,11 @@ test("the distribution status names v0.2.0 as the release and keeps the v0.1.0 c
     assert.doesNotMatch(md, /releases\/tag\/v0\.2\.0/);
     assert.doesNotMatch(md, /releases\/tag\/v0\.1\.0/);
   }
-  // The status notice states the matching v0.2.0 pair; no pre-release wording is left anywhere.
-  assert.match(intro(docs[JA]), /どちらもv0\.2\.0を揃えてください/);
-  assert.match(intro(docs[EN]), /use v0\.2\.0 of both/);
-  assert.match(section(docs[JA], 3), /現在のリリースはv0\.2\.0です/);
-  assert.match(section(docs[EN], 3), /The current release is v0\.2\.0/);
+  // The status notice states the extension-only update and unchanged Windows version; no pre-release wording is left anywhere.
+  assert.match(intro(docs[JA]), /拡張機能v0\.2\.1にはWindowsアプリv0\.2\.0/);
+  assert.match(intro(docs[EN]), /use extension v0\.2\.1 with Windows app v0\.2\.0/);
+  assert.match(section(docs[JA], 3), /Windowsアプリはv0\.2\.0です。拡張機能v0\.2\.1[^。]*単独/);
+  assert.match(section(docs[EN], 3), /The Windows app remains at v0\.2\.0\. Extension v0\.2\.1 is an extension-only update/);
   assert.doesNotMatch(docs[JA], /リリース準備中|正式公開後/);
   assert.doesNotMatch(docs[EN], /being prepared|release preparation|After publication/);
   // The v0.2.0 acceptance is stated with its result and what it did not confirm, and points to the acceptance record.

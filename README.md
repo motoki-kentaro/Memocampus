@@ -17,7 +17,7 @@
 Windows版Google Chromeで見たWebページ・画像・ページの原本を、あなたのPC上の「Vault」に記録し、あとから検索・再発見するためのツールです。閲覧情報をユーザー自身が管理し、特定のAIサービスに依存しないことを大切にしています。
 
 > [!IMPORTANT]
-> v0.2.0では、Chrome ProfileごとのVault、複数のMCP Instance、Instance単位の公開承認とHTTP Bearer Token認証を導入しました。Windows版は[GitHub Releases](https://github.com/motoki-kentaro/Memocampus/releases)、拡張機能は[Chrome Web Store](https://chromewebstore.google.com/detail/memocampus/cdklofjfcjagkaclekmicliailmlnfla)から入手し、Windowsアプリと拡張機能はどちらもv0.2.0を揃えてください。v0.1.0からの上書きアップグレードはサポートされません（[9章](#9-v010からの移行とアンインストール)）。
+> v0.2.0では、Chrome ProfileごとのVault、複数のMCP Instance、Instance単位の公開承認とHTTP Bearer Token認証を導入しました。Windows版は[GitHub Releases](https://github.com/motoki-kentaro/Memocampus/releases)、拡張機能は[Chrome Web Store](https://chromewebstore.google.com/detail/memocampus/cdklofjfcjagkaclekmicliailmlnfla)から入手し、拡張機能v0.2.1にはWindowsアプリv0.2.0を使用してください。v0.1.0からの上書きアップグレードはサポートされません（[9章](#9-v010からの移行とアンインストール)）。
 
 ## 1. Memocampusとは
 
@@ -59,12 +59,12 @@ Memocampusは、次の2つの部品を別々に導入します。どちらか一
 
 1. [Installer READMEのクリーンインストール手順](installer/README.md#v020-clean-installation)を確認してください。v0.1.0からの上書きアップグレードはサポートされません。
 2. GitHub Releasesからv0.2.0のWindows Installerを入手し、同じリリースの`SHA256SUMS.txt`と照合してから実行します。Installerは拡張機能をインストールしません。
-3. Chrome Web StoreでMemocampusの拡張機能を追加し、表示されている版がWindowsアプリと同じv0.2.0であることを確認します。
+3. Chrome Web StoreでMemocampusの拡張機能を追加し、MHTML保存失敗の通知一覧を使うには拡張機能がv0.2.1であることを確認します。
 4. 対象Chrome Profileで[初回セットアップ](#4-初回セットアップ)を行い、その後必要ならTrayでMCP Instanceを設定します。
 
 ### リリース状況
 
-- 現在のリリースはv0.2.0です。Windowsアプリと拡張機能は、同じv0.2.0を揃えて使ってください。
+- Windowsアプリはv0.2.0です。拡張機能v0.2.1はChrome Web Store経由で配布する拡張機能単独の更新です。Windowsアプリv0.2.0の再インストールは不要です。
 - Windowsアプリは自動更新しません。配布先のリリース情報を確認してください。
 - v0.1.0からv0.2.0への上書き更新はサポートされません。旧版をアンインストールしてからクリーンインストールしてください（[Installer README](installer/README.md#v020-clean-installation)）。
 - ソースコードから自分でビルドして試す方法は、[開発者向けガイド](docs/development.md)にあります（開発者向けです）。
