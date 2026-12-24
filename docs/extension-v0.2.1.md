@@ -18,10 +18,11 @@ This update is for the extension only. Keep using Windows app v0.2.0. Temporary 
 
 ## PO 向け配布記録（ストア掲載文の対象外）
 
-- 対象は fcf1b15 に対する拡張機能の版更新。Native Host、Windows Installer、MCP Server、Tray は v0.2.0 を維持する。Windows の新規ビルドや配布は行わない。
+- 対象は fcf1b15 に対する拡張機能の版更新。Native Host、Windows Installer、MCP Server、Tray は v0.2.0 を維持する。Windows 製品の再配布は行わない。配布基盤のローカル検証用ビルドは配布対象外。
 - 独立レビュー Round 2 は PASS WITH NOTES でクローズ。PO 判断で公開前の実機 UAT を省略した。実機合格を意味しない。Chrome Web Store 公開後に[確認手順](mhtml-failure-uat.md)を使い、テスト用プロファイルと Vault でドッグフーディングする。ストアへの提出・公開と実機確認は未実施。
 - Node.js v24.22.1 で Extension 1,244 件成功、失敗 0 件。連携試験は実 Host が必要な 8 件、実 Host と MCP が必要な 8 件の計 16 件をスキップ。README・リリース文書・ZIP 回帰は 38 件成功。
-- Windows distribution は単独版に未対応。installer/verify-dist.ps1:101 が全版 0.2.0 固定のため静的検査は 1 件失敗（exit 1）。main 宛の extension/** 変更 PR でもこの検査が走る。さらに installer/build.ps1 の product ビルドと .github/workflows/windows-dist.yml の product パッケージは同一版が必要。extension_version 指定でも解消しない。配布基盤の変更や検査の無効化は行っていない。PR の扱いは PO 判断。
+- バージョン分離前は Windows 配布の静的検査が 0.2.0 固定のため 1 件失敗した。分離後は拡張機能 0.2.1 と Windows 製品 0.2.0 の組み合わせでローカル静的検査を通過。GitHub Actions 上の実行は未確認。
+- 今回の予定タグは `extension-v0.2.1`。今後は拡張機能に `extension-vX.Y.Z`、Windows 製品に `vX.Y.Z` を使用する。既存の `v0.2.0` は統合リリースとして維持する。タグの push による Windows ビルドや自動公開はない。[配布手順](../installer/README.md#versions)を参照。
 
 ### Chrome Web Store 提出用 ZIP
 

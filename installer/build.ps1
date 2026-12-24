@@ -42,10 +42,10 @@ if ($Version -notmatch '^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]
   Fail "version '$Version' is not x.y.z (numbers only, no leading zeros, no suffix)"
 }
 foreach ($part in $Version.Split('.')) { if ([int]$part -gt 65535) { Fail "version part $part is above 65535" } }
-if ($Tag -and $Tag -ne "v$Version") { Fail "tag '$Tag' does not match version '$Version' (expected v$Version)" }
+if ($Tag -and $Tag -cne "v$Version") { Fail "tag '$Tag' does not match version '$Version' (expected v$Version)" }
 
-# The product installer is a single release of the extension and all four Rust packages. Keep the
-# generic test channel usable with arbitrary test versions; product builds must agree with source.
+# The four Windows crates share the installer version. The extension is packaged
+# separately. Test builds may use arbitrary test versions.
 if ($Channel -eq 'product') {
   foreach ($crate in 'native-host', 'mcp-server', 'tray', 'visible-store') {
     $manifestPath = Join-Path $root "$crate\Cargo.toml"
@@ -55,8 +55,6 @@ if ($Channel -eq 'product') {
       Fail "$crate Cargo.toml version does not match product version $Version"
     }
   }
-  $extensionManifest = Get-Content -LiteralPath (Join-Path $root 'extension\manifest.json') -Raw | ConvertFrom-Json
-  if ($extensionManifest.version -cne $Version) { Fail "extension manifest version does not match product version $Version" }
 }
 
 # --- extension id by channel -----------------------------------------------------------------------------

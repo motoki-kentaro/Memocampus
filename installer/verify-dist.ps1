@@ -96,22 +96,41 @@ function Invoke-DistChecks([string]$root, [bool]$quiet) {
   Check 'staging happens after the builds in one explicit shared StageDir with a not-older-than time' ((($wfCode.IndexOf('stage.ps1')) -gt ($wfCode.LastIndexOf('cargo build --release --locked'))) -and ($wfCode -match '(?m)\$stageDir = Join-Path \$env:GITHUB_WORKSPACE ''target-dist\\stage''') -and ($wfCode -match 'stage\.ps1 -BuildDir \$env:CARGO_TARGET_DIR -StageDir \$stageDir -NotOlderThan'))
   Check 'the compile follows staging, passes that same StageDir and does not pass an extension id of its own' ((($wfCode.IndexOf('build.ps1')) -gt ($wfCode.IndexOf('stage.ps1'))) -and ($wfCode -match 'StageDir = \$stageDir') -and ($wfCode -notmatch '(?i)ExtensionId\s*=|-ExtensionId'))
   Check 'the setup program is built from the dispatch inputs through env (version, channel, tag)' (($wfCode -match 'APP_VERSION: \$\{\{ inputs\.version \}\}') -and ($wfCode -match 'CHANNEL: \$\{\{ inputs\.channel \}\}') -and ($wfCode -match 'Version = \$env:APP_VERSION; Channel = \$env:CHANNEL'))
-  $manifestVersion = (ConvertFrom-Json $manifestText).version
+  function Test-DistributionVersion($value) {
+    if ($value -isnot [string] -or $value -cnotmatch '\A(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}\z') { return $false }
+    foreach ($part in $value.Split('.')) { if ([int]$part -gt 65535) { return $false } }
+    return $true
+  }
   $cargoVersions = @($nativeToml, $mcpToml, $trayToml, $visibleToml | ForEach-Object { [regex]::Match($_, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value })
-  Check 'the v0.2.0 product sources share one version and the installer validates it' (($manifestVersion -ceq '0.2.0') -and ($cargoVersions.Count -eq 4) -and (@($cargoVersions | Where-Object { $_ -cne '0.2.0' }).Count -eq 0) -and ($build -match "if \(\`$Channel -eq 'product'\)") -and ($build -match 'Cargo\.toml version does not match product version') -and ($build -match 'extension manifest version does not match product version'))
+  Check 'the four Windows crates share one valid version and product setup enforces it' (
+    ($cargoVersions.Count -eq 4) -and (Test-DistributionVersion $cargoVersions[0]) -and
+    (@($cargoVersions | Where-Object { $_ -cne $cargoVersions[0] }).Count -eq 0) -and
+    $build.Contains("if (`$Channel -eq 'product')") -and
+    $build.Contains("foreach (`$crate in 'native-host', 'mcp-server', 'tray', 'visible-store')") -and
+    $build.Contains('$match.Groups[1].Value -cne $Version') -and
+    $build.Contains('Cargo.toml version does not match product version') -and
+    ($build -notmatch 'extension[\\/]manifest\.json')
+  )
   $up = @([regex]::Matches($wfCode, '(?s)- name: (Upload[^\n]*)\n\s+if: \$\{\{ inputs\.channel == ''(\w+)'' \}\}\n\s+uses: actions/upload-artifact@[^\n]*\n\s+with:\n\s+name: ([^\n]+)\n\s+path: ([^\n]+)'))
   $testUp = @($up | Where-Object { $_.Groups[2].Value -eq 'test' })
   $prodUp = @($up | Where-Object { $_.Groups[2].Value -eq 'product' })
   Check 'the test build is uploaded only for the test channel, named INSTALLER-TEST-NOT-FOR-DISTRIBUTION, from dist/test/' (($testUp.Count -eq 1) -and ($testUp[0].Groups[3].Value -ceq 'INSTALLER-TEST-NOT-FOR-DISTRIBUTION') -and ($testUp[0].Groups[4].Value -ceq 'dist/test/'))
   Check 'the release candidate is uploaded only for the product channel, under another name, from dist/product/' (($prodUp.Count -eq 1) -and ($prodUp[0].Groups[3].Value -ceq 'memocampus-windows-release-candidate') -and ($prodUp[0].Groups[4].Value -ceq 'dist/product/'))
   Check 'the extension ZIP is its own artifact; the setup program is not in it' (($wfCode -match 'name: chrome-extension-store-package\n\s+path: dist/extension/') )
-  Check 'product extension packaging requires the release version; an optional override must agree' (($wfCode -match "if \(\`$env:CHANNEL -eq 'product'\)") -and ($wfCode -match "--expect-version', \`$env:RELEASE_VERSION") -and ($wfCode -match 'EXTENSION_VERSION -and \$env:EXTENSION_VERSION -cne \$env:RELEASE_VERSION') -and ($wfCode -notmatch 'set-host-profile\.mjs product'))
+  Check 'the ZIP checks the requested extension version or manifest independently of Windows' (
+    $wfCode.Contains('EXTENSION_VERSION: ${{ inputs.extension_version }}') -and
+    $wfCode.Contains('$expected = $env:EXTENSION_VERSION') -and
+    $wfCode.Contains('if (-not $expected) {') -and
+    $wfCode.Contains('$expected = (Get-Content -LiteralPath ''extension/manifest.json'' -Raw | ConvertFrom-Json).version') -and
+    $wfCode.Contains('node scripts/package-extension.mjs --out dist/extension --expect-version $expected') -and
+    ($wfCode -notmatch 'RELEASE_VERSION|set-host-profile\.mjs product')
+  )
   Check 'the summary states unsigned, tray window tests not run, real installer E2E not run' (($wfCode -match 'UNSIGNED') -and ($wfCode -match 'NOT_RUN here') -and ($wfCode -match 'install / update / uninstall: NOT_RUN'))
   Check 'the workflow runs the static, negative, compile, Native Messaging and lifecycle checks' (($wfCode -match 'verify-static\.ps1\n') -and ($wfCode -match 'verify-static\.ps1 -Negative') -and ($wfCode -match 'verify-static\.ps1 -Compile') -and ($wfCode -match 'run-selftest\.ps1') -and ($wfCode -match 'run-lifecycle-test\.ps1 .*-SkipTrays') -and ($wfCode -match 'verify-dist\.ps1 -Negative') -and ($wfCode -match 'npm test'))
 
   # --- build.ps1 -----------------------------------------------------------------------------------------------
   Check 'build.ps1: the version must be x.y.z, numbers only, each at most 65535' (($build -match "\^\(0\|\[1-9\]\[0-9\]\{0,4\}\)\\\.\(0\|\[1-9\]\[0-9\]\{0,4\}\)\\\.\(0\|\[1-9\]\[0-9\]\{0,4\}\)\$") -and ($build -match '-gt 65535'))
-  Check 'build.ps1: a tag must be exactly v<version>' ($build -match '\$Tag -ne "v\$Version"')
+  Check 'build.ps1: a tag must be exactly v<version>' ($build -match '\$Tag -cne "v\$Version"')
   Check 'build.ps1: the product channel needs a real id from the release gate, never the synthetic one' (($build -match 'if \(-not \$ExtensionId\) \{ Fail ''the release gate is closed') -and ($build -match 'if \(\$ExtensionId -eq \$TestExtensionId\) \{ Fail ''that is the synthetic') -and ($build -match '-cnotmatch \$idPattern') -and ($build -match '#?\$TestExtensionId = ''abcdefghijklmnopabcdefghijklmnop'''))
   Check 'build.ps1: the test channel always uses the synthetic id' ($build -match "\`$ExtensionId = \`$TestExtensionId")
   Check 'build.ps1: the compiler must be exactly the required Inno Setup version, read from the compile output' (($build -match "RequiredInno = '7\.1\.1'") -and ($build -match 'Compiler engine version: Inno Setup') -and ($build -match '\$innoVersion -ne \$RequiredInno'))
@@ -179,7 +198,7 @@ function Invoke-DistChecks([string]$root, [bool]$quiet) {
   $gate = $gateText | ConvertFrom-Json
   Check 'the release gate holds null or a 32-letter a-p Web Store id (nothing else)' (($null -eq $gate.extensionId) -or (($gate.extensionId -is [string]) -and ($gate.extensionId -cmatch '^[a-p]{32}$') -and ($gate.extensionId -ne 'abcdefghijklmnopabcdefghijklmnop')))
   $m = $manifestText | ConvertFrom-Json
-  Check 'the extension manifest is Manifest V3 with a dotted numeric version and no key' (($m.manifest_version -eq 3) -and ($m.version -match '^\d+(\.\d+){0,3}$') -and ($null -eq $m.PSObject.Properties['key']))
+  Check 'the extension manifest is Manifest V3 with a dotted numeric version and no key' (($m.manifest_version -eq 3) -and (Test-DistributionVersion $m.version) -and ($null -eq $m.PSObject.Properties['key']))
   Check 'the packager switches only its own copy to the product profile and verifies it' (($pkg -match 'withProfile\(config, "product"\)') -and ($pkg -match 'profileOf\(after\) !== "product"') -and ($pkg -match 'mkdtempSync') -and ($pkg -match 'rmSync\(work'))
 
   # --- No secrets or signing material in the pipeline sources ------------------------------------------------
@@ -192,6 +211,7 @@ if ($Negative) {
   $m = @(
     @{ n = 'workflow gets write permission'; f = '.github/workflows/windows-dist.yml'; a = "permissions:`n  contents: read"; b = "permissions:`n  contents: write" },
     @{ n = 'a job gets id-token'; f = '.github/workflows/windows-dist.yml'; a = "    timeout-minutes: 30`n"; b = "    timeout-minutes: 30`n    permissions:`n      id-token: write`n" },
+    @{ n = 'extension release tag starts Windows distribution'; f = '.github/workflows/windows-dist.yml'; a = "on:`n  pull_request:"; b = "on:`n  push:`n    tags: ['extension-v*']`n  pull_request:" },
     @{ n = 'push trigger added'; f = '.github/workflows/windows-dist.yml'; a = "on:`n  pull_request:"; b = "on:`n  push:`n    branches: [main]`n  pull_request:" },
     @{ n = 'a secret is read'; f = '.github/workflows/windows-dist.yml'; a = 'APP_VERSION: ${{ inputs.version }}'; b = 'APP_VERSION: ${{ secrets.VERSION }}' },
     @{ n = 'a release is created'; f = '.github/workflows/windows-dist.yml'; a = '      - name: Upload the release candidate'; b = "      - run: gh release create v0.8.0 dist/product/*`n      - name: Upload the release candidate" },
@@ -217,7 +237,7 @@ if ($Negative) {
     @{ n = 'a staged executable change during compile is not rejected'; f = 'installer/build.ps1'; a = 'if ($actualHash -cne $expected.sha256) { Fail "a staged executable changed while compiling: $($expected.fileName)" }'; b = 'if ($false) { Fail "a staged executable changed while compiling: $($expected.fileName)" }' },
     @{ n = 'staged Tray icon verification points at another file'; f = 'installer/build.ps1'; a = '$env:MEMOCAMPUS_ICON_EXE = Join-Path $stage ''memocampus-tray.exe'''; b = '$env:MEMOCAMPUS_ICON_EXE = Join-Path $stage ''wrong.exe''' },
     @{ n = 'version check relaxed in build.ps1'; f = 'installer/build.ps1'; a = "'^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$'"; b = "'^[0-9.]+$'" },
-    @{ n = 'tag check removed in build.ps1'; f = 'installer/build.ps1'; a = 'if ($Tag -and $Tag -ne "v$Version")'; b = 'if ($false)' },
+    @{ n = 'tag check removed in build.ps1'; f = 'installer/build.ps1'; a = 'if ($Tag -and $Tag -cne "v$Version")'; b = 'if ($false)' },
     @{ n = 'release gate bypassed in build.ps1'; f = 'installer/build.ps1'; a = "if (-not `$ExtensionId) { Fail 'the release gate is closed"; b = "if (`$false) { Fail 'the release gate is closed" },
     @{ n = 'synthetic id allowed for the product channel'; f = 'installer/build.ps1'; a = "if (`$ExtensionId -eq `$TestExtensionId) { Fail 'that is the synthetic"; b = "if (`$false) { Fail 'that is the synthetic" },
     @{ n = 'Inno Setup version check removed'; f = 'installer/build.ps1'; a = 'if ($innoVersion -ne $RequiredInno)'; b = 'if ($false)' },
@@ -232,19 +252,59 @@ if ($Negative) {
     @{ n = 'static CRT removed from a crate'; f = 'tray/.cargo/config.toml'; a = 'target-feature=+crt-static'; b = 'target-feature=-crt-static' },
     @{ n = 'import-table check removed from build.ps1'; f = 'installer/build.ps1'; a = "if (`$LASTEXITCODE -ne 0) { Fail (""an executable needs the Visual C++ runtime"; b = "if (`$false) { Fail (""an executable needs the Visual C++ runtime" },
     @{ n = 'made-up release gate id'; f = 'installer/release-gate.json'; a = '"extensionId": "cdklofjfcjagkaclekmicliailmlnfla"'; b = '"extensionId": "abcdefghijklmnopabcdefghijklmnop"' },
+    @{ n = 'Windows crate version guard removed'; f = 'installer/build.ps1'; a = '$match.Groups[1].Value -cne $Version'; b = '$false' },
+    @{ n = 'ZIP expectation tied to Windows'; f = '.github/workflows/windows-dist.yml'; a = '--expect-version $expected'; b = '--expect-version $env:APP_VERSION' },
     @{ n = 'manifest key added'; f = 'extension/manifest.json'; a = '"manifest_version": 3,'; b = '"manifest_version": 3, "key": "AAAA",' },
     @{ n = 'private key material in a script'; f = 'installer/build.ps1'; a = '# --- version:'; b = "# -----BEGIN PRIVATE KEY-----`n# --- version:" }
   )
   $scratch = Join-Path ([IO.Path]::GetTempPath()) ("memocampus-verify-dist-" + [guid]::NewGuid().ToString('N'))
+  function New-DistFixture {
+    $dir = Join-Path $scratch ([guid]::NewGuid().ToString('N'))
+    foreach ($rel in $files) {
+      $dest = Join-Path $dir $rel
+      New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+      Copy-Item -LiteralPath (Join-Path $repo $rel) -Destination $dest
+    }
+    return $dir
+  }
   $missed = 0
   try {
-    foreach ($x in $m) {
-      $root = Join-Path $scratch ([guid]::NewGuid().ToString('N'))
-      foreach ($rel in $files) {
-        $dest = Join-Path $root $rel
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
-        Copy-Item -LiteralPath (Join-Path $repo $rel) -Destination $dest
+    # Change only the version fields in scratch copies. A refusal must be
+    # attributable to the intended guard, not a broken fixture.
+    foreach ($case in @(
+      @{ ext = '0.2.0'; win = '0.2.0' },
+      @{ ext = '0.2.1'; win = '0.2.0' },
+      @{ ext = '0.2.1'; win = '0.3.0' },
+      @{ ext = '1.1.0'; win = '0.3.0' },
+      @{ ext = '1.1.0'; win = '0.3.0'; mismatch = 'native-host'; error = 'the four Windows crates' },
+      @{ ext = '1.1.0'; win = '0.3.0'; mismatch = 'mcp-server'; error = 'the four Windows crates' },
+      @{ ext = '1.1.0'; win = '0.3.0'; mismatch = 'tray'; error = 'the four Windows crates' },
+      @{ ext = '1.1.0'; win = '0.3.0'; mismatch = 'visible-store'; error = 'the four Windows crates' },
+      @{ ext = '0.2.1-beta'; win = '0.2.0'; error = 'the extension manifest' }
+    )) {
+      $root = New-DistFixture
+      $path = Join-Path $root 'extension/manifest.json'
+      $manifest = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+      $manifest.version = $case.ext
+      [IO.File]::WriteAllText($path, ($manifest | ConvertTo-Json -Depth 20))
+      foreach ($crate in 'native-host','mcp-server','tray','visible-store') {
+        $path = Join-Path $root "$crate/Cargo.toml"
+        $version = if ($case['mismatch'] -eq $crate) { '9.9.9' } else { $case.win }
+        $text = Get-Content -LiteralPath $path -Raw -Encoding UTF8
+        [IO.File]::WriteAllText($path, ($text -replace '(?m)^version\s*=\s*"[^"]+"', ('version = "' + $version + '"')))
       }
+      $got = Invoke-DistChecks $root $true
+      $label = "extension=$($case.ext) Windows=$($case.win) mismatch=$($case['mismatch'])"
+      if ($case['error']) {
+        if ($got.Count -ne 1 -or !$got[0].StartsWith($case.error)) { throw "unexpected refusal result for $label ($got)" }
+        "PASS  refused $label"
+      } else {
+        if ($got.Count) { throw "unexpected refusal for $label ($got)" }
+        "PASS  accepted $label"
+      }
+    }
+    foreach ($x in $m) {
+      $root = New-DistFixture
       $p = Join-Path $root $x.f
       $t = (Get-Content -LiteralPath $p -Raw -Encoding UTF8).Replace("`r`n", "`n")
       if ($t.Split([string[]]@($x.a), [StringSplitOptions]::None).Count -ne 2) { "FAIL  mutation does not apply exactly once: $($x.n)"; $missed++; continue }
