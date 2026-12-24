@@ -1,6 +1,6 @@
 import { t } from "./i18n.js";
 import { formatFullDate } from "./format.js";
-import { describePageSaveResult } from "./page-save.js";
+import { describePageSaveResult, validPageFailures } from "./page-save.js";
 
 export function mountPageFailures(root, { storage, runtime }) {
   if (!root || !storage?.local) return;
@@ -12,7 +12,14 @@ export function mountPageFailures(root, { storage, runtime }) {
     root.open = true;
     error.textContent = t("pageFailureStorage");
   };
-  function render(rows) {
+  let controls = [];
+  function render(value) {
+    const rows = validPageFailures(value);
+    const active = document.activeElement;
+    const index = controls.findIndex((entry) => entry.buttons.includes(active));
+    const previous = controls[index];
+    controls = [];
+    if (previous && !rows.length) document.querySelector("#page-query")?.focus();
     root.hidden = !rows.length;
     error.textContent = "";
     summary.textContent = t("pageFailures") + " · " + t("pageFailureUnread") + " " + rows.filter((r) => !r.read).length;
@@ -25,11 +32,15 @@ export function mountPageFailures(root, { storage, runtime }) {
       const reason = document.createElement("p");
       reason.textContent = describePageSaveResult({ ok: false, code: row.code }).message;
       item.append(meta, reason);
+      const buttons = [];
+      controls.push({ id: row.id, buttons });
       function action(label, type) {
         const button = document.createElement("button");
         button.type = "button";
         button.className = "secondary";
         button.textContent = label;
+        button.setAttribute("aria-label", [label, meta.textContent, reason.textContent, "#" + controls.length].join(" · "));
+        buttons.push(button);
         button.addEventListener("click", async () => {
           try {
             const result = await runtime.sendMessage({ type, id: row.id });
@@ -42,6 +53,13 @@ export function mountPageFailures(root, { storage, runtime }) {
       action(t("pageFailureDelete"), "page-failure-delete");
       list.append(item);
     }
+    if (previous && rows.length) {
+      const same = controls.find((entry) => entry.id === previous.id);
+      const target = same ?? controls[Math.min(index, controls.length - 1)];
+      // Delete is always last. An acknowledged row no longer has a read button.
+      const deleteFocused = previous.buttons.at(-1) === active;
+      (deleteFocused ? target.buttons.at(-1) : target.buttons[0]).focus();
+    }
   }
   let changed = false;
   storage.onChanged.addListener((changes, area) => {
@@ -51,5 +69,5 @@ export function mountPageFailures(root, { storage, runtime }) {
   });
   storage.local.get("pageSaveFailures").then((data) => {
     if (!changed) render(data.pageSaveFailures ?? []);
-  }).catch(showError);
+  }).catch(() => { if (!changed) showError(); });
 }

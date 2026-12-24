@@ -117,17 +117,25 @@
     "message": "Could not load or update notifications.",
     "description": "Page tab MHTML failure notifications."
   },
+  "pageSaveErrorHostUnavailable": {
+    "message": "Could not save the page because the Native Host could not be reached.",
+    "description": "Toolbar or page save failure message."
+  },
+  "badgeStorageUnavailable": {
+    "message": "Could not read warning status.",
+    "description": "Toolbar or page save failure message."
+  },
+  "badgePageFailureLost": {
+    "message": "The MHTML save failed and its notification could not be stored.",
+    "description": "Toolbar or page save failure message."
+  },
   "pageSaveFailedTitle": {
     "message": "Could not save the page",
     "description": "Notification title when saving a page failed."
   },
-  "pageSaveErrorUnsupportedUrl": {
-    "message": "Only HTTP(S) pages can be saved. The tab you clicked in is saved, not the link target.",
-    "description": "Notification body when saving a page failed with \"unsupported_url\"."
-  },
-  "pageSaveErrorIncognitoNotAllowed": {
-    "message": "Saving pages from Incognito windows is not supported.",
-    "description": "Notification body when saving a page failed with \"incognito_not_allowed\"."
+  "pageSaveNotEligible": {
+    "message": "This page is not eligible for saving.",
+    "description": "Informational toast for a manual save on an unsupported or incognito page."
   },
   "pageSaveErrorNavigationChanged": {
     "message": "Stopped because the page changed while it was being saved. Try again after the page has finished loading.",

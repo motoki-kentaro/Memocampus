@@ -158,6 +158,7 @@ The side panel has four tabs: "URL", "Image", "Page" and "Settings" (⚙).
 - Right-click a page and choose "Save page to Memocampus" to save the page of the tab you clicked in to the Vault as Chrome's MHTML original. A link's target page is not saved.
   - Only `http` / `https` pages can be saved, up to 128 MiB each.
   - Pages in incognito windows are not saved.
+- If you request a manual save on an unsupported page (such as `chrome://`) or in an Incognito window, a toast says “This page is not eligible for saving.” The extension does not store this notice or add it to the Page failure list. Unread notifications and the “!” badge stay unchanged. Privacy exclusions during automatic recording do not trigger this toast.
 - Review failed saves in the Page tab. The toolbar “!” stays on while any failure is unread, even after a successful save. “Mark as read” keeps the notification available. “Delete notification” removes only the notification. Other warnings can also keep “!” on.
   - Notifications cover all Vaults in this Chrome profile. The extension stores the time, reason code, abbreviated target Vault identifier when known, notification ID and read status in plain text. Notifications omit page URLs and titles.
 - The "Page" tab lists the saved pages.

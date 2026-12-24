@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { extensionDir, settle } from "./fake-dom.js";
-import { QUEUE_KEY } from "../../extension/event-queue.js";
+import { QUEUE_KEY, STATS_KEY } from "../../extension/event-queue.js";
 import { chromeI18n, createI18n, withLocale } from "./i18n-mock.js";
 import { asScopedHost } from "./profile-fixtures.js";
 
@@ -347,9 +347,9 @@ test("the stand-in substitutes like Chrome even for a catalog in another folder"
 
 const pageClick = { menuItemId: "memocampus-save-page" };
 const pageTab = { id: 5, url: "https://private.test/?token=SECRET", title: "<img onerror=SECRET>", incognito: false, status: "loading" };
-function act(worker, type, id) {
+function act(worker, type, id, url = chrome.runtime.getURL("sidepanel.html")) {
   return new Promise((resolve, reject) => {
-    const sender = { url: chrome.runtime.getURL("sidepanel.html") };
+    const sender = { url };
     if (!worker.listeners.message.some((fn) => fn({ type, id }, sender, resolve))) reject(new Error("No handler"));
   });
 }
@@ -431,4 +431,173 @@ test("clearing page failures preserves the image warning", async () => {
   await act(worker, "page-failure-delete", data.get("pageSaveFailures")[0].id);
   assert.equal(worker.calls.badge.at(-1), "!");
   assert.match(worker.calls.titles.at(-1), /404/);
+});
+
+const failureKey = "pageSaveFailures";
+const failureRow = () => ({ id: crypto.randomUUID(), at: new Date().toISOString(), code: "vault_locked", read: false, vaultHint: null });
+
+test("sender validation accepts settings fragment and rejects other origins, paths and queries", async () => {
+  const row = failureRow();
+  const data = new Map([[failureKey, [row]]]);
+  const worker = await startWorker({ data });
+  const panel = chrome.runtime.getURL("sidepanel.html");
+  for (const url of [panel + ".evil", panel + "?x#settings", chrome.runtime.getURL("options.html"),
+    "chrome-extension://other/sidepanel.html", "https://test/sidepanel.html", ""]) {
+    for (const type of ["page-failure-read", "page-failure-delete"]) {
+      await assert.rejects(act(worker, type, row.id, url), /No handler/);
+    }
+  }
+  assert.deepEqual(data.get(failureKey), [row]);
+  assert.deepEqual(await act(worker, "page-failure-read", row.id, panel + "#settings"), { ok: true });
+  assert.equal(data.get(failureKey)[0].read, true);
+  await act(worker, "page-failure-delete", row.id, panel + "#settings");
+  assert.deepEqual(data.get(failureKey), []);
+});
+
+test("failed notification actions report failure and retain the known unread warning until recovery", async () => {
+  const row = failureRow();
+  const data = new Map([[failureKey, [row]]]);
+  const worker = await startWorker({ data });
+  const local = chrome.storage.local;
+  const { get, set } = local;
+  local.get = async (key) => {
+    if (key === failureKey) throw Error("read failed");
+    return get(key);
+  };
+  assert.deepEqual(await act(worker, "page-failure-read", row.id), { ok: false });
+  assert.equal(worker.calls.badge.at(-1), "!");
+  assert.match(worker.calls.titles.at(-1), /読み取れません/);
+  assert.match(worker.calls.titles.at(-1), /ロック/);
+  local.get = get;
+  local.set = async () => { throw Error("quota"); };
+  assert.deepEqual(await act(worker, "page-failure-delete", row.id), { ok: false });
+  assert.deepEqual(data.get(failureKey), [row]);
+  assert.doesNotMatch(worker.calls.titles.at(-1), /読み取れません/);
+  local.set = set;
+  await act(worker, "page-failure-read", row.id);
+  assert.equal(worker.calls.badge.at(-1), "");
+});
+
+test("missed notification warns through badge refresh until the next successful list write", async () => {
+  const data = new Map();
+  const worker = await startWorker({ data });
+  const local = chrome.storage.local;
+  const { set } = local;
+  local.set = async (items) => {
+    if (failureKey in items) throw Error("quota");
+    return set(items);
+  };
+  await worker.fire("menuClick", pageClick, pageTab);
+  assert.equal(worker.calls.badge.at(-1), "!");
+  assert.match(worker.calls.titles.at(-1), /通知も記録できません/);
+  assert.equal(data.has(failureKey), false);
+  assert.equal(worker.calls.notifications.length, 1);
+  worker.host.state = "unavailable";
+  await worker.navigate(ALLOWED);
+  assert.match(worker.calls.titles.at(-1), /プライバシー設定.*通知も記録できません/);
+  local.set = set;
+  await worker.fire("menuClick", pageClick, pageTab);
+  assert.equal(data.get(failureKey).length, 1);
+  assert.doesNotMatch(worker.calls.titles.at(-1), /通知も記録できません/);
+  assert.match(worker.calls.titles.at(-1), /プライバシー設定.*ページ保存/);
+  await act(worker, "page-failure-read", data.get(failureKey)[0].id);
+  assert.equal(worker.calls.badge.at(-1), "!");
+  assert.match(worker.calls.titles.at(-1), /プライバシー設定/);
+  assert.doesNotMatch(worker.calls.titles.at(-1), /ページ保存/);
+});
+
+test("queue warnings survive malformed records, sanitized edits and the last acknowledgement", async () => {
+  const data = new Map([[failureKey, { not: "an array" }], [STATS_KEY, { dropped: 3 }]]);
+  const worker = await startWorker({ data });
+  assert.match(worker.calls.titles.at(-1), /破棄 3件/);
+  await worker.fire("menuClick", pageClick, pageTab);
+  const [a] = data.get(failureKey);
+  const b = failureRow();
+  data.set(failureKey, [null, {}, { ...failureRow(), at: null }, { ...failureRow(), read: "false" },
+    { ...failureRow(), code: 3 }, { ...failureRow(), id: "SECRET" }, { ...a, url: "SECRET" },
+    { ...b, vaultHint: "SECRET", code: "SECRET" }, a]);
+  await act(worker, "page-failure-delete", a.id);
+  assert.deepEqual(data.get(failureKey), [{ ...b, code: "unknown" }]);
+  assert.match(worker.calls.titles.at(-1), /破棄 3件.*ページ保存/);
+  await act(worker, "page-failure-read", b.id);
+  assert.equal(worker.calls.badge.at(-1), "!");
+  assert.match(worker.calls.titles.at(-1), /破棄 3件/);
+  assert.doesNotMatch(worker.calls.titles.at(-1), /ページ保存/);
+  assert.doesNotMatch(worker.writes.join(""), /SECRET/);
+});
+
+for (const locale of ["ja", "en"]) {
+  test(locale + " Native Host transport failure stores only the safe code", async () => {
+    await withLocale(locale, async () => {
+      const data = new Map();
+      const worker = await startWorker({ data });
+      chrome.runtime.sendNativeMessage = (_name, _request, reply) => {
+        chrome.runtime.lastError = { message: "SECRET/local/path" };
+        reply();
+        chrome.runtime.lastError = undefined;
+      };
+      await worker.fire("menuClick", pageClick, pageTab);
+      assert.equal(data.get(failureKey)[0].code, "host_unavailable");
+      const reason = locale === "ja" ? /Native Host に接続/ : /Native Host could not be reached/;
+      assert.match(worker.calls.notifications.at(-1).message, reason);
+      assert.match(worker.calls.titles.at(-1), reason);
+      assert.doesNotMatch(worker.stored(), /SECRET/);
+    });
+  });
+}
+
+for (const [locale, message] of [["ja", "保存対象外でした。"], ["en", "This page is not eligible for saving."]]) {
+  test(locale + " manual exclusions are informational only, even with an unreachable host", async () => {
+    await withLocale(locale, async () => {
+      const data = new Map();
+      const worker = await startWorker({ data });
+      await worker.navigate(REFUSED);
+      assert.equal(worker.calls.notifications.length, 0);
+      assert.equal(worker.calls.badge.at(-1), "");
+      const targets = [{ ...pageTab, incognito: true }, { ...pageTab, url: "chrome://settings" }];
+      const messages = [];
+      chrome.runtime.sendMessage = async (event) => messages.push(event);
+      let probes = 0;
+      chrome.runtime.sendNativeMessage = (_name, _request, reply) => {
+        probes++;
+        chrome.runtime.lastError = { message: "unavailable" };
+        reply();
+        chrome.runtime.lastError = undefined;
+      };
+      const writes = worker.writes.length;
+      const badge = worker.calls.badge.slice();
+      for (const target of targets) await worker.fire("menuClick", pageClick, target);
+      assert.equal(probes, 0);
+      assert.deepEqual(messages, []);
+      assert.equal(worker.writes.length, writes);
+      assert.equal(data.has(failureKey), false);
+      assert.deepEqual(worker.calls.badge, badge);
+      assert.equal(worker.calls.notifications.length, 2);
+      for (const toast of worker.calls.notifications) {
+        assert.deepEqual(toast, { type: "basic", title: "Memocampus", message, priority: 0, iconUrl: toast.iconUrl });
+        assert.ok(toast.iconUrl);
+      }
+      await worker.fire("menuClick", pageClick, { ...pageTab, status: "complete" });
+      assert.equal(worker.calls.notifications.at(-1).priority, 1);
+      assert.equal(worker.calls.badge.at(-1), "!");
+      assert.equal(data.get(failureKey)[0].code, "host_unavailable");
+      assert.equal(messages.at(-1).ok, false);
+    });
+  });
+}
+
+test("manual exclusions leave unread MHTML failures and unrelated warnings untouched", async () => {
+  const row = failureRow();
+  const data = new Map([[failureKey, [row]], [STATS_KEY, { dropped: 3 }]]);
+  const worker = await startWorker({ data, session: { imageSaveFailure: { code: "http_error", status: 404 } } });
+  const title = worker.calls.titles.at(-1);
+  assert.match(title, /破棄 3件.*404.*ページ保存/);
+  const writes = worker.writes.length;
+  await worker.fire("menuClick", pageClick, { ...pageTab, url: "file:///example" });
+  await worker.fire("menuClick", pageClick, { ...pageTab, incognito: true });
+  assert.deepEqual(data.get(failureKey), [row]);
+  assert.equal(worker.writes.length, writes);
+  assert.equal(worker.calls.badge.at(-1), "!");
+  assert.equal(worker.calls.titles.at(-1), title);
+  assert.deepEqual(worker.calls.notifications.map((item) => item.priority), [0, 0]);
 });
