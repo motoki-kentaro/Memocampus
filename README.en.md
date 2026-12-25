@@ -17,7 +17,7 @@
 Memocampus records web pages, images and page originals from Google Chrome on Windows in a Vault on your own PC, where you can search and rediscover them. You own and manage your browsing data, without depending on one AI provider.
 
 > [!IMPORTANT]
-> v0.2.0 introduces Vaults per Chrome profile, multiple MCP instances, and per-instance publication approval with HTTP Bearer token authentication. Get the Windows app from [GitHub Releases](https://github.com/motoki-kentaro/Memocampus/releases) and the extension from the [Chrome Web Store](https://chromewebstore.google.com/detail/memocampus/cdklofjfcjagkaclekmicliailmlnfla), and use v0.2.0 of both. In-place upgrades from v0.1.0 are unsupported ([section 9](#9-moving-from-v010-and-uninstalling)).
+> v0.2.0 introduces Vaults per Chrome profile, multiple MCP instances, and per-instance publication approval with HTTP Bearer token authentication. Get the Windows app from [GitHub Releases](https://github.com/motoki-kentaro/Memocampus/releases) and the extension from the [Chrome Web Store](https://chromewebstore.google.com/detail/memocampus/cdklofjfcjagkaclekmicliailmlnfla), and use extension v0.2.1 with Windows app v0.2.0. In-place upgrades from v0.1.0 are unsupported ([section 9](#9-moving-from-v010-and-uninstalling)).
 
 ## 1. What Memocampus is
 
@@ -59,12 +59,12 @@ Memocampus has two parts, installed separately. Neither can record on its own (s
 
 1. Read the [clean installation instructions in the Installer README](installer/README.md#v020-clean-installation). In-place upgrades from v0.1.0 are unsupported.
 2. Download the v0.2.0 Windows installer from GitHub Releases and verify it against `SHA256SUMS.txt` in that release. The installer does not install the extension.
-3. Add the Memocampus extension from the Chrome Web Store and confirm that the version shown is v0.2.0, the same as the Windows app.
+3. Add the Memocampus extension from the Chrome Web Store and check that the extension is v0.2.1 to use the MHTML save failure list.
 4. Complete the [initial setup](#4-initial-setup) in the Chrome profile you want to use, then optionally configure an MCP instance in the tray.
 
 ### Release status
 
-- The current release is v0.2.0. Use v0.2.0 of both the Windows app and the extension.
+- The Windows app remains at v0.2.0. Extension v0.2.1 is an extension-only update distributed through the Chrome Web Store. You do not need to reinstall Windows app v0.2.0.
 - The Windows app does not update itself. Check the release information for update instructions.
 - In-place upgrades from v0.1.0 to v0.2.0 are unsupported. Uninstall the old version before a clean installation (see the [Installer README](installer/README.md#v020-clean-installation)).
 - How to build and try it from source is in the [developer guide](docs/development.md) (for developers).
@@ -158,6 +158,9 @@ The side panel has four tabs: "URL", "Image", "Page" and "Settings" (⚙).
 - Right-click a page and choose "Save page to Memocampus" to save the page of the tab you clicked in to the Vault as Chrome's MHTML original. A link's target page is not saved.
   - Only `http` / `https` pages can be saved, up to 128 MiB each.
   - Pages in incognito windows are not saved.
+- If you request a manual save on an unsupported page (such as `chrome://`) or in an Incognito window, a toast says “This page is not eligible for saving.” The extension does not store this notice or add it to the Page failure list. Unread notifications and the “!” badge stay unchanged. Privacy exclusions during automatic recording do not trigger this toast.
+- Review failed saves in the Page tab. The toolbar “!” stays on while any failure is unread, even after a successful save. “Mark as read” keeps the notification available. “Delete notification” removes only the notification. Other warnings can also keep “!” on.
+  - Notifications cover all Vaults in this Chrome profile. The extension stores the time, reason code, abbreviated target Vault identifier when known, notification ID and read status in plain text. Notifications omit page URLs and titles.
 - The "Page" tab lists the saved pages.
   - Saves of the same URL are shown together. You can search by part of the URL or title.
   - "Export MHTML" on each save record writes the original, unchanged, to a file.

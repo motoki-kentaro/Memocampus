@@ -139,7 +139,7 @@ test("notifications for image and page saves read in English", async () => {
     assert.deepEqual(describeImageSaveResult({ ok: false, code: "http_error", details: { status: 403 } }), { title: "Could not save to Memocampus", message: "Fetching the image failed (HTTP 403)." });
     assert.equal(describeImageSaveResult({ ok: false, code: "http_error", details: { status: "403" } }).message, "Fetching the image failed (HTTP error).", "only a numeric status is shown");
     assert.deepEqual(describePageSaveResult({ ok: true }), { title: "Page saved to Memocampus", message: "Saved the original MHTML and its save record to the Vault. It is not published to MCP." });
-    assert.equal(describePageSaveResult({ ok: false, code: "incognito_not_allowed" }).message, "Saving pages from Incognito windows is not supported.");
+    assert.equal(describePageSaveResult({ ok: false, code: "incognito_not_allowed" }).message, "This page is not eligible for saving.");
     for (const code of ["__proto__", "constructor", "no_such_code", undefined]) assert.match(describePageSaveResult({ ok: false, code }).message, /^Capturing the page or saving it/);
   });
 });

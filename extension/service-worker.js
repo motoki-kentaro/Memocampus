@@ -10,7 +10,7 @@ import { createNavigationStarts } from "./navigation-start.js";
 import { checkHostCapabilities } from "./host-capabilities.js";
 import { t } from "./i18n.js";
 import { SAVE_IMAGE_MENU_ID, describeImageSaveResult, registerImageMenu, saveImageFromClick } from "./image-save.js";
-import { SAVE_PAGE_MENU_ID, createPageSaver, describePageSaveResult, registerPageMenu } from "./page-save.js";
+import { SAVE_PAGE_MENU_ID, createPageSaver, pageSaveExclusion, pageFailureCode, validPageFailures, describePageSaveResult, registerPageMenu } from "./page-save.js";
 import { HOST_UPDATE_REQUIRED, ProfileScopeError, connectScopedPort, createProfileScopeOwner, scopedTransport } from "./profile-scope.js";
 
 const EXCLUDED_SCHEMES = new Set(["chrome:", "edge:", "about:", "chrome-extension:", "file:", "devtools:"]);
@@ -61,7 +61,48 @@ async function readyForPort() {
 
 // Quarantined or dropped events are surfaced on the toolbar icon, never discarded silently.
 const IMAGE_FAILURE_KEY = "imageSaveFailure";
-const PAGE_FAILURE_KEY = "pageSaveFailure";
+const PAGE_FAILURE_KEY = "pageSaveFailures";
+
+// Only this worker writes the list. Serialize the entire read/modify/write, including
+// badge refresh, so a slower snapshot cannot overwrite a newer toolbar state.
+let pending = Promise.resolve();
+function serializeBadgeWork(work) {
+  const next = pending.then(work);
+  pending = next.catch(() => {});
+  return next;
+}
+
+async function pageFailures() {
+  return validPageFailures((await chrome.storage.local.get(PAGE_FAILURE_KEY))[PAGE_FAILURE_KEY]);
+}
+
+// Worker-local only. A successful list write clears the storage incident;
+// it does not recover a lost notification or replay the failed request.
+let missedPageFailure = false;
+let lastUnreadCode = null;
+function changePageFailures(change, adding = false) {
+  return serializeBadgeWork(async () => {
+    let rows;
+    try {
+      rows = change(await pageFailures());
+      await chrome.storage.local.set({ [PAGE_FAILURE_KEY]: rows });
+      missedPageFailure = false;
+    } catch (error) {
+      if (adding) missedPageFailure = true;
+      await renderBadge();
+      throw error;
+    }
+    await renderBadge(rows);
+  });
+}
+
+function recordPageFailure(result, tab) {
+  if (result.ok || tab?.incognito !== false || !isRecordableUrl(tab.url)) return;
+  const code = pageFailureCode(result.code);
+  if (!code) return;
+  const row = { id: crypto.randomUUID(), at: new Date().toISOString(), code, read: false, vaultHint: result.vaultHint ?? null };
+  return changePageFailures((rows) => [row, ...rows], true);
+}
 
 /**
  * The last failed save, as kept in storage.session: `{ code, status? }` (language-independent, turned
@@ -75,21 +116,30 @@ function failureText(stored, describe) {
 }
 const imageFailureRecord = (result) => ({ code: result.code, ...(Number.isInteger(result.details?.status) ? { status: result.details.status } : {}) });
 
-async function updateBadge() {
+function updateBadge() {
+  return serializeBadgeWork(renderBadge);
+}
+
+async function renderBadge(rows) {
   try {
-    const status = await queue.status();
-    const problems = status.deadLetters + status.dropped;
+    const status = await queue.status().catch(() => null);
+    const problems = status ? status.deadLetters + status.dropped : 0;
     // The last failed image save stays visible until an image is saved successfully.
-    const imageFailure = failureText((await chrome.storage.session.get(IMAGE_FAILURE_KEY))[IMAGE_FAILURE_KEY], describeImageSaveResult);
+    const images = await chrome.storage.session.get(IMAGE_FAILURE_KEY).catch(() => null);
+    const imageFailure = failureText(images?.[IMAGE_FAILURE_KEY], describeImageSaveResult);
     const titles = [];
     const policyProblem = policy.problem();
     if (policyProblem) titles.push(describeErrorCode(policyProblem));
     if (problems > 0) titles.push(t("badgeEventsNotRecorded", status.deadLetters, status.dropped));
-    if (status.held > 0) titles.push(t("badgeEventsHeld", status.held));
-    const navigationLost = status.navigationInvalid + status.navigationNotStored;
+    if (status?.held > 0) titles.push(t("badgeEventsHeld", status.held));
+    const navigationLost = status ? status.navigationInvalid + status.navigationNotStored : 0;
     if (navigationLost > 0) titles.push(t("badgeNavigationLost", navigationLost));
     if (imageFailure) titles.push(t("badgeImageFailure", imageFailure));
-    const pageFailure = failureText((await chrome.storage.session.get(PAGE_FAILURE_KEY))[PAGE_FAILURE_KEY], describePageSaveResult);
+    const current = rows ?? await pageFailures().catch(() => null);
+    if (current) lastUnreadCode = current.find((row) => !row.read)?.code ?? null;
+    if (!current || !status || !images) titles.push(t("badgeStorageUnavailable"));
+    if (missedPageFailure) titles.push(t("badgePageFailureLost"));
+    const pageFailure = failureText({ code: lastUnreadCode }, describePageSaveResult);
     if (pageFailure) titles.push(t("badgePageFailure", pageFailure));
     await chrome.action.setBadgeText({ text: titles.length > 0 ? "!" : "" });
     await chrome.action.setTitle({ title: titles.length > 0 ? `Memocampus — ${titles.join(" / ")}` : "Memocampus" });
@@ -375,24 +425,51 @@ const pageSaver = createPageSaver({
 });
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId !== SAVE_PAGE_MENU_ID) return;
-  // Issue #105: into this profile's vault only, through a host that keeps profiles apart.
-  void readyForPort().then((code) => (code === null ? pageSaver.save(info, tab) : { ok: false, code })).then(async (result) => {
-    const { title, message } = describePageSaveResult(result);
+  // Resolve explicit exclusions before probing the host or checking for an active upload.
+  const exclusion = pageSaveExclusion(tab);
+  const outcome = exclusion ? Promise.resolve(exclusion) : readyForPort().then((code) =>
+    code === null ? pageSaver.save(info, tab) : { ok: false, code });
+  void outcome.then(async (result) => {
+    const { title, message, info: informational } = describePageSaveResult(result);
+    if (!informational) {
+      try {
+        await recordPageFailure(result, tab);
+      } catch {
+        console.warn("Could not persist page save notification");
+      }
+    }
     try {
-      if (result.ok) await chrome.storage.session.remove(PAGE_FAILURE_KEY);
-      else await chrome.storage.session.set({ [PAGE_FAILURE_KEY]: { code: result.code } });
-      await updateBadge();
-      await chrome.notifications.create(`memocampus-page-${Date.now()}`, { type: "basic", iconUrl: FALLBACK_ICON, title, message, priority: result.ok ? 0 : 1 });
+      await chrome.notifications.create(`memocampus-page-${Date.now()}`, { type: "basic", iconUrl: FALLBACK_ICON, title, message, priority: informational || result.ok ? 0 : 1 });
     } catch { /* A failed notification never turns an unconfirmed save into success. */ }
+    if (informational) return;
     chrome.runtime.sendMessage({ type: "page-save-result", ok: result.ok, code: result.code ?? null, vaultToken: result.saved?.vaultToken ?? null, generation: result.saved?.generation ?? null, saveId: result.saved?.saveId ?? null }).catch(() => {});
   });
 });
 
 // Clicking the toolbar action opens the search side panel. Re-applied on every worker start.
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+// Upgrade a previous worker's session code without inventing a time or Vault.
+void serializeBadgeWork(async () => {
+  const legacy = (await chrome.storage.session.get("pageSaveFailure")).pageSaveFailure;
+  const code = pageFailureCode(legacy?.code);
+  if (!code) return;
+  const rows = await pageFailures();
+  if (!rows.some((row) => row.id === "legacy")) {
+    await chrome.storage.local.set({ [PAGE_FAILURE_KEY]: [...rows, { id: "legacy", at: null, code, read: false, vaultHint: null }] });
+  }
+  await chrome.storage.session.remove("pageSaveFailure");
+}).catch(() => {});
 void updateBadge();
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "page-failure-read" || message?.type === "page-failure-delete") {
+    if (_sender.url?.split("#", 1)[0] !== chrome.runtime.getURL("sidepanel.html") || typeof message.id !== "string") return false;
+    changePageFailures((rows) => message.type === "page-failure-delete"
+      ? rows.filter((row) => row.id !== message.id)
+      : rows.map((row) => row.id === message.id ? { ...row, read: true } : row)
+    ).then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
+    return true;
+  }
   // Issue #105: every page of the extension asks for this profile's scope here (only this worker
   // makes one).
   if (message?.type === "profile-scope") {

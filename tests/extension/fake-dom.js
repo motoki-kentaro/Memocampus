@@ -846,12 +846,13 @@ class FakeIntersectionObserver {
 let instance = 0;
 
 /** Loads a fresh copy of sidepanel.js against a new fake document. */
-export async function loadSidePanel(hostOptions) {
+export async function loadSidePanel(hostOptions, setup) {
   const document = createDocument();
   const host = createHost(hostOptions);
   globalThis.document = document;
   globalThis.window = globalThis;
   globalThis.chrome = createChrome(host);
+  setup?.(document, globalThis.chrome);
   observers.length = 0;
   globalThis.IntersectionObserver = FakeIntersectionObserver;
   instance += 1;

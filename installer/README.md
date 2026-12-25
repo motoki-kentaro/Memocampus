@@ -285,7 +285,7 @@ an old database, keys, settings or logs). Needs Inno Setup 7.1.1 (`ISCC.exe`).
 | `installer\run-selftest.ps1` | compiles `nmh-selftest.iss` (the real `nmh.pas`, with the installer's two languages) and runs it **once with `/LANG=english` and once with `/LANG=japanese`**: the same checks must pass in both, every custom text of `i18n\en.isl` (and the finished page) must resolve at run time with its arguments filled in, and differ between the languages with the Japanese one in Japanese script. Each run, against a private key `HKCU\Software\MemocampusInstallerTest\<random>` and a scratch folder: id and path validation, JSON text and escaping, UTF-8 without BOM, a path with Japanese characters parsed back by `ConvertFrom-Json`, fresh registration, update, conflicts, a key without a default value, a failure injected at each of four steps on a fresh and on an existing registration, a failing rollback reported, an unrelated registration unchanged, and rollback refusing to remove a foreign value. It is not the installer: it installs nothing, makes no uninstall record, never touches Chrome's keys, and removes its key and folder. |
 | `installer\run-lifecycle-test.ps1` | compiles `lifecycle-selftest.iss` (the real `nmh.pas` and `lifecycle.pas`). **Registry part (76 checks, private keys only, run in English and in Japanese; the same checks must pass in both):** removal of a registration (own, own with other values or subkeys, foreign, no default value, non-string default, spelling), manifest removal (own bytes, foreign bytes, another id), Run value ownership (own quoted/unquoted/capitals/trailing blanks; development exe, same name in another folder, arguments, odd quoting, another program, empty, REG_DWORD, another value name; neighbours untouched), the whole cleanup, a failure in each of its two steps and the retry, running it twice. **Tray part, against real `memocampus-tray.exe` copies** started from scratch folders in the tray's isolated mode: T0/T1 no tray of ours (others "left alone"), T2 quit through the tray's own path with exit code 0 and `quit_done ... controller=completed`, T3 same-named tray at another path left running, T4 two candidates at the same path, T5 a suspended (unresponsive) tray: reported after a bounded wait, **not terminated**, then quits normally once resumed, T6 a file held open by another process is reported and unchanged. The trays already running on the machine are recorded first and must still run at the end |
 | mutations of the above | the registry part was run against 10 deliberate breaks (unregister ownership, recursive key delete, Run path check, string check, manifest content check, cleanup order and error handling, wrong value name): 8 are caught; 2 survive and are equivalent (the quote check is redundant with the path comparison, and the "still registered" guard in the cleanup is unreachable without a race). The process mutations were **not** run: a broken owner check would act on a real tray |
-| `installer\verify-dist.ps1` | the pipeline (54 rules): workflow permissions, triggers, no secret, no release/tag/upload, exact action versions and the lock file, no cache, inputs only through env, job order, shared explicit StageDir, exact `.iss` sources, staged Tray icon check, post-compile component hash verification and build-info identity records, channel-specific upload names, version and release-gate rules, static CRT and PE checks, and no key material. `-Negative`: 44 deliberate breaks, all caught. Limit: text only, it cannot show that GitHub runs the workflow as written |
+| `installer\verify-dist.ps1` | the pipeline (54 rules): workflow permissions, triggers, no secret, no release/tag/upload, exact action versions and the lock file, no cache, inputs only through env, job order, shared explicit StageDir, exact `.iss` sources, staged Tray icon check, post-compile component hash verification and build-info identity records, channel-specific upload names, version and release-gate rules, static CRT and PE checks, and no key material. `-Negative`: 47 deliberate breaks and nine version combinations in scratch copies. Limit: text only, it cannot show that GitHub runs the workflow as written |
 | `npm test` | includes `tests/extension/host-config.test.js` and `tests/installer/package-extension.test.js` (15 tests: the product profile, the untouched working copy, reproducibility, and 12 refusals that must leave no ZIP) |
 | `installer\e2e-snapshot.ps1` | read-only evidence tool for the acceptance file: `-Take` / `-Compare` of the registrations, Run and StartupApproved, install and data folders (hashes) and processes |
 
@@ -333,13 +333,23 @@ self-tests run once per language and must pass the same checks, and every text m
 
 `build.ps1 -Version x.y.z` is the one build input for the Windows app (`AppVersion`, the Setup file's version resource).
 No default; each part a plain number up to 65535, no suffix; `-Tag` (when given) must be exactly `v<Version>`; the
-Setup file's `FileVersion` is read back and must start with the version. The Inno AppId is untouched. The Chrome
-extension's version is its own `manifest.json` `version`: `scripts/package-extension.mjs --expect-version x.y.z` fails
-unless it matches, so a release run can demand the two agree, and a later extension-only release can leave the app
-version alone. For v0.2.0, the extension manifest and all four Rust packages (including `visible-store`) are 0.2.0.
-`build.ps1 -Channel product` checks all five source versions against `-Version`, and the product workflow requires the
-Extension package to match that same input. The lockfile format, protocol, capability identifiers, policy schema and
-settings schema are separate contracts and do not follow the product version.
+Setup file's `FileVersion` is read back and must start with the version. The Inno AppId is untouched. The Windows product
+tag is `vX.Y.Z`. For product builds, Native Host, MCP Server, Tray and visible-store must all declare the same
+version as the installer input in their respective Cargo.toml files. The Windows version is currently 0.2.0.
+The installer contains three executables and registers the approved Store ID. It does not bundle the extension.
+
+The extension is versioned in `extension/manifest.json` and tagged `extension-vX.Y.Z`. For the independent
+0.2.1 release, use `extension-v0.2.1` and run
+`node scripts/package-extension.mjs --out <empty-directory> --expect-version 0.2.1`.
+The workflow packages the extension separately. Its optional `extension_version` input checks the expected
+extension version for either channel. When omitted, including on a PR, the manifest supplies the expectation.
+A mismatched input fails packaging. No tag push triggers the Windows workflow. Only manual dispatch can build
+Windows setup, and its optional tag input accepts only the Windows tag matching the requested version.
+
+The existing `v0.2.0` tag remains the historical combined release. Version numbers do not establish
+protocol compatibility. Check the Native Messaging contract, including the existing `host_capabilities`
+response and `profile_scope_v1`, before releasing either component. Lockfile, policy and settings schemas
+retain their own versioning.
 
 ### The two channels
 

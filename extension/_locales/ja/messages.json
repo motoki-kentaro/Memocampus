@@ -85,17 +85,57 @@
     "message": "MHTML原本と保存履歴をVaultへ保存しました。MCPには公開しません。",
     "description": "Privacy: notification body after a page was saved. Must keep saying that saved pages are not published to MCP."
   },
+  "pageFailures": {
+    "message": "MHTML 保存失敗（このプロファイルの全 Vault）",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureUnread": {
+    "message": "未読",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureRead": {
+    "message": "既読",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureMark": {
+    "message": "既読にする",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureDelete": {
+    "message": "通知を削除",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureVault": {
+    "message": "保存先 Vault",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureUnknown": {
+    "message": "不明",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageFailureStorage": {
+    "message": "通知を読み込めないか、更新できません。",
+    "description": "Page tab MHTML failure notifications."
+  },
+  "pageSaveErrorHostUnavailable": {
+    "message": "Native Host に接続できないため、ページを保存できませんでした。",
+    "description": "Toolbar or page save failure message."
+  },
+  "badgeStorageUnavailable": {
+    "message": "警告の状態を読み取れません。",
+    "description": "Toolbar or page save failure message."
+  },
+  "badgePageFailureLost": {
+    "message": "MHTML の保存に失敗し、失敗通知も記録できませんでした。",
+    "description": "Toolbar or page save failure message."
+  },
   "pageSaveFailedTitle": {
     "message": "ページを保存できませんでした",
     "description": "Notification title when saving a page failed."
   },
-  "pageSaveErrorUnsupportedUrl": {
-    "message": "HTTP(S)ページのみ保存できます。リンク先ではなくクリック元のタブを保存します。",
-    "description": "Notification body when saving a page failed with \"unsupported_url\"."
-  },
-  "pageSaveErrorIncognitoNotAllowed": {
-    "message": "シークレットモードのページ保存には対応していません。",
-    "description": "Notification body when saving a page failed with \"incognito_not_allowed\"."
+  "pageSaveNotEligible": {
+    "message": "保存対象外でした。",
+    "description": "Informational toast for a manual save on an unsupported or incognito page."
   },
   "pageSaveErrorNavigationChanged": {
     "message": "保存中にページが変わったため中止しました。読み込み完了後に再操作してください。",

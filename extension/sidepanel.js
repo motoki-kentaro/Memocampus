@@ -5,6 +5,7 @@ import { createVaultPanel } from "./vault-panel.js";
 import { describePolicyStatus, describeQueueStatus, describeRecordResult } from "./queue-text.js";
 import { createTabs } from "./tabs.js";
 import { createImageGallery } from "./image-gallery.js";
+import { mountPageFailures } from "./page-failures.js";
 import { createPagePanel } from "./page-panel.js";
 import { vaultNeedsAttention } from "./vault-client.js";
 import { checkHostCapabilities } from "./host-capabilities.js";
@@ -139,6 +140,7 @@ const gallery = createImageGallery({
 });
 
 // Saves finish in the service worker; refresh the Image tab only when that does not disturb the user.
+mountPageFailures(document.querySelector("#page-failures"), chrome);
 const pagePanel = createPagePanel({
   connect: connectScoped, runtime: chrome.runtime,
   isActive: () => tabs.current === "page",

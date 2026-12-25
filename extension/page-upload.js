@@ -56,7 +56,7 @@ function captureWithin(capture, signal, timeoutMs) {
   });
 }
 
-export async function captureAndUploadPage({ saveId, metadata, capture, verify, connect, signal, timeoutMs = PAGE_TIMEOUT_MS }) {
+export async function captureAndUploadPage({ saveId, metadata, capture, verify, connect, signal, onOpened, timeoutMs = PAGE_TIMEOUT_MS }) {
   let channel = connection(connect, timeoutMs, signal);
   let binding = null;
   let prepared = null;
@@ -72,6 +72,7 @@ export async function captureAndUploadPage({ saveId, metadata, capture, verify, 
   try {
     const opened = bind(await channel.send(base("page_save_open", { protocol: 1, metadata }), "page_save_opened"));
     if (opened.chunkBytes !== PAGE_CHUNK_BYTES || opened.maxBytes !== MAX_PAGE_BYTES) throw new PageSaveError("invalid_response");
+    onOpened?.(binding.vaultToken);
     await verify();
     const blob = await captureWithin(capture, signal, timeoutMs);
     await verify();

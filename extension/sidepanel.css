@@ -750,3 +750,10 @@ button.danger { color: var(--error-fg); border-color: var(--error-fg); font-weig
   margin: 6px 0;
   font-weight: 600;
 }
+
+#page-failures { margin: 8px 0; font-size: 13px; overflow-wrap: anywhere; }
+#page-failures summary { cursor: pointer; font-weight: 600; }
+#page-failures ol { list-style: none; padding: 0; max-height: 36vh; overflow: auto; }
+#page-failures li { padding: 8px 0; border-top: 1px solid var(--border); }
+#page-failures p { margin: 4px 0; }
+#page-failures button { margin: 4px 6px 0 0; }
